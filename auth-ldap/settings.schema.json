@@ -57,11 +57,8 @@
       "description": "Only absent or null reaches lifecycle settings. A literal password is refused; configure the Statement secret reference for host resolution. A non-empty resolved password is required at open in search-then-bind mode."
     },
     "ca_cert_pem": {
-      "type": [
-        "string",
-        "null"
-      ],
-      "description": "Optional additional CA PEM. Every CERTIFICATE block must decode to DER beginning with a SEQUENCE byte, and at least one block is required."
+      "type": "null",
+      "description": "RETIRED (refused, BUSBAR-3415): list the directory's CA in busbar's trust store, advanced.tls.destinations. busbar --migrate-config moves it."
     },
     "start_tls": {
       "type": "boolean",
@@ -69,7 +66,9 @@
     },
     "allow_insecure_transport": {
       "type": "boolean",
-      "default": false
+      "const": false,
+      "default": false,
+      "description": "RETIRED (true is refused, BUSBAR-3146): busbar never sends a bind password in clear to a host that is not loopback; use ldaps:// or start_tls."
     },
     "timeout_secs": {
       "type": "integer",

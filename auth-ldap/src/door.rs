@@ -2,8 +2,8 @@
 // Copyright (C) 2026 Busbar Inc and contributors
 
 //! THE DOOR: the LDAP module on the auth kind's table (`busbar_contract::abi::auth`, v3).
-//! Login uses the module's need ([`LdapModule::need`]): [`NEED`] or [`NEED_ANCHORED`] when
-//! `ca_cert_pem` is set; [`NEEDS`] declares both.
+//! Login uses the module's one need ([`LdapModule::need`], [`NEED`]); busbar's trust store
+//! (`advanced.tls`) secures its connections.
 
 use std::collections::HashMap;
 use std::marker::PhantomData;
@@ -56,14 +56,12 @@ const TAIL: AuthTail = {
     t
 };
 
-/// The need a login dials on when the operator names no private CA.
+/// The need every login dials on.
 pub const NEED: u32 = 0;
-/// The need a login dials on when the operator names a private CA (`ca_cert_pem`).
-pub const NEED_ANCHORED: u32 = 1;
 
 /// One need: outbound, a raw byte stream over the host's `tcp` carrier (the plugin frames LDAP
-/// itself), under the `operator-infrastructure` egress class (directories: private, loopback and
-/// plaintext allowed; pinned; cloud metadata hosts refused), trusting `trust_from`. The plugin
+/// itself), under the `operator-infrastructure` egress class (directories: private and loopback
+/// allowed; pinned; cloud metadata hosts refused). The plugin
 /// names the target per login (`host:port`, read off the `url` setting), so no `target_from`. The
 /// timeout is the module's own, per operation (`timeout_secs`), and the dial is handed the same
 /// bound ([`LdapModule::dial_timeout_ms`]).
@@ -79,22 +77,9 @@ const fn stream(trust_from: AbiStr) -> Need {
     n
 }
 
-/// The two needs, one dialled per instance ([`LdapModule::need`]): [`NEED`] on the connector's own
-/// trust (the public roots), and [`NEED_ANCHORED`], whose connections the connector secures with
-/// the operator's private CA (`ca_cert_pem`) on top of the public roots, for `ldaps://` and
-/// STARTTLS alike. A need whose `trust_from` resolves to nothing is refused at its declaration, so
-/// one need cannot serve both: an instance with no `ca_cert_pem` dials the public need.
-pub const NEEDS: &[Need] = &NEED_TABLE;
-
-/// [`NEEDS`], each placed AT its index ([`NEED`], [`NEED_ANCHORED`]), so reordering or adding a need
-/// cannot swap which logins dial the public need and which the private CA.
-const NEED_TABLE: [Need; 2] = {
-    let mut table = [stream(AbiStr::ABSENT), stream(AbiStr::ABSENT)];
-    table[NEED as usize] = stream(AbiStr::ABSENT);
-    table[NEED_ANCHORED as usize] = stream(abi_str("settings.ca_cert_pem"));
-    table
-};
-const _: () = assert!(NEED != NEED_ANCHORED, "the two needs are two indices");
+/// The one need: its connections are secured by busbar's trust store (`advanced.tls`), for
+/// `ldaps://` and STARTTLS alike; the plugin names no CA of its own.
+pub const NEEDS: &[Need] = &[stream(AbiStr::ABSENT)];
 
 /// The settings keys whose values are secret references, resolved in this order into
 /// `OpenIn.secrets` (a literal value refuses boot).

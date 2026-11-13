@@ -7,7 +7,7 @@
 
 use super::{
     clock_ns, field, keep_reached, mid_call_reading, take_reached, unreadable, Ldap, Reached,
-    Release, Run, ALIAS, FORM, NAME, NEED, NEEDS, NEED_ANCHORED, SECRET_REFS, STATEMENT, TAIL,
+    Release, Run, ALIAS, FORM, NAME, NEED, NEEDS, SECRET_REFS, STATEMENT, TAIL,
 };
 use crate::LdapModule;
 use busbar_contract::abi::auth::{CAP_LOGIN, CAP_OUTBOUND, FACT_CACHEABLE, LOGIN_KIND_CREDENTIAL};
@@ -179,9 +179,10 @@ fn the_statement_states_a_non_blocking_credential_login_over_one_need() {
         NEEDS[NEED as usize].trust_from.is_absent(),
         "the public need: the connector's own trust"
     );
-    assert!(
-        !NEEDS[NEED_ANCHORED as usize].trust_from.is_absent(),
-        "the anchored need: the operator's private CA on top of the public roots"
+    assert_eq!(
+        NEEDS.len(),
+        1,
+        "one need: busbar's trust store secures it; the plugin names no CA of its own"
     );
 
     assert_eq!(STATEMENT.secret_refs_len(), 1);
@@ -629,11 +630,9 @@ mod refusal_lines {
     }
 }
 
-/// CA-1 / SEC-LDAPCA: a private directory CA (`ca_cert_pem`) is SUPPORTED. A blob that holds a
-/// certificate validates, and the module dials on the ANCHORED need (whose `trust_from` hands the
-/// connector that CA, on top of the public roots, for both `ldaps://` and STARTTLS); without it,
-/// the public need. A `ca_cert_pem` that holds no certificate is refused by name, never accepted
-/// and ignored.
+/// CA-1 / SEC-LDAPCA, after the trust store: a private directory CA belongs in busbar's
+/// `advanced.tls`, never in the plugin. A `ca_cert_pem` is refused by name with its code, and its
+/// value is never echoed.
 mod private_ca {
     use super::*;
     use busbar_contract::abi::sdk::life::Life;
@@ -646,51 +645,20 @@ mod private_ca {
         serde_json::to_vec(&v).expect("json")
     }
 
-    fn pem() -> &'static str {
-        include_str!("ca.pem")
-    }
-
     #[test]
-    fn a_private_ca_is_accepted_and_anchors_the_dial() {
-        let with_ca = blob(serde_json::json!({"ca_cert_pem": pem()}));
-        assert!(
-            Ldap::validate(&with_ca).is_ok(),
-            "{:?}",
-            Ldap::validate(&with_ca).err()
-        );
-        let m = LdapModule::from_settings(&with_ca).expect("opens");
-        assert_eq!(m.need(), NEED_ANCHORED);
-        let m = LdapModule::from_settings(MINIMAL.as_bytes()).expect("opens");
-        assert_eq!(m.need(), NEED);
-        let starttls = blob(serde_json::json!({
-            "url": "ldap://ad.corp.example:389",
-            "start_tls": true,
-            "ca_cert_pem": pem()
-        }));
-        assert_eq!(
-            LdapModule::from_settings(&starttls).expect("opens").need(),
-            NEED_ANCHORED
-        );
-    }
-
-    #[test]
-    fn a_ca_cert_pem_with_no_certificate_is_refused_by_name() {
-        for bad in [
-            "",
-            "-----BEGIN CERTIFICATE-----",
-            "-----BEGIN CERTIFICATE-----\n!!!not base64!!!\n-----END CERTIFICATE-----\n",
-            "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n",
-            "hunter2",
-        ] {
-            let r = Ldap::validate(&blob(serde_json::json!({"ca_cert_pem": bad})))
+    fn a_plugin_ca_is_refused_by_name_and_the_module_dials_the_one_need() {
+        for ca in [include_str!("ca.pem"), "hunter2"] {
+            let r = Ldap::validate(&blob(serde_json::json!({"ca_cert_pem": ca})))
                 .expect_err("refused");
             let text = r.text().expect("a reason");
             assert!(
-                text.starts_with("settings.ca_cert_pem: "),
-                "{bad:?}: {text}"
+                text.starts_with("settings.ca_cert_pem: BUSBAR-3415"),
+                "{text}"
             );
             assert!(!text.contains("hunter2"), "{text}");
         }
+        let m = LdapModule::from_settings(MINIMAL.as_bytes()).expect("opens");
+        assert_eq!(m.need(), NEED);
     }
 }
 
