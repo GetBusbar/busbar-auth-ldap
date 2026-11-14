@@ -174,13 +174,11 @@ impl Endpoint {
 }
 
 /// The words of a failure as the owned text an [`Io::Failed`] or a wire error carries: built once,
-/// when an operation has already failed.
+/// when an operation has already failed, written straight into the one String it is carried in.
 pub(crate) fn error_text(failure: &(impl fmt::Display + ?Sized)) -> String {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: the text of a failed operation is built once, on the failure path"
-    )]
-    let text: String = failure.to_string();
+    let mut text = String::new();
+    // Writing into a String cannot fail.
+    let _ = write!(text, "{failure}");
     text
 }
 

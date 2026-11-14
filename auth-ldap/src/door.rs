@@ -139,10 +139,12 @@ const REACHED_MAX: usize = MAX_INFLIGHT as usize;
 const REACHED_TTL_NS: u64 = 10 * 60 * crate::NS_PER_SEC;
 
 /// The identities short answers reached, by ticket `(slot, generation)`, each stamped with the
-/// order it was kept in and the host clock's reading then.
+/// order it was kept in and the host clock's reading then. `timed` indexes the entries kept with a
+/// clock reading by `(reading, order)`, so the expired ones are its first entries.
 #[derive(Default)]
 struct Reached {
     map: BTreeMap<(u32, u32), (u64, Option<u64>, Principal)>,
+    timed: BTreeMap<(u64, u64), (u32, u32)>,
     next: u64,
 }
 
@@ -153,16 +155,33 @@ pub struct Ldap {
     reached: Mutex<Reached>,
 }
 
-/// Whether an identity kept at `at` is still within [`REACHED_TTL_NS`] at `now_ns` (always without
-/// a clock, or for an entry kept without one: the count bound still holds them).
-fn live(now_ns: Option<u64>, at: Option<u64>) -> bool {
-    now_ns.is_none_or(|now| at.is_none_or(|at| now.saturating_sub(at) < REACHED_TTL_NS))
+/// Take `key`'s kept entry out of `reached` (and out of its clock index).
+fn drop_reached(reached: &mut Reached, key: (u32, u32)) -> Option<Principal> {
+    let (order, at, p) = reached.map.remove(&key)?;
+    if let Some(at) = at {
+        reached.timed.remove(&(at, order));
+    }
+    Some(p)
+}
+
+/// Drop every kept identity older than [`REACHED_TTL_NS`] at `now_ns` (none without a clock, or for
+/// an entry kept without one: the count bound still holds them). An entry kept at `at` is expired
+/// when `now - at >= REACHED_TTL_NS`, i.e. `at <= now - REACHED_TTL_NS`: a prefix of `timed`.
+fn sweep_reached(reached: &mut Reached, now_ns: Option<u64>) {
+    let Some(oldest_live) = now_ns.and_then(|now| now.checked_sub(REACHED_TTL_NS)) else {
+        return;
+    };
+    while let Some((&(at, _), &key)) = reached.timed.first_key_value() {
+        if at > oldest_live {
+            break;
+        }
+        drop_reached(reached, key);
+    }
 }
 
 /// Keep `p` for `key`'s re-call, at most `max` at once and for at most [`REACHED_TTL_NS`]: expired
 /// entries are swept first, then at the cap the OLDEST entry goes, never the rest (an in-flight
-/// short answer awaiting its re-call must survive). Only a short answer after a failed identity
-/// write is kept, so the sweep is off the success path: the take on every login is keyed.
+/// short answer awaiting its re-call must survive).
 fn keep_reached(
     reached: &mut Reached,
     max: usize,
@@ -170,11 +189,7 @@ fn keep_reached(
     p: Principal,
     now_ns: Option<u64>,
 ) {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: a short answer is kept only after a failed identity write, never on the success path"
-    )]
-    reached.map.retain(|_, (_, at, _)| live(now_ns, *at));
+    sweep_reached(reached, now_ns);
     if reached.map.len() >= max && !reached.map.contains_key(&key) {
         let oldest = reached
             .map
@@ -182,18 +197,24 @@ fn keep_reached(
             .min_by_key(|(_, (order, _, _))| *order)
             .map(|(k, _)| *k);
         if let Some(oldest) = oldest {
-            reached.map.remove(&oldest);
+            drop_reached(reached, oldest);
         }
     }
+    drop_reached(reached, key);
     reached.next += 1;
+    if let Some(at) = now_ns {
+        reached.timed.insert((at, reached.next), key);
+    }
     reached.map.insert(key, (reached.next, now_ns, p));
 }
 
-/// The identity a short answer kept for `key`'s re-call, taken, unless it expired. Nothing else is
-/// left behind for that ticket SLOT: an op on the slot under another generation proves the earlier
-/// op is over (the map is ordered by ticket, so the slot's entries are one range). A call on no
-/// ticket (generation `0`, never minted) proves nothing and drops nothing.
+/// The identity a short answer kept for `key`'s re-call, taken, unless it expired (expired entries
+/// are swept first). Nothing else is left behind for that ticket SLOT: an op on the slot under
+/// another generation proves the earlier op is over (the map is ordered by ticket, so the slot's
+/// entries are one range). A call on no ticket (generation `0`, never minted) proves nothing and
+/// drops nothing.
 fn take_reached(reached: &mut Reached, key: (u32, u32), now_ns: Option<u64>) -> Option<Principal> {
+    sweep_reached(reached, now_ns);
     if key.1 != 0 {
         while let Some(stale) = reached
             .map
@@ -201,11 +222,10 @@ fn take_reached(reached: &mut Reached, key: (u32, u32), now_ns: Option<u64>) -> 
             .map(|(k, _)| *k)
             .find(|k| k.1 != key.1)
         {
-            reached.map.remove(&stale);
+            drop_reached(reached, stale);
         }
     }
-    let (_, at, p) = reached.map.remove(&key)?;
-    live(now_ns, at).then_some(p)
+    drop_reached(reached, key)
 }
 
 impl Ldap {

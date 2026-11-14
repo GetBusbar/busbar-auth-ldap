@@ -1113,7 +1113,7 @@ fn the_declared_needs_are_the_statements() {
         .iter()
         .map(|need| need.transport.as_str())
         .collect();
-    actual.sort();
+    actual.sort_unstable();
     actual.dedup();
     let mut named: Vec<_> = declared["needs"]
         .as_array()
@@ -1121,7 +1121,7 @@ fn the_declared_needs_are_the_statements() {
         .iter()
         .map(|name| name.as_str().unwrap())
         .collect();
-    named.sort();
+    named.sort_unstable();
     named.dedup();
     assert_eq!(named, actual);
     let mut diagnostics: Vec<_> = declared["diagnostics"]
