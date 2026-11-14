@@ -508,8 +508,9 @@ fn drive(
     now: Option<u64>,
 ) -> Poll<Login> {
     let ticket = instance.ticket();
-    let mut run = match instance.resume::<Run>() {
-        Some(run) => *run,
+    // Taken by value: `resume` would box it afresh only for this entry to move it back out.
+    let mut run = match instance.resume_value::<Run>() {
+        Some(run) => run,
         None => {
             let fields = submitted(input);
 

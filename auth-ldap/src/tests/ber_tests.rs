@@ -163,3 +163,34 @@ fn the_over_budget_text_states_the_decode_budget() {
     let want = format!("{} MiB", crate::codec::DECODE_BUDGET / (1024 * 1024));
     assert!(BerError::OverBudget.to_string().contains(&want));
 }
+
+/// `tlv_len` is what `tlv` appends, at every length-form boundary; `int_len` is what `int` appends.
+#[test]
+fn the_length_helpers_agree_with_the_encoders() {
+    for len in [
+        0, 1, 0x7f, 0x80, 0xff, 0x100, 0xffff, 0x1_0000, 0xff_ffff, 0x100_0000,
+    ] {
+        let mut out = Vec::new();
+        super::tlv(&mut out, OCTET_STRING, &vec![0; len]);
+        assert_eq!(super::tlv_len(len), out.len(), "{len}");
+    }
+    for v in [
+        0,
+        1,
+        -1,
+        127,
+        128,
+        -128,
+        -129,
+        255,
+        256,
+        0x7fff_ffff,
+        i64::MIN,
+        i64::MAX,
+    ] {
+        let mut out = Vec::new();
+        super::int(&mut out, super::INTEGER, v);
+        assert_eq!(super::int_len(v), out.len(), "{v}");
+        assert_eq!(&out[2..], int_content(v).as_slice(), "{v}");
+    }
+}

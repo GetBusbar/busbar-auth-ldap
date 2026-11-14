@@ -118,13 +118,54 @@ pub fn search(
     attrs: &[&str],
 ) -> Result<Vec<u8>, &'static str> {
     let filter = filter::encode(filter)?;
+    // Every length is known before a byte is written, so the message is written once, front to
+    // back, into one buffer of exactly its size (no nested element copied into its parent).
+    let list_len: usize = attrs.iter().map(|a| ber::tlv_len(a.len())).sum();
+    let op_len = ber::tlv_len(base.len())
+        + ber::int_len(scope)
+        + ber::int_len(0) * 3
+        + ber::tlv_len(1)
+        + filter.len()
+        + ber::tlv_len(list_len);
+    let content_len = ber::int_len(i64::from(id)) + ber::tlv_len(op_len);
+    let total = ber::tlv_len(content_len);
+    let mut out = Vec::with_capacity(total);
+    ber::push_header(&mut out, ber::SEQUENCE, content_len);
+    ber::int(&mut out, ber::INTEGER, i64::from(id));
+    ber::push_header(&mut out, SEARCH_REQUEST, op_len);
+    ber::tlv(&mut out, ber::OCTET_STRING, base.as_bytes());
+    ber::int(&mut out, ber::ENUMERATED, scope);
+
+    ber::int(&mut out, ber::ENUMERATED, 0);
+    ber::int(&mut out, ber::INTEGER, 0);
+    ber::int(&mut out, ber::INTEGER, 0);
+    ber::boolean(&mut out, ber::BOOLEAN, false);
+    out.extend_from_slice(&filter);
+    ber::push_header(&mut out, ber::SEQUENCE, list_len);
+    for a in attrs {
+        ber::tlv(&mut out, ber::OCTET_STRING, a.as_bytes());
+    }
+    debug_assert_eq!(out.len(), total, "sized exactly");
+    Ok(out)
+}
+
+/// [`search`] as it was built before it was sized up front (nested elements copied into their
+/// parents): the oracle its bytes are pinned against.
+#[cfg(test)]
+pub(crate) fn search_nested(
+    id: i32,
+    base: &str,
+    scope: i64,
+    filter: &str,
+    attrs: &[&str],
+) -> Result<Vec<u8>, &'static str> {
+    let filter = filter::encode(filter)?;
     let mut op = Vec::new();
     ber::tlv(&mut op, ber::OCTET_STRING, base.as_bytes());
-    ber::int(&mut op, ber::ENUMERATED, scope);
-
-    ber::int(&mut op, ber::ENUMERATED, 0);
-    ber::int(&mut op, ber::INTEGER, 0);
-    ber::int(&mut op, ber::INTEGER, 0);
+    ber::tlv(&mut op, ber::ENUMERATED, &ber::int_content(scope));
+    ber::tlv(&mut op, ber::ENUMERATED, &ber::int_content(0));
+    ber::tlv(&mut op, ber::INTEGER, &ber::int_content(0));
+    ber::tlv(&mut op, ber::INTEGER, &ber::int_content(0));
     ber::boolean(&mut op, ber::BOOLEAN, false);
     op.extend_from_slice(&filter);
     let mut list = Vec::new();
@@ -132,7 +173,10 @@ pub fn search(
         ber::tlv(&mut list, ber::OCTET_STRING, a.as_bytes());
     }
     ber::tlv(&mut op, ber::SEQUENCE, &list);
-    Ok(message(id, &ber::element(SEARCH_REQUEST, &op)))
+    let mut content = Vec::new();
+    ber::tlv(&mut content, ber::INTEGER, &ber::int_content(i64::from(id)));
+    content.extend_from_slice(&ber::element(SEARCH_REQUEST, &op));
+    Ok(ber::element(ber::SEQUENCE, &content))
 }
 
 /// An UNBIND.
@@ -382,9 +426,21 @@ fn entry(content: &[u8], budget: &mut usize, warned: &mut u32) -> Result<Entry, 
         let (name, rest) =
             ber::expect(content, ber::OCTET_STRING, "an attribute without its type")?;
         charge(budget, name.len())?;
-        let name = text(name, "an attribute type that is not UTF-8")?;
+        let name = std::str::from_utf8(name)
+            .map_err(|_| BerError::Malformed("an attribute type that is not UTF-8"))?;
         let (mut vals, _) = ber::expect(rest, ber::SET, "an attribute without its values")?;
-        let values = attrs.entry(name.clone()).or_default();
+        // The name is copied once, for the map's own key (only when it is new); the warn lines
+        // below read the borrowed one.
+        if !attrs.contains_key(name) {
+            attrs.insert(name.to_owned(), Vec::new());
+        }
+        let values = attrs
+            .get_mut(name)
+            .ok_or(BerError::Malformed("an attribute type"))?;
+        // Sized once for the values it can keep (the elements were validated whole already):
+        // no regrowth while a 4096-value group list decodes.
+        let room = MAX_VALUES_KEPT.saturating_sub(values.len());
+        values.reserve(count_elements(vals).min(room));
         let mut dropped = 0_usize;
         let mut skipped = 0_usize;
         while !vals.is_empty() {
@@ -409,7 +465,7 @@ fn entry(content: &[u8], budget: &mut usize, warned: &mut u32) -> Result<Entry, 
             tracing::warn!(
                 module = "ldap",
                 reason = "not-utf8-values",
-                attribute = %shown(&name),
+                attribute = %shown(name),
                 dropped,
                 kept = values.len(),
                 "ldap attribute values that are not UTF-8 were dropped"
@@ -419,7 +475,7 @@ fn entry(content: &[u8], budget: &mut usize, warned: &mut u32) -> Result<Entry, 
             tracing::warn!(
                 module = "ldap",
                 reason = "over-cap",
-                attribute = %shown(&name),
+                attribute = %shown(name),
                 kept = values.len(),
                 skipped,
                 "ldap attribute values past the per-attribute cap were skipped"
@@ -427,6 +483,20 @@ fn entry(content: &[u8], budget: &mut usize, warned: &mut u32) -> Result<Entry, 
         }
     }
     Ok(Entry { dn, attrs })
+}
+
+/// How many elements `content` holds (a counted walk of their headers; an element that does not
+/// read ends the count, which only sizes a reservation).
+fn count_elements(mut content: &[u8]) -> usize {
+    let mut n = 0;
+    while let Ok((_, rest)) = ber::read(content) {
+        n += 1;
+        content = rest;
+        if content.is_empty() {
+            break;
+        }
+    }
+    n
 }
 
 /// Decode one whole message (exactly the bytes [`ber::frame`] measured), charging what it decodes
