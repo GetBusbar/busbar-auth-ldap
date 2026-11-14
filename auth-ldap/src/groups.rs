@@ -87,7 +87,7 @@ fn lowercase_into(s: &str, out: &mut String) {
         out.push_str(s);
         out.make_ascii_lowercase();
     } else {
-        out.push_str(&s.to_lowercase());
+        crate::lowercase_unicode(s, out);
     }
 }
 
