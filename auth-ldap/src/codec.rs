@@ -325,28 +325,6 @@ impl std::fmt::Display for LdapResult {
     }
 }
 
-/// A directory entry as a search answers it: its DN and its text-valued attributes. A value that is
-/// not UTF-8 is left out of its attribute's values (and logged).
-#[derive(Debug, Default, PartialEq, Eq)]
-pub struct Entry {
-    /// The entry's DN.
-    pub dn: String,
-    /// Its attributes, by the server's spelling of their names.
-    pub attrs: HashMap<String, Vec<String>>,
-}
-
-// By hand, so the count tests see every copy of an entry (WASTE-AUTH-SECRETS W6).
-impl Clone for Entry {
-    fn clone(&self) -> Self {
-        #[cfg(test)]
-        crate::counts::entry_clone();
-        Self {
-            dn: self.dn.clone(),
-            attrs: self.attrs.clone(),
-        }
-    }
-}
-
 /// What one reply message carries.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Reply {

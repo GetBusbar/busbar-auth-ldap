@@ -146,12 +146,27 @@ fn live(now_ns: Option<u64>, at: Option<u64>) -> bool {
     now_ns.is_none_or(|now| at.is_none_or(|at| now.saturating_sub(at) < REACHED_TTL_NS))
 }
 
+/// Take `key`'s kept entry out of `reached` (and out of its clock index).
+fn drop_reached(reached: &mut Reached, key: (u32, u32)) -> Option<(Option<u64>, Principal)> {
+    let (order, at, p) = reached.map.remove(&key)?;
+    if let Some(at) = at {
+        reached.timed.remove(&(at, order));
+    }
+    Some((at, p))
+}
+
 /// Drop every kept identity older than [`REACHED_TTL_NS`] at `now_ns` (none without a clock, or for
 /// an entry kept without one: the count bound still holds them). An entry kept at `at` is expired
 /// when `now - at >= REACHED_TTL_NS`, i.e. `at <= now - REACHED_TTL_NS`: a prefix of `timed`.
 fn sweep_reached(reached: &mut Reached, now_ns: Option<u64>) {
-    if now_ns.is_some() {
-        reached.map.retain(|_, (_, at, _)| live(now_ns, *at));
+    let Some(oldest_live) = now_ns.and_then(|now| now.checked_sub(REACHED_TTL_NS)) else {
+        return;
+    };
+    while let Some((&(at, _), &key)) = reached.timed.first_key_value() {
+        if at > oldest_live {
+            break;
+        }
+        drop_reached(reached, key);
     }
 }
 
@@ -200,7 +215,7 @@ fn take_reached(reached: &mut Reached, key: (u32, u32), now_ns: Option<u64>) -> 
             drop_reached(reached, stale);
         }
     }
-    let (_, at, p) = reached.map.remove(&key)?;
+    let (at, p) = drop_reached(reached, key)?;
     live(now_ns, at).then_some(p)
 }
 
