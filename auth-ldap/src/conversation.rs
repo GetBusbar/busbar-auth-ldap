@@ -23,7 +23,7 @@ use busbar_contract::abi::sdk::cred::{Cred, SealedWrite};
 
 use crate::ber;
 use crate::codec::{self, Message, Reply};
-use crate::{DirEntry, Found, Io, LdapBackend, SearchScope};
+use crate::{DirEntry, Found, Io, LdapBackend, LoginPlan, SearchScope};
 
 /// THE BYTE STREAM a conversation runs over. Every call answers [`Poll::Pending`] when it cannot
 /// finish yet (the caller answers PENDING and is called again on its wake, making the same call
@@ -251,6 +251,8 @@ const READ_CHUNK: usize = 16 * 1024;
 #[derive(Debug)]
 pub struct Conversation {
     kept: Vec<Kept>,
+    /// The login's prologue, built at its first wake ([`LoginPlan`]).
+    plan: Option<LoginPlan>,
     doing: Option<Doing>,
     inbound: Vec<u8>,
     buf: Box<[u8]>,
@@ -270,6 +272,7 @@ impl Conversation {
     pub fn new() -> Self {
         Self {
             kept: Vec::new(),
+            plan: None,
             doing: None,
             inbound: Vec::new(),
             buf: vec![0; READ_CHUNK].into_boxed_slice(),
@@ -715,6 +718,14 @@ impl<W: Wire> LdapBackend for Over<'_, W> {
         self.send()?;
         self.keep(Kept::Unbound);
         Ok(())
+    }
+
+    fn take_plan(&mut self) -> Option<LoginPlan> {
+        self.conv.plan.take()
+    }
+
+    fn keep_plan(&mut self, plan: LoginPlan) {
+        self.conv.plan = Some(plan);
     }
 }
 
