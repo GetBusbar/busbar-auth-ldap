@@ -23,7 +23,7 @@ use busbar_contract::abi::sdk::cred::{Cred, SealedWrite};
 
 use crate::ber;
 use crate::codec::{self, Message, Reply};
-use crate::{DirEntry, Io, LdapBackend, SearchScope};
+use crate::{DirEntry, Found, Io, LdapBackend, SearchScope};
 
 /// THE BYTE STREAM a conversation runs over. Every call answers [`Poll::Pending`] when it cannot
 /// finish yet (the caller answers PENDING and is called again on its wake, making the same call
@@ -139,7 +139,9 @@ impl Endpoint {
 enum Kept {
     Connected,
     Bound(u32),
-    Found(Vec<DirEntry>),
+    /// A search's entries, shared with the answer handed to the module: a replay hands out the
+    /// same entries again without copying them.
+    Found(Found),
     /// A search the directory answered with a non-zero result: its code and text.
     Refused(u32, String),
     Unbound,
@@ -297,7 +299,10 @@ impl Conversation {
 pub(crate) struct Over<'a, W: Wire> {
     conv: &'a mut Conversation,
     wire: &'a mut W,
-    endpoint: Result<Endpoint, String>,
+    /// The directory URL, read into an [`Endpoint`] only by a connect that runs (a replayed entry
+    /// whose connect is kept never parses it).
+    url: &'a str,
+    start_tls: bool,
     op: usize,
     now_ns: Option<u64>,
     timeout_secs: u64,
@@ -309,7 +314,7 @@ impl<'a, W: Wire> Over<'a, W> {
     pub(crate) fn new(
         conv: &'a mut Conversation,
         wire: &'a mut W,
-        url: &str,
+        url: &'a str,
         start_tls: bool,
         now_ns: Option<u64>,
         timeout_secs: u64,
@@ -317,7 +322,8 @@ impl<'a, W: Wire> Over<'a, W> {
         Self {
             conv,
             wire,
-            endpoint: Endpoint::parse(url, start_tls),
+            url,
+            start_tls,
             op: 0,
             now_ns,
             timeout_secs,
@@ -545,10 +551,7 @@ impl<W: Wire> LdapBackend for Over<'_, W> {
         if self.kept().is_some() {
             return Ok(());
         }
-        let endpoint = match &self.endpoint {
-            Ok(e) => e.clone(),
-            Err(e) => return Err(Io::Failed(e.clone())),
-        };
+        let endpoint = Endpoint::parse(self.url, self.start_tls).map_err(Io::Failed)?;
         self.doing(|_| Doing::new(Stage::Establish, 0))?;
         loop {
             match self.stage() {
@@ -641,7 +644,7 @@ impl<W: Wire> LdapBackend for Over<'_, W> {
         scope: SearchScope,
         filter: &str,
         attrs: &[&str],
-    ) -> Result<Vec<DirEntry>, Io> {
+    ) -> Result<Found, Io> {
         match self.kept() {
             Some(Kept::Found(entries)) => return Ok(entries),
             Some(Kept::Refused(rc, text)) => return Err(Io::Refused { rc, text }),
@@ -670,13 +673,14 @@ impl<W: Wire> LdapBackend for Over<'_, W> {
                     }
                 }
                 Reply::Done(r) if r.rc == 0 => {
-                    let entries = self
+                    let entries: Found = self
                         .conv
                         .doing
                         .as_mut()
                         .map(|d| std::mem::take(&mut d.entries))
-                        .unwrap_or_default();
-                    self.keep(Kept::Found(entries.clone()));
+                        .unwrap_or_default()
+                        .into();
+                    self.keep(Kept::Found(Found::clone(&entries)));
                     return Ok(entries);
                 }
 

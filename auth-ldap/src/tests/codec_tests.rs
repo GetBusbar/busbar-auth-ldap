@@ -837,3 +837,44 @@ fn optional_controls_and_extensions_remain_opaque_and_bounded() {
     let wire = ber::element(ber::SEQUENCE, &[tlv(0x02, &[1]), op].concat());
     assert!(matches!(decode(&wire), Err(BerError::Malformed(_))));
 }
+
+/// The search request is written once into a buffer of exactly its size, and its bytes are those
+/// of the nested encoder it replaced (each element built apart and copied into its parent), for
+/// every length form a field can take (short, one-octet and two-octet lengths) and every id width.
+#[test]
+fn the_sized_search_request_is_the_nested_one_byte_for_byte() {
+    let long_base = "dc=x,".repeat(60);
+    let longer_base = "ou=y,".repeat(700);
+    let long_attr = "a".repeat(200);
+    let bases = [
+        "",
+        "dc=corp,dc=example",
+        long_base.as_str(),
+        longer_base.as_str(),
+    ];
+    let filters = [
+        "(objectClass=*)",
+        "(sAMAccountName=alice)",
+        "(&(objectClass=user)(|(uid=a*b*c)(cn~=x))(!(mail=\\2a)))",
+    ];
+    let attr_sets: [&[&str]; 4] = [&[], &["1.1"], &["memberOf", "cn"], &[long_attr.as_str(); 3]];
+    for id in [1, 0x7f, 0x80, 0xffff, 0x0080_0000, i32::MAX] {
+        for base in bases {
+            for scope in [SCOPE_BASE, SCOPE_SUBTREE] {
+                for filter in filters {
+                    for attrs in attr_sets {
+                        let got = search(id, base, scope, filter, attrs).expect("encodes");
+                        let want =
+                            super::search_nested(id, base, scope, filter, attrs).expect("encodes");
+                        assert_eq!(got, want, "id={id} base={} {filter}", base.len());
+                        assert_eq!(got.len(), got.capacity(), "one exact allocation");
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(
+        search(1, "", SCOPE_BASE, "objectClass=*", &[]),
+        Err(crate::filter::PARSE_ERROR)
+    );
+}
