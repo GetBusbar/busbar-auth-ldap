@@ -42,11 +42,107 @@ use serde::Deserialize;
 use std::task::Poll;
 use zeroize::Zeroizing;
 
+// busbar:request-path
+#[cfg_attr(
+    not(test),
+    deny(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        clippy::redundant_clone,
+        clippy::format_push_string,
+        clippy::needless_collect,
+        clippy::or_fun_call,
+        clippy::needless_pass_by_value,
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason
+    )
+)]
 pub(crate) mod ber;
+// busbar:request-path
+#[cfg_attr(
+    not(test),
+    deny(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        clippy::redundant_clone,
+        clippy::format_push_string,
+        clippy::needless_collect,
+        clippy::or_fun_call,
+        clippy::needless_pass_by_value,
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason
+    )
+)]
 pub(crate) mod codec;
+// busbar:request-path
+#[cfg_attr(
+    not(test),
+    deny(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        clippy::redundant_clone,
+        clippy::format_push_string,
+        clippy::needless_collect,
+        clippy::or_fun_call,
+        clippy::needless_pass_by_value,
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason
+    )
+)]
 pub(crate) mod conversation;
+// busbar:request-path
+#[cfg_attr(
+    not(test),
+    deny(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        clippy::redundant_clone,
+        clippy::format_push_string,
+        clippy::needless_collect,
+        clippy::or_fun_call,
+        clippy::needless_pass_by_value,
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason
+    )
+)]
 pub(crate) mod door;
+// busbar:request-path
+#[cfg_attr(
+    not(test),
+    deny(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        clippy::redundant_clone,
+        clippy::format_push_string,
+        clippy::needless_collect,
+        clippy::or_fun_call,
+        clippy::needless_pass_by_value,
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason
+    )
+)]
 pub(crate) mod filter;
+// busbar:request-path
+#[cfg_attr(
+    not(test),
+    deny(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        clippy::redundant_clone,
+        clippy::format_push_string,
+        clippy::needless_collect,
+        clippy::or_fun_call,
+        clippy::needless_pass_by_value,
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason
+    )
+)]
 pub(crate) mod groups;
 pub(crate) mod migrate;
 
@@ -54,6 +150,22 @@ use conversation::{Conversation, Over, Wire};
 
 /// THE COMPILED-IN ENTRY, in the fleet's one form: a busbar build that links this crate as a row
 /// names `busbar_auth_ldap::compiled_in::door` (the same door as [`door::door`]).
+// busbar:request-path
+#[cfg_attr(
+    not(test),
+    deny(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        clippy::redundant_clone,
+        clippy::format_push_string,
+        clippy::needless_collect,
+        clippy::or_fun_call,
+        clippy::needless_pass_by_value,
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason
+    )
+)]
 pub mod compiled_in {
     /// The door and its macro door.
     pub mod door {
@@ -75,7 +187,7 @@ mod tests;
 const MAX_GROUP_VALUES: usize = 4096;
 
 /// `url` with any userinfo cut to `***`, safe for a refusal, a log line or `Debug`. The authority ends where the dialer ends it (`/`, `?` or `#`) and its
-/// userinfo is everything up to its LAST `@`, as [`conversation::Endpoint::parse`] reads it. A URL
+/// userinfo is everything up to its LAST `@`, as [`conversation::read_url`] reads it. A URL
 /// with no userinfo is unchanged.
 pub(crate) fn shown_url(url: &str) -> String {
     let (scheme, rest) = match url.split_once("://") {
@@ -319,7 +431,7 @@ fn check_settings(cfg: &LdapConfig) -> Result<(), String> {
     let mut refuse = |key: &str, why: &str| lines.push(format!("settings.{key}: {why}"));
     if cfg.url.trim().is_empty() {
         refuse("url", "must not be empty");
-    } else if let Err(e) = conversation::Endpoint::parse(&cfg.url, cfg.start_tls) {
+    } else if let Err(e) = conversation::read_url(&cfg.url, cfg.start_tls) {
         refuse(
             "url",
             &format!("is not an ldap:// or ldaps:// URL the dialer can read: {e}"),
@@ -467,7 +579,7 @@ fn is_insecure_transport(url: &str, start_tls: bool) -> bool {
         return false;
     }
 
-    conversation::Endpoint::parse(url, false).is_ok_and(|e| !is_loopback_host(&e.host))
+    conversation::read_url(url, false).is_ok_and(|dialed| !is_loopback_host(dialed.host))
 }
 
 /// Is this host a loopback address that never leaves the machine? Matches the canonical trio only —
@@ -762,8 +874,40 @@ pub(crate) enum SearchScope {
     Subtree,
 }
 
+/// A directory entry as a search answers it: its DN and its text-valued attributes. A value that is
+/// not UTF-8 is left out of its attribute's values (and logged). The codec decodes it (keeping only
+/// the attributes the search asked for) and the module reads it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Entry {
+    /// The entry's DN.
+    pub dn: String,
+    /// Its attributes, by the server's spelling of their names.
+    pub attrs: std::collections::HashMap<String, Vec<String>>,
+}
+
 /// A directory entry reduced to what the module reads: its DN and requested attributes.
-pub(crate) use codec::Entry as DirEntry;
+pub(crate) use self::Entry as DirEntry;
+
+/// `s` as an owned String of exactly its length: the one copy of directory or submitted text a
+/// login keeps past the bytes it was read from.
+pub(crate) fn owned(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    out.push_str(s);
+    out
+}
+
+/// `s` folded to lower case exactly as `str::to_lowercase` folds it (Unicode rules, final sigma
+/// included): an ASCII value is lowered in its one copy, any other takes the Unicode fold, which
+/// std offers only as that call (the crate root's, as [`principal_id`]'s fold is).
+pub(crate) fn folded(s: &str) -> String {
+    if s.is_ascii() {
+        let mut out = owned(s);
+        out.make_ascii_lowercase();
+        out
+    } else {
+        s.to_lowercase()
+    }
+}
 
 /// A search's entries, shared: the conversation keeps them for its replays and the module reads
 /// the same ones, so neither copies a (possibly 4096-value) group entry.

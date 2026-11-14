@@ -11,13 +11,14 @@
 //! Replies decode fail-closed ([`crate::ber`]): a malformed message,
 //! an overrunning nested length or a message past the 16 MiB cap is an error, never a panic.
 
-use std::collections::HashMap;
+use std::borrow::Cow;
 
 use busbar_contract::abi::sdk::chip::{CredentialPart, SealedValue};
 use busbar_contract::abi::sdk::cred::{Cred, Seal};
 
 use crate::ber::{self, BerError, Tlv};
 use crate::filter;
+pub(crate) use crate::Entry;
 
 /// The StartTLS extended operation's name (RFC 4511 §4.14.1).
 pub const START_TLS_OID: &str = "1.3.6.1.4.1.1466.20037";
@@ -301,11 +302,8 @@ const SHOWN_TEXT: usize = 128;
 /// The directory's text `t` as a result shows it: its first [`SHOWN_TEXT`] characters (then `...`),
 /// escaped (`\n`, `\u{1b}`, ...) so no newline or control character reaches a log line raw.
 pub(crate) fn shown(t: &str) -> String {
-    let mut out: String = t
-        .chars()
-        .take(SHOWN_TEXT)
-        .flat_map(char::escape_debug)
-        .collect();
+    let mut out = String::with_capacity(t.len().min(SHOWN_TEXT) + 3);
+    out.extend(t.chars().take(SHOWN_TEXT).flat_map(char::escape_debug));
     if t.chars().nth(SHOWN_TEXT).is_some() {
         out.push_str("...");
     }
@@ -325,16 +323,6 @@ impl std::fmt::Display for LdapResult {
             shown(&self.text)
         )
     }
-}
-
-/// A directory entry as a search answers it: its DN and its text-valued attributes. A value that is
-/// not UTF-8 is left out of its attribute's values (and logged).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Entry {
-    /// The entry's DN.
-    pub dn: String,
-    /// Its attributes, by the server's spelling of their names.
-    pub attrs: HashMap<String, Vec<String>>,
 }
 
 /// What one reply message carries.
@@ -365,7 +353,9 @@ pub struct Message {
 }
 
 fn text(bytes: &[u8], what: &'static str) -> Result<String, BerError> {
-    String::from_utf8(bytes.to_vec()).map_err(|_| BerError::Malformed(what))
+    std::str::from_utf8(bytes)
+        .map(crate::owned)
+        .map_err(|_| BerError::Malformed(what))
 }
 
 fn lossy_text(bytes: &[u8], budget: &mut usize) -> Result<String, BerError> {
@@ -387,7 +377,11 @@ fn lossy_text(bytes: &[u8], budget: &mut usize) -> Result<String, BerError> {
         }
     }
     charge(budget, len)?;
-    Ok(String::from_utf8_lossy(bytes).into_owned())
+    // Text that is UTF-8 already is copied once; repaired text is the one String the repair made.
+    Ok(match String::from_utf8_lossy(bytes) {
+        Cow::Borrowed(valid) => crate::owned(valid),
+        Cow::Owned(repaired) => repaired,
+    })
 }
 
 /// An LDAPResult's three leading components; what follows them (a referral, an
@@ -410,13 +404,22 @@ fn ldap_result(content: &[u8], budget: &mut usize) -> Result<LdapResult, BerErro
 /// An entry, decoded within `budget` ([`DECODE_BUDGET`]): every string it keeps is charged as it
 /// is made, and an attribute keeps at most [`MAX_VALUES_KEPT`] values, so what a hostile reply
 /// costs is bounded WHILE it decodes. `warned` counts the operation's value warn lines
-/// ([`MAX_VALUE_WARNS`]).
-fn entry(content: &[u8], budget: &mut usize, warned: &mut u32) -> Result<Entry, BerError> {
+/// ([`MAX_VALUE_WARNS`]). Only the attributes `wanted` names are kept: the others are read,
+/// charged, counted and warned of the same, but none of their text is copied.
+fn entry(
+    content: &[u8],
+    budget: &mut usize,
+    warned: &mut u32,
+    wanted: &dyn Fn(&str) -> bool,
+) -> Result<Entry, BerError> {
     let (dn, rest) = ber::expect(content, ber::OCTET_STRING, "an entry without its DN")?;
     charge(budget, dn.len())?;
     let dn = text(dn, "an entry DN that is not UTF-8")?;
     let (mut list, _) = ber::expect(rest, ber::SEQUENCE, "an entry without its attributes")?;
-    let mut attrs: HashMap<String, Vec<String>> = HashMap::new();
+    let mut found = Entry {
+        dn,
+        ..Entry::default()
+    };
     while !list.is_empty() {
         let (Tlv { tag, content }, next) = ber::read(list)?;
         list = next;
@@ -429,18 +432,29 @@ fn entry(content: &[u8], budget: &mut usize, warned: &mut u32) -> Result<Entry, 
         let name = std::str::from_utf8(name)
             .map_err(|_| BerError::Malformed("an attribute type that is not UTF-8"))?;
         let (mut vals, _) = ber::expect(rest, ber::SET, "an attribute without its values")?;
-        // The name is copied once, for the map's own key (only when it is new); the warn lines
-        // below read the borrowed one.
-        if !attrs.contains_key(name) {
-            attrs.insert(name.to_owned(), Vec::new());
+        // The name is copied once, for the map's own key (only when it is new and wanted); the
+        // warn lines below read the borrowed one.
+        let mut values = if wanted(name) {
+            if !found.attrs.contains_key(name) {
+                found.attrs.insert(crate::owned(name), Vec::new());
+            }
+            Some(
+                found
+                    .attrs
+                    .get_mut(name)
+                    .ok_or(BerError::Malformed("an attribute type"))?,
+            )
+        } else {
+            None
+        };
+        // How many values the attribute keeps (or, unwanted, would keep): the cap counts them.
+        let mut held = values.as_ref().map_or(0, |v| v.len());
+        if let Some(values) = values.as_mut() {
+            // Sized once for the values it can keep (the elements were validated whole already):
+            // no regrowth while a 4096-value group list decodes.
+            let room = MAX_VALUES_KEPT.saturating_sub(held);
+            values.reserve(count_elements(vals).min(room));
         }
-        let values = attrs
-            .get_mut(name)
-            .ok_or(BerError::Malformed("an attribute type"))?;
-        // Sized once for the values it can keep (the elements were validated whole already):
-        // no regrowth while a 4096-value group list decodes.
-        let room = MAX_VALUES_KEPT.saturating_sub(values.len());
-        values.reserve(count_elements(vals).min(room));
         let mut dropped = 0_usize;
         let mut skipped = 0_usize;
         while !vals.is_empty() {
@@ -450,9 +464,12 @@ fn entry(content: &[u8], budget: &mut usize, warned: &mut u32) -> Result<Entry, 
                 return Err(BerError::Malformed("a value that is not an OCTET STRING"));
             }
             match std::str::from_utf8(v.content) {
-                Ok(s) if values.len() < MAX_VALUES_KEPT => {
+                Ok(s) if held < MAX_VALUES_KEPT => {
                     charge(budget, s.len())?;
-                    values.push(s.to_owned());
+                    if let Some(values) = values.as_mut() {
+                        values.push(crate::owned(s));
+                    }
+                    held += 1;
                 }
                 // Past the cap a value is only counted (warned once per attribute below, at most
                 // MAX_VALUE_WARNS lines per operation); the
@@ -467,7 +484,7 @@ fn entry(content: &[u8], budget: &mut usize, warned: &mut u32) -> Result<Entry, 
                 reason = "not-utf8-values",
                 attribute = %shown(name),
                 dropped,
-                kept = values.len(),
+                kept = held,
                 "ldap attribute values that are not UTF-8 were dropped"
             );
         }
@@ -476,13 +493,13 @@ fn entry(content: &[u8], budget: &mut usize, warned: &mut u32) -> Result<Entry, 
                 module = "ldap",
                 reason = "over-cap",
                 attribute = %shown(name),
-                kept = values.len(),
+                kept = held,
                 skipped,
                 "ldap attribute values past the per-attribute cap were skipped"
             );
         }
     }
-    Ok(Entry { dn, attrs })
+    Ok(found)
 }
 
 /// How many elements `content` holds (a counted walk of their headers; an element that does not
@@ -501,15 +518,17 @@ fn count_elements(mut content: &[u8]) -> usize {
 
 /// Decode one whole message (exactly the bytes [`ber::frame`] measured), charging what it decodes
 /// to `budget`: what remains of one operation's [`DECODE_BUDGET`]. `warned` is how many value warn
-/// lines the operation has logged so far ([`MAX_VALUE_WARNS`]).
+/// lines the operation has logged so far ([`MAX_VALUE_WARNS`]); an entry keeps only the attributes
+/// `wanted` names.
 ///
 /// # Errors
 /// [`BerError::Malformed`] for anything that is not an LDAPMessage, [`BerError::Overrun`] for a
 /// nested length past its parent, [`BerError::OverBudget`] once the budget is spent.
-pub fn decode_within(
+pub fn decode_filtered(
     bytes: &[u8],
     budget: &mut usize,
     warned: &mut u32,
+    wanted: &dyn Fn(&str) -> bool,
 ) -> Result<Message, BerError> {
     let (content, rest) = ber::expect(bytes, ber::SEQUENCE, "a message that is not a SEQUENCE")?;
     if !rest.is_empty() {
@@ -528,13 +547,26 @@ pub fn decode_within(
     let (op, _) = ber::read(rest)?;
     let reply = match op.tag {
         BIND_RESPONSE => Reply::Bind(ldap_result(op.content, budget)?),
-        SEARCH_RESULT_ENTRY => Reply::Entry(entry(op.content, budget, warned)?),
+        SEARCH_RESULT_ENTRY => Reply::Entry(entry(op.content, budget, warned, wanted)?),
         SEARCH_RESULT_REFERENCE => Reply::Reference,
         SEARCH_RESULT_DONE => Reply::Done(ldap_result(op.content, budget)?),
         EXTENDED_RESPONSE => Reply::Extended(ldap_result(op.content, budget)?),
         other => Reply::Other(other),
     };
     Ok(Message { id, reply })
+}
+
+/// [`decode_filtered`] keeping every attribute.
+///
+/// # Errors
+/// As [`decode_filtered`].
+#[cfg(test)]
+pub fn decode_within(
+    bytes: &[u8],
+    budget: &mut usize,
+    warned: &mut u32,
+) -> Result<Message, BerError> {
+    decode_filtered(bytes, budget, warned, &|_| true)
 }
 
 #[cfg(test)]
