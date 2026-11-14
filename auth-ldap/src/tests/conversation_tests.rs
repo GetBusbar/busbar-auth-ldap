@@ -550,7 +550,6 @@ fn a_hostless_url_is_refused_before_any_dial() {
             "url": url,
             "bind_dn_template": "uid={username},ou=people,dc=corp,dc=example",
             "base_dn": "dc=corp,dc=example",
-            "allow_insecure_transport": true,
         }))
         .expect("config parses");
         let e = LdapModule::new(cfg).err().expect("refused at boot");

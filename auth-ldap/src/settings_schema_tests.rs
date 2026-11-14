@@ -61,9 +61,11 @@ fn settings_schema_matches_ldap_lifecycle() {
         ("group_attr", json!(1), false),
         ("user_search_filter", json!("(uid=fixed)"), false),
         ("ca_cert_pem", json!(1), false),
+        ("ca_cert_pem", json!("-----BEGIN CERTIFICATE-----"), false),
         ("ca_cert_pem", Value::Null, true),
         ("allow_insecure_transport", json!("yes"), false),
-        ("allow_insecure_transport", json!(true), true),
+        ("allow_insecure_transport", json!(true), false),
+        ("allow_insecure_transport", json!(false), true),
         // An explicit null is absent: direct bind, with no service DN needed.
         ("user_search_filter", Value::Null, true),
         ("bind_service_dn", Value::Null, true),

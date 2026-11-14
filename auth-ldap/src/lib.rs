@@ -202,9 +202,10 @@ pub(crate) struct LdapConfig {
     #[serde(default)]
     pub bind_service_password: Option<Cred>,
 
-    /// PEM CA bundle to trust for LDAPS/STARTTLS (a private AD CA), on top of the public roots:
-    /// the module then dials on the anchored need, whose `trust_from` hands it to the host
-    /// connector ([`door::NEEDS`]). A value that holds no certificate is refused at boot.
+    /// RETIRED: a private directory CA belongs in busbar's trust store
+    /// (`advanced.tls.destinations: [{match: <directory host>, trust_anchors: [...]}]`), which
+    /// verifies every LDAPS and STARTTLS connection. A value here is refused (BUSBAR-3415);
+    /// `busbar --migrate-config` moves it.
     #[serde(default)]
     pub ca_cert_pem: Option<String>,
 
@@ -212,11 +213,9 @@ pub(crate) struct LdapConfig {
     #[serde(default)]
     pub start_tls: bool,
 
-    /// Escape hatch for the plaintext-transport guard. By default a plaintext `ldap://` URL to a
-    /// NON-loopback host with no STARTTLS is REJECTED at config time, because it would send the
-    /// service-account AND every end-user password across the network in cleartext. Set this to
-    /// `true` to knowingly override that guard (e.g. a trusted, isolated network segment). It does
-    /// nothing for `ldaps://`, for STARTTLS, or for a loopback host — those are already secure/local.
+    /// RETIRED: busbar never sends a bind password in clear to a host that is not loopback, so a
+    /// plaintext `ldap://` URL to such a host with no STARTTLS is always refused, and `true` here is
+    /// refused (BUSBAR-3146). `busbar --migrate-config` removes it.
     #[serde(default)]
     pub allow_insecure_transport: bool,
 
@@ -293,23 +292,6 @@ impl LdapModule {
                  (base \"\")"
             );
         }
-        // The opt-out is honoured, but never SILENTLY. An operator who copies a lab config into
-        // production otherwise sends every end-user password in cleartext for the life of the
-        // deployment with nothing anywhere saying so — the setting is a one-line boolean and the
-        // consequence is invisible.
-        //
-        // This is a `tracing` call; the SDK forwards this plugin's dispatcher into the host log
-        // sink, so it reaches the operator's logs.
-        if is_insecure_transport(&cfg.url, cfg.start_tls) {
-            tracing::warn!(
-                module = "ldap",
-                reason = "insecure-transport",
-                url = %shown_url(&cfg.url),
-                "allow_insecure_transport is set: binds run over plaintext ldap:// to a \
-                 non-loopback host, so the service-account AND every end-user password cross the \
-                 network in cleartext"
-            );
-        }
         Ok(Self { cfg })
     }
 
@@ -326,15 +308,11 @@ impl LdapModule {
         u32::try_from(self.cfg.timeout_secs.saturating_mul(1000)).unwrap_or(u32::MAX)
     }
 
-    /// The declared need this module's logins dial on: the anchored one when the operator names a
-    /// private CA (`ca_cert_pem`), else the public one.
+    /// The declared need this module's logins dial on: the one need, whose connections busbar's
+    /// trust store (`advanced.tls`) secures.
     #[must_use]
     pub fn need(&self) -> u32 {
-        if self.cfg.ca_cert_pem.is_some() {
-            door::NEED_ANCHORED
-        } else {
-            door::NEED
-        }
+        door::NEED
     }
 
     /// `password` as a BIND carries it: an `ldaps://` URL, or STARTTLS, lets it go out only on a
@@ -373,14 +351,19 @@ fn check_settings(cfg: &LdapConfig) -> Result<(), String> {
         );
     }
 
-    if cfg
-        .ca_cert_pem
-        .as_deref()
-        .is_some_and(|pem| !holds_a_certificate(pem))
-    {
+    if cfg.ca_cert_pem.is_some() {
         refuse(
             "ca_cert_pem",
-            "holds no PEM certificate (-----BEGIN CERTIFICATE----- ... -----END CERTIFICATE-----)",
+            "BUSBAR-3415: retired: list the directory's CA in busbar's trust store \
+             (advanced.tls.destinations: [{match: <the directory host>, trust_anchors: [...]}]); \
+             busbar --migrate-config moves it",
+        );
+    }
+    if cfg.allow_insecure_transport {
+        refuse(
+            "allow_insecure_transport",
+            "BUSBAR-3146: retired: busbar never sends a bind password in clear to a host that is \
+             not loopback; use an ldaps:// URL or set start_tls = true",
         );
     }
     if !cfg.bind_dn_template.contains("{username}") {
@@ -454,12 +437,12 @@ fn check_settings(cfg: &LdapConfig) -> Result<(), String> {
         }
     }
 
-    if is_insecure_transport(&cfg.url, cfg.start_tls) && !cfg.allow_insecure_transport {
+    if is_insecure_transport(&cfg.url, cfg.start_tls) {
         refuse(
             "url",
-            "plaintext ldap:// to a non-loopback host with no STARTTLS sends the service and \
-             end-user credentials in cleartext; use an ldaps:// URL, set start_tls = true, or (to \
-             knowingly override) set allow_insecure_transport = true",
+            "BUSBAR-3146: plaintext ldap:// to a non-loopback host with no STARTTLS would send the \
+             service and end-user credentials in cleartext, which busbar never does; use an \
+             ldaps:// URL or set start_tls = true",
         );
     }
     if lines.is_empty() {
@@ -474,29 +457,6 @@ fn check_settings(cfg: &LdapConfig) -> Result<(), String> {
 /// `{username}` where an attribute or a matching rule goes is refused here, not on the first
 /// login whose username is not a bare attribute name.
 const SAMPLE_USERNAME: &str = "user*()\\";
-
-/// Whether `pem` holds at least one certificate: every `CERTIFICATE` block's body is base64 of a
-/// DER SEQUENCE, and there is one. The connector parses it in full when it declares the need.
-fn holds_a_certificate(pem: &str) -> bool {
-    use base64::Engine as _;
-    const BEGIN: &str = "-----BEGIN CERTIFICATE-----";
-    const END: &str = "-----END CERTIFICATE-----";
-    let mut rest = pem;
-    let mut found = false;
-    while let Some(at) = rest.find(BEGIN) {
-        let after = &rest[at + BEGIN.len()..];
-        let Some(end) = after.find(END) else {
-            return false;
-        };
-        let body: String = after[..end].split_whitespace().collect();
-        match base64::engine::general_purpose::STANDARD.decode(body) {
-            Ok(der) if der.first() == Some(&ber::SEQUENCE) => found = true,
-            _ => return false,
-        }
-        rest = &after[end + END.len()..];
-    }
-    found
-}
 
 /// Would binding over this URL send credentials in CLEARTEXT on the network? True only for a
 /// plaintext `ldap://` scheme (not `ldaps://`), with STARTTLS off, to a NON-loopback host. `ldaps://`

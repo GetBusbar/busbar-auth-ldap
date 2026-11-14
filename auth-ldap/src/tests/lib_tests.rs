@@ -283,16 +283,20 @@ fn insecure_ldap_nonloopback_rejected() {
     );
 }
 
-/// ...unless the operator explicitly opts out with `allow_insecure_transport`.
+/// RED before the trust store: `allow_insecure_transport: true` let every bind password cross in
+/// clear. It is retired: refused with its code, whatever the URL (BUSBAR-3146).
 #[test]
-fn insecure_ldap_allowed_with_optout() {
-    let mut cfg = base_cfg();
-    cfg.url = "ldap://ad.corp.example:389".to_string();
-    cfg.allow_insecure_transport = true;
-    assert!(
-        LdapModule::new(cfg).is_ok(),
-        "the explicit allow_insecure_transport opt-out must be honored"
-    );
+fn insecure_transport_is_refused_whatever_the_url() {
+    for url in ["ldap://ad.corp.example:389", "ldaps://ad.corp.example:636"] {
+        let mut cfg = base_cfg();
+        cfg.url = url.to_string();
+        cfg.allow_insecure_transport = true;
+        let e = LdapModule::new(cfg).err().expect("refused");
+        assert!(
+            e.contains("settings.allow_insecure_transport: BUSBAR-3146"),
+            "{url}: {e}"
+        );
+    }
 }
 
 /// STARTTLS over `ldap://` is encrypted, so the plaintext guard must not fire.
@@ -379,7 +383,7 @@ fn query_or_fragment_cannot_hide_a_remote_host_behind_a_loopback_userinfo() {
         cfg.url = url.to_string();
         assert!(
             LdapModule::new(cfg).is_err(),
-            "{url} must be refused without allow_insecure_transport"
+            "{url} must be refused"
         );
     }
 }
@@ -548,10 +552,9 @@ fn bind_passwords_are_secure_required_and_plaintext_never_binds() {
     assert!(LdapModule::validate_settings(blob.as_bytes()).is_err());
 
     plain.allow_insecure_transport = true;
-    let opted = LdapModule::new(plain).unwrap();
     assert!(
-        !opted.guarded(&pw).secure_required(),
-        "only the explicit opt-out sends it unsecured"
+        LdapModule::new(plain).is_err(),
+        "no opt-out sends a password unsecured"
     );
 }
 
@@ -926,21 +929,18 @@ fn a_failed_unbind_is_ignored() {
     assert_eq!(p.roles, vec!["engineers".to_string()]);
 }
 
+/// RED before the trust store: the plugin carried its own CA (`ca_cert_pem`, layered on the public
+/// roots, never checked to be a CA or unexpired). It is retired: any value is refused by name with
+/// its code, and the CA belongs in `advanced.tls.destinations` (BUSBAR-3415).
 #[test]
-fn a_ca_bundle_with_a_non_der_block_holds_no_certificate() {
-    let good = include_str!("ca.pem");
-    assert!(
-        crate::holds_a_certificate(good),
-        "the LDAP test CA is a certificate"
-    );
-    let not_der = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";
-    assert!(!crate::holds_a_certificate(not_der));
-    assert!(!crate::holds_a_certificate(&format!("{good}\n{not_der}")));
-    assert!(!crate::holds_a_certificate(&format!("{not_der}{good}")));
-    let mut cfg = base_cfg();
-    cfg.ca_cert_pem = Some(not_der.to_string());
-    let e = LdapModule::new(cfg).err().expect("refused at boot");
-    assert!(e.contains("settings.ca_cert_pem: "), "{e}");
+fn a_plugin_ca_is_refused_and_named_to_the_trust_store() {
+    for pem in [include_str!("ca.pem"), "not a certificate"] {
+        let mut cfg = base_cfg();
+        cfg.ca_cert_pem = Some(pem.to_string());
+        let e = LdapModule::new(cfg).err().expect("refused at boot");
+        assert!(e.contains("settings.ca_cert_pem: BUSBAR-3415"), "{e}");
+        assert!(e.contains("advanced.tls.destinations"), "{e}");
+    }
 }
 
 fn search_cfg() -> LdapConfig {
@@ -1697,24 +1697,15 @@ fn the_plaintext_refusal_never_quotes_the_url_password() {
     assert!(e.starts_with("settings.url: "), "the key is named: {e}");
 }
 
-/// The `allow_insecure_transport` warning never logs the URL's userinfo.
+/// The retired `allow_insecure_transport` refusal never carries the URL's userinfo.
 #[test]
-fn the_insecure_transport_warning_never_logs_the_url_password() {
+fn the_insecure_transport_refusal_never_carries_the_url_password() {
     let url = format!("ldap://svc:{CANARY}@ad.corp.example:389");
-    let text = logged_text(|| {
-        assert!(
-            LdapModule::new(userinfo_cfg(&url, true)).is_ok(),
-            "opted out"
-        );
-    });
-    assert!(
-        text.contains("allow_insecure_transport"),
-        "the warning is logged: {text}"
-    );
-    assert!(
-        !text.contains(CANARY),
-        "the warning carried the password: {text}"
-    );
+    let e = LdapModule::new(userinfo_cfg(&url, true))
+        .err()
+        .expect("refused");
+    assert!(e.contains("allow_insecure_transport"), "{e}");
+    assert!(!e.contains(CANARY), "the refusal carried the password: {e}");
 }
 
 /// A failed connect's logged directory failure never carries the URL's userinfo.
