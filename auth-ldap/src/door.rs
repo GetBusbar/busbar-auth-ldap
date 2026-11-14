@@ -153,13 +153,17 @@ pub struct Ldap {
     reached: Mutex<Reached>,
 }
 
+/// Whether an identity kept at `at` is still within [`REACHED_TTL_NS`] at `now_ns` (always without
+/// a clock, or for an entry kept without one: the count bound still holds them).
+fn live(now_ns: Option<u64>, at: Option<u64>) -> bool {
+    now_ns.is_none_or(|now| at.is_none_or(|at| now.saturating_sub(at) < REACHED_TTL_NS))
+}
+
 /// Drop every kept identity older than [`REACHED_TTL_NS`] at `now_ns` (none without a clock, or for
 /// an entry kept without one: the count bound still holds them).
 fn sweep_reached(reached: &mut Reached, now_ns: Option<u64>) {
-    if let Some(now) = now_ns {
-        reached
-            .map
-            .retain(|_, (_, at, _)| at.is_none_or(|at| now.saturating_sub(at) < REACHED_TTL_NS));
+    if now_ns.is_some() {
+        reached.map.retain(|_, (_, at, _)| live(now_ns, *at));
     }
 }
 
@@ -191,14 +195,16 @@ fn keep_reached(
 /// The identity a short answer kept for `key`'s re-call, taken, unless it expired. Nothing else is
 /// left behind for that ticket SLOT: an op on the slot under another generation proves the earlier
 /// op is over. A call on no ticket (generation `0`, never minted) proves nothing and drops nothing.
+/// The take is keyed to its own ticket: other tickets' expired entries are left for the next keep's
+/// sweep, so a login's success path never sweeps the map for them.
 fn take_reached(reached: &mut Reached, key: (u32, u32), now_ns: Option<u64>) -> Option<Principal> {
-    sweep_reached(reached, now_ns);
     if key.1 != 0 {
         reached
             .map
             .retain(|&(slot, generation), _| slot != key.0 || generation == key.1);
     }
-    reached.map.remove(&key).map(|(_, _, p)| p)
+    let (_, at, p) = reached.map.remove(&key)?;
+    live(now_ns, at).then_some(p)
 }
 
 impl Ldap {
