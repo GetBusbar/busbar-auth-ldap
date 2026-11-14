@@ -50,6 +50,51 @@ pub(crate) mod filter;
 pub(crate) mod groups;
 pub(crate) mod migrate;
 
+/// Test-only counters for the per-login work WASTE-AUTH-SECRETS W6 bounds: filter renders,
+/// password guards built and directory entries cloned, on this thread.
+#[cfg(test)]
+pub(crate) mod counts {
+    use std::cell::Cell;
+
+    thread_local! {
+        static FILTER_RENDERS: Cell<u64> = const { Cell::new(0) };
+        static GUARDS: Cell<u64> = const { Cell::new(0) };
+        static ENTRY_CLONES: Cell<u64> = const { Cell::new(0) };
+    }
+
+    /// The counters at one instant.
+    #[derive(Debug, Clone, Copy)]
+    pub(crate) struct Snapshot {
+        pub(crate) filter_renders: u64,
+        pub(crate) guards: u64,
+        pub(crate) entry_clones: u64,
+    }
+
+    pub(crate) fn snapshot() -> Snapshot {
+        Snapshot {
+            filter_renders: FILTER_RENDERS.with(Cell::get),
+            guards: GUARDS.with(Cell::get),
+            entry_clones: ENTRY_CLONES.with(Cell::get),
+        }
+    }
+
+    fn bump(c: &'static std::thread::LocalKey<Cell<u64>>) {
+        c.with(|c| c.set(c.get() + 1));
+    }
+
+    pub(crate) fn filter_render() {
+        bump(&FILTER_RENDERS);
+    }
+
+    pub(crate) fn guard() {
+        bump(&GUARDS);
+    }
+
+    pub(crate) fn entry_clone() {
+        bump(&ENTRY_CLONES);
+    }
+}
+
 use conversation::{Conversation, Over, Wire};
 
 /// THE COMPILED-IN ENTRY, in the fleet's one form: a busbar build that links this crate as a row
@@ -295,6 +340,8 @@ impl LdapModule {
     /// `password` as a BIND carries it: an `ldaps://` URL, or STARTTLS, lets it go out only on a
     /// connection the host connector reports secured ([`Cred::secure_required`]).
     fn guarded(&self, password: &Cred) -> Cred {
+        #[cfg(test)]
+        counts::guard();
         let password = password.clone().require_secure_if(
             self.cfg
                 .url
@@ -765,6 +812,30 @@ pub(crate) enum SearchScope {
 /// A directory entry reduced to what the module reads: its DN and requested attributes.
 pub(crate) use codec::Entry as DirEntry;
 
+/// A completed search's entries, shared: the conversation keeps them once and every replay of the
+/// login hands out the same allocation, never a copy.
+pub(crate) type Entries = std::sync::Arc<Vec<DirEntry>>;
+
+/// The parts of one login that do not change across its wakes: the DN template's answer (direct
+/// mode) or the rendered user filter (search-then-bind), and both passwords as a BIND carries them
+/// ([`LdapModule::guarded`]). Built at the login's first wake, kept by the backend while the login
+/// is PENDING, and dropped (its guards wiped) when the login answers or is abandoned.
+pub(crate) struct LoginPlan {
+    direct_dn: Option<String>,
+    filter: Option<String>,
+    service_password: Cred,
+    user_password: Cred,
+}
+
+impl std::fmt::Debug for LoginPlan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LoginPlan")
+            .field("direct_dn", &self.direct_dn.is_some())
+            .field("filter", &self.filter.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
 /// The minimal LDAP operations `LdapModule::bind_and_identify` needs, abstracted behind a trait
 /// so the post-connect bind logic (result-code handling, ambiguity, group cap, roles, principal id)
 /// is UNIT-TESTABLE against a fake in-memory directory. The production impl
@@ -788,10 +859,19 @@ pub(crate) trait LdapBackend {
         scope: SearchScope,
         filter: &str,
         attrs: &[&str],
-    ) -> Result<Vec<DirEntry>, Io>;
+    ) -> Result<Entries, Io>;
 
     /// Best-effort unbind: a failure is ignored, only a pending stream is answered.
     fn unbind(&mut self) -> Result<(), Io>;
+
+    /// The plan a PENDING login left with this backend, taken (`None` = none: build one). A
+    /// backend that keeps no state across calls answers `None`, and the plan is rebuilt per call.
+    fn take_plan(&mut self) -> Option<LoginPlan> {
+        None
+    }
+
+    /// Keep `plan` for the login's next wake (it answered PENDING).
+    fn keep_plan(&mut self, _plan: LoginPlan) {}
 }
 
 /// Build the STABLE principal id from the user entry's DN: the DN the directory RETURNED for the
@@ -836,7 +916,21 @@ impl LdapModule {
         username: &str,
         password: &Cred,
     ) -> Result<Principal, BindError> {
-        let direct_dn = if self.cfg.user_search_filter.is_some() {
+        let plan = match ldap.take_plan() {
+            Some(plan) => plan,
+            None => self.plan_login(username, password)?,
+        };
+        let answer = self.identify_with(ldap, &plan);
+        if matches!(answer, Err(BindError::Pending)) {
+            ldap.keep_plan(plan);
+        }
+        answer
+    }
+
+    /// The login's prologue, once per login (WASTE-AUTH-SECRETS W6): the username's checks, the
+    /// DN template's answer or the rendered user filter, and both guarded passwords.
+    fn plan_login(&self, username: &str, password: &Cred) -> Result<LoginPlan, BindError> {
+        let (direct_dn, filter) = if let Some(filter_tpl) = &self.cfg.user_search_filter {
             if username.is_empty() || username.chars().any(char::is_control) {
                 tracing::info!(
                     module = "ldap",
@@ -845,9 +939,12 @@ impl LdapModule {
                 );
                 return Err(BindError::InvalidCredentials);
             }
-            None
+            #[cfg(test)]
+            counts::filter_render();
+            let filter = filter_tpl.replace("{username}", groups::escape_filter(username).as_str());
+            (None, Some(filter))
         } else {
-            Some(self.bind_dn_for(username).map_err(|reason| {
+            let dn = self.bind_dn_for(username).map_err(|reason| {
                 tracing::info!(
                     module = "ldap",
                     reason = "bad-username",
@@ -855,20 +952,35 @@ impl LdapModule {
                     "ldap login refused: the DN template refused the username"
                 );
                 BindError::InvalidCredentials
-            })?)
+            })?;
+            (Some(dn), None)
         };
-        ldap.connect()
-            .map_err(at(&format!("connect {}", shown_url(&self.cfg.url))))?;
+        let service_password = match (&filter, &self.cfg.bind_service_password) {
+            (Some(_), Some(pw)) => self.guarded(pw),
+            _ => Cred::empty(),
+        };
+        Ok(LoginPlan {
+            direct_dn,
+            filter,
+            service_password,
+            user_password: self.guarded(password),
+        })
+    }
 
-        let user_dn = if let Some(filter_tpl) = &self.cfg.user_search_filter {
+    /// One wake of the login under its `plan`: every operation that completed on an earlier wake
+    /// answers its kept result, the one in progress resumes.
+    fn identify_with<B: LdapBackend>(
+        &self,
+        ldap: &mut B,
+        plan: &LoginPlan,
+    ) -> Result<Principal, BindError> {
+        ldap.connect()
+            .map_err(|e| at(&format!("connect {}", shown_url(&self.cfg.url)))(e))?;
+
+        let user_dn = if let Some(filter) = &plan.filter {
             let svc_dn = self.cfg.bind_service_dn.as_deref().unwrap_or("");
-            let svc_pw = self
-                .cfg
-                .bind_service_password
-                .as_ref()
-                .map_or_else(Cred::empty, |pw| self.guarded(pw));
             let rc = ldap
-                .simple_bind(svc_dn, &svc_pw)
+                .simple_bind(svc_dn, &plan.service_password)
                 .map_err(at("service bind"))?;
             if rc != 0 {
                 return Err(BindError::Directory(format!(
@@ -876,12 +988,11 @@ impl LdapModule {
                     codec::rc_name(rc)
                 )));
             }
-            let filter = filter_tpl.replace("{username}", groups::escape_filter(username).as_str());
             let entries = ldap
                 .search(
                     &self.cfg.base_dn,
                     SearchScope::Subtree,
-                    &filter,
+                    filter,
                     &[NO_ATTRIBUTES],
                 )
                 .map_err(at("user search"))?;
@@ -895,7 +1006,7 @@ impl LdapModule {
                 );
                 return Err(BindError::InvalidCredentials);
             }
-            let Some(entry) = entries.into_iter().next() else {
+            let Some(entry) = entries.first() else {
                 tracing::info!(
                     module = "ldap",
                     reason = "no-match",
@@ -912,13 +1023,13 @@ impl LdapModule {
                 );
                 return Err(BindError::InvalidCredentials);
             }
-            entry.dn
+            entry.dn.clone()
         } else {
-            direct_dn.unwrap_or_default()
+            plan.direct_dn.clone().unwrap_or_default()
         };
 
         let rc = ldap
-            .simple_bind(&user_dn, &self.guarded(password))
+            .simple_bind(&user_dn, &plan.user_password)
             .map_err(at("bind"))?;
         if rc == LDAP_INVALID_CREDENTIALS {
             tracing::info!(
@@ -951,7 +1062,7 @@ impl LdapModule {
                 if rc == LDAP_NO_SUCH_OBJECT || rc == LDAP_INSUFFICIENT_ACCESS =>
             {
                 refused = Some(rc);
-                Vec::new()
+                Entries::default()
             }
             read => read.map_err(at("group read"))?,
         };
@@ -972,7 +1083,7 @@ impl LdapModule {
             );
         }
 
-        let mut group_dns: Vec<String> = Vec::new();
+        let mut group_dns: Vec<&str> = Vec::new();
 
         let mut entry_dn: Option<String> = None;
         if entries.is_empty() && refused.is_none() {
@@ -984,7 +1095,7 @@ impl LdapModule {
                  the login carries no roles"
             );
         }
-        if let Some(entry) = entries.into_iter().next() {
+        if let Some(entry) = entries.first() {
             if !entry.dn.trim().is_empty() {
                 entry_dn = Some(entry.dn.clone());
             }
@@ -992,7 +1103,7 @@ impl LdapModule {
             let want = attribute_type(&self.cfg.group_attr);
             let mut attributes: Vec<_> = entry
                 .attrs
-                .into_iter()
+                .iter()
                 .filter(|(description, _)| attribute_type(description).eq_ignore_ascii_case(want))
                 .collect();
             attributes.sort_by(|(a, _), (b, _)| a.cmp(b));
@@ -1023,16 +1134,21 @@ impl LdapModule {
             let mut partial = 0_usize;
             let mut first_partial = None;
             for (description, values) in attributes {
-                if let Some(range) = partial_range(&description) {
+                if let Some(range) = partial_range(description) {
                     partial += 1;
                     if partial == 1 {
                         first_partial = Some((
-                            codec::shown(&description),
+                            codec::shown(description),
                             codec::shown(&range["range=".len()..]),
                         ));
                     }
                 }
-                group_dns.extend(values.into_iter().take(MAX_GROUP_VALUES - group_dns.len()));
+                group_dns.extend(
+                    values
+                        .iter()
+                        .map(String::as_str)
+                        .take(MAX_GROUP_VALUES - group_dns.len()),
+                );
             }
             if let Some((attribute, range)) = first_partial {
                 tracing::warn!(
@@ -1046,7 +1162,7 @@ impl LdapModule {
             }
         }
 
-        let roles = groups::roles_from_group_dns(&group_dns, self.cfg.role_from);
+        let roles = groups::roles_from(&group_dns, self.cfg.role_from);
         let mut principal =
             Principal::from_id(principal_id(entry_dn.as_deref().unwrap_or(&user_dn)));
         principal.roles = roles;

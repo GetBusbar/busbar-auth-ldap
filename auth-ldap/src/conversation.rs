@@ -23,7 +23,7 @@ use busbar_contract::abi::sdk::cred::{Cred, SealedWrite};
 
 use crate::ber;
 use crate::codec::{self, Message, Reply};
-use crate::{DirEntry, Io, LdapBackend, SearchScope};
+use crate::{DirEntry, Entries, Io, LdapBackend, LoginPlan, SearchScope};
 
 /// THE BYTE STREAM a conversation runs over. Every call answers [`Poll::Pending`] when it cannot
 /// finish yet (the caller answers PENDING and is called again on its wake, making the same call
@@ -139,7 +139,8 @@ impl Endpoint {
 enum Kept {
     Connected,
     Bound(u32),
-    Found(Vec<DirEntry>),
+    /// Kept once, moved in; a replay hands out the same allocation.
+    Found(Entries),
     /// A search the directory answered with a non-zero result: its code and text.
     Refused(u32, String),
     Unbound,
@@ -249,6 +250,8 @@ const READ_CHUNK: usize = 16 * 1024;
 #[derive(Debug)]
 pub struct Conversation {
     kept: Vec<Kept>,
+    /// The login's prologue, built at its first wake ([`LoginPlan`]).
+    plan: Option<LoginPlan>,
     doing: Option<Doing>,
     inbound: Vec<u8>,
     buf: Box<[u8]>,
@@ -268,6 +271,7 @@ impl Conversation {
     pub fn new() -> Self {
         Self {
             kept: Vec::new(),
+            plan: None,
             doing: None,
             inbound: Vec::new(),
             buf: vec![0; READ_CHUNK].into_boxed_slice(),
@@ -324,7 +328,8 @@ impl<'a, W: Wire> Over<'a, W> {
         }
     }
 
-    /// The kept answer of the next operation, or `None` when it is the one to run.
+    /// The kept answer of the next operation, or `None` when it is the one to run. A kept search
+    /// is shared ([`Entries`]), so this copies no entry.
     fn kept(&mut self) -> Option<Kept> {
         let k = self.conv.kept.get(self.op).cloned();
         self.op += 1;
@@ -641,7 +646,7 @@ impl<W: Wire> LdapBackend for Over<'_, W> {
         scope: SearchScope,
         filter: &str,
         attrs: &[&str],
-    ) -> Result<Vec<DirEntry>, Io> {
+    ) -> Result<Entries, Io> {
         match self.kept() {
             Some(Kept::Found(entries)) => return Ok(entries),
             Some(Kept::Refused(rc, text)) => return Err(Io::Refused { rc, text }),
@@ -670,13 +675,14 @@ impl<W: Wire> LdapBackend for Over<'_, W> {
                     }
                 }
                 Reply::Done(r) if r.rc == 0 => {
-                    let entries = self
-                        .conv
-                        .doing
-                        .as_mut()
-                        .map(|d| std::mem::take(&mut d.entries))
-                        .unwrap_or_default();
-                    self.keep(Kept::Found(entries.clone()));
+                    let entries: Entries = std::sync::Arc::new(
+                        self.conv
+                            .doing
+                            .as_mut()
+                            .map(|d| std::mem::take(&mut d.entries))
+                            .unwrap_or_default(),
+                    );
+                    self.keep(Kept::Found(std::sync::Arc::clone(&entries)));
                     return Ok(entries);
                 }
 
@@ -711,6 +717,14 @@ impl<W: Wire> LdapBackend for Over<'_, W> {
         self.send()?;
         self.keep(Kept::Unbound);
         Ok(())
+    }
+
+    fn take_plan(&mut self) -> Option<LoginPlan> {
+        self.conv.plan.take()
+    }
+
+    fn keep_plan(&mut self, plan: LoginPlan) {
+        self.conv.plan = Some(plan);
     }
 }
 

@@ -854,7 +854,7 @@ impl LdapBackend for FakeLdap {
         scope: SearchScope,
         filter: &str,
         attrs: &[&str],
-    ) -> Result<Vec<DirEntry>, Io> {
+    ) -> Result<crate::Entries, Io> {
         let label = match scope {
             SearchScope::Base => "base",
             SearchScope::Subtree => "subtree",
@@ -870,7 +870,7 @@ impl LdapBackend for FakeLdap {
                 if self.subtree_err {
                     return Err("transport failure on user search".to_string().into());
                 }
-                Ok(self.search_entries.clone())
+                Ok(std::sync::Arc::new(self.search_entries.clone()))
             }
 
             SearchScope::Base => {
@@ -878,7 +878,7 @@ impl LdapBackend for FakeLdap {
                     return Err("transport failure on group read".to_string().into());
                 }
                 if self.base_empty {
-                    return Ok(Vec::new());
+                    return Ok(crate::Entries::default());
                 }
                 let mut attrs = HashMap::new();
                 if !self.group_values.is_empty() {
@@ -887,14 +887,14 @@ impl LdapBackend for FakeLdap {
                 for (k, v) in &self.extra_attrs {
                     attrs.insert(k.clone(), v.clone());
                 }
-                Ok(vec![DirEntry {
+                Ok(std::sync::Arc::new(vec![DirEntry {
                     dn: self
                         .entry_dn
                         .clone()
                         .or_else(|| self.binds.last().cloned())
                         .unwrap_or_default(),
                     attrs,
-                }])
+                }]))
             }
         }
     }
@@ -1684,7 +1684,7 @@ impl LdapBackend for Unreachable {
         _: SearchScope,
         _: &str,
         _: &[&str],
-    ) -> Result<Vec<DirEntry>, Io> {
+    ) -> Result<crate::Entries, Io> {
         unreachable!("no search without a connection")
     }
     fn unbind(&mut self) -> Result<(), Io> {

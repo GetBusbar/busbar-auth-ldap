@@ -24,11 +24,18 @@ use crate::RoleFrom;
 /// Map the raw group-membership DN values off the directory to [`crate::Principal`] role strings,
 /// honoring [`RoleFrom`], de-duplicated and order-preserving.
 pub fn roles_from_group_dns(group_dns: &[String], mode: RoleFrom) -> Vec<String> {
+    roles_from(group_dns, mode)
+}
+
+/// [`roles_from_group_dns`] over borrowed values: the login maps the kept group read in place,
+/// without copying its values (WASTE-AUTH-SECRETS W6).
+pub(crate) fn roles_from<S: AsRef<str>>(group_dns: &[S], mode: RoleFrom) -> Vec<String> {
     let mut out: Vec<String> = Vec::with_capacity(group_dns.len());
 
     let mut seen: HashSet<String> = HashSet::with_capacity(group_dns.len());
     let mut omitted = 0_usize;
     for dn in group_dns {
+        let dn = dn.as_ref();
         let role = match mode {
             RoleFrom::Cn => match first_cn(dn) {
                 Some(cn) if !cn.is_empty() => cn,

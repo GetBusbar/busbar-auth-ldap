@@ -1606,7 +1606,7 @@ fn message_ids_wrap_past_i32_max_to_one() {
 #[test]
 fn stream_and_reply_failures_end_the_operation_in_their_own_words() {
     use crate::{Io, LdapBackend, SearchScope};
-    let failed = |r: Result<Vec<crate::DirEntry>, Io>| match r {
+    let failed = |r: Result<crate::Entries, Io>| match r {
         Err(Io::Failed(e)) => e,
         r => panic!("{r:?}"),
     };
