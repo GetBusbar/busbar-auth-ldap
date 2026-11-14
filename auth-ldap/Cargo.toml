@@ -21,6 +21,7 @@ base64 = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tracing = { workspace = true }
+foldhash = { workspace = true }
 # The bytes a credential is captured from (a resolved secret, a submitted password) are moved into
 # the chip's `Cred` in a buffer wiped on drop.
 zeroize = { workspace = true }

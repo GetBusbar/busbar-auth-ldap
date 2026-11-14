@@ -39,14 +39,14 @@ fn convert(document: &mut Value, from: &str, migrated: &mut Migrated) {
             Value::String(template) => {
                 let sample = template.replace(
                     "{username}",
-                    &crate::groups::escape_filter(crate::SAMPLE_USERNAME),
+                    &crate::groups::escaped(crate::SAMPLE_USERNAME).to_string(),
                 );
                 if !template.contains("{username}") {
                     migrated.report.push(FILTER_TODO.into());
-                } else if crate::filter::encode(&sample).is_ok() {
+                } else if crate::filter::encode_into(&sample, &mut Vec::new()).is_ok() {
                     // Already current syntax: retain spelling and make reruns a no-op.
                 } else if !template.starts_with(['(', '&', '|', '!'])
-                    && crate::filter::encode(&format!("({sample})")).is_ok()
+                    && crate::filter::encode_into(&format!("({sample})"), &mut Vec::new()).is_ok()
                 {
                     // A bare item (never an AND, OR or NOT) was the old parser's only
                     // alternative to a parenthesised filter. The strict parser validates the equivalent wrapped item, with

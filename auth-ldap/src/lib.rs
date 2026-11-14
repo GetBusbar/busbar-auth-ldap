@@ -514,8 +514,11 @@ fn check_settings(cfg: &LdapConfig) -> Result<(), String> {
                 "user_search_filter",
                 "must contain the `{username}` placeholder",
             );
-        } else if filter::encode(&f.replace("{username}", &groups::escape_filter(SAMPLE_USERNAME)))
-            .is_err()
+        } else if filter::encode_into(
+            &f.replace("{username}", &groups::escaped(SAMPLE_USERNAME).to_string()),
+            &mut Vec::new(),
+        )
+        .is_err()
         {
             refuse(
                 "user_search_filter",
@@ -958,6 +961,14 @@ pub(crate) trait LdapBackend {
     fn keep_plan(&mut self, _plan: LoginPlan) {}
 }
 
+/// `s` lowercased by Unicode rules into `out` (cleared first): exactly what `str::to_lowercase` makes
+/// of it, final sigma included, which std offers only through that call. A non-ASCII DN is the one
+/// caller that needs it (an ASCII one is lowered in place).
+pub(crate) fn lowercase_unicode(s: &str, out: &mut String) {
+    out.clear();
+    out.push_str(&s.to_lowercase());
+}
+
 /// Build the STABLE principal id from the user entry's DN: the DN the directory RETURNED for the
 /// bound entry (the group read's objectName) when it returned one, else the DN bound as. The
 /// submitted username is user-controlled in its CASING (`Alice`/`alice`), its spacing
@@ -1069,13 +1080,8 @@ impl LdapModule {
                     codec::rc_name(rc)
                 )));
             }
-            // A username with nothing to escape (the common case) goes in as it is: no escaped copy.
-            let filter = if username.contains(['*', '(', ')', '\\', '\0']) {
-                filter_tpl.replace("{username}", groups::escape_filter(username).as_str())
-            } else {
-                filter_tpl.replace("{username}", username)
-            };
-            found_user = ldap
+            let filter = filter_tpl.replace("{username}", &groups::escaped(username).to_string());
+            let entries = ldap
                 .search(
                     &self.cfg.base_dn,
                     SearchScope::Subtree,
@@ -1228,8 +1234,8 @@ impl LdapModule {
                     partial += 1;
                     if partial == 1 {
                         first_partial = Some((
-                            codec::shown(description),
-                            codec::shown(&range["range=".len()..]),
+                            codec::Shown(&description).to_string(),
+                            codec::Shown(&range["range=".len()..]).to_string(),
                         ));
                     }
                 }
@@ -1252,8 +1258,15 @@ impl LdapModule {
             }
         }
 
-        let roles = groups::roles_of(&group_dns, self.cfg.role_from);
-        let mut principal = Principal::from_id(principal_id(entry_dn.unwrap_or(user_dn)));
+        let mut roles = Vec::new();
+        groups::roles_from_group_dns_into(
+            &group_dns,
+            self.cfg.role_from,
+            &mut roles,
+            &mut String::new(),
+        );
+        let mut principal =
+            Principal::from_id(principal_id(entry_dn.as_deref().unwrap_or(&user_dn)));
         principal.roles = roles;
         Ok(principal)
     }

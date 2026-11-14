@@ -13,6 +13,8 @@
 
 use std::borrow::Cow;
 
+use foldhash::{HashMap, HashMapExt};
+
 use busbar_contract::abi::sdk::chip::{CredentialPart, SealedValue};
 use busbar_contract::abi::sdk::cred::{Cred, Seal};
 
@@ -75,42 +77,88 @@ pub const SCOPE_BASE: i64 = 0;
 /// SEARCH scope `wholeSubtree`.
 pub const SCOPE_SUBTREE: i64 = 2;
 
-/// One LDAPMessage around `op`.
-fn message(id: i32, op: &[u8]) -> Vec<u8> {
-    let mut content = Vec::with_capacity(op.len() + 6);
-    ber::int(&mut content, ber::INTEGER, i64::from(id));
-    content.extend_from_slice(op);
-    ber::element(ber::SEQUENCE, &content)
+/// An LDAPMessage around the operation `op_tag` whose content `body` writes, appended to `out`.
+fn message_into(
+    out: &mut Vec<u8>,
+    id: i32,
+    op_tag: u8,
+    body: impl FnOnce(&mut Vec<u8>) -> Option<()>,
+) -> Option<()> {
+    ber::nest(out, ber::SEQUENCE, |out| {
+        ber::int(out, ber::INTEGER, i64::from(id));
+        ber::nest(out, op_tag, body)
+    })
 }
 
 /// An LDAPv3 simple BIND, with its password held only in sealed custody.
-/// The owner builds the public BER prefix; the chip appends the opaque credential
-/// and carries its secure-connection requirement into the completed message.
-pub(crate) fn simple_bind(id: i32, dn: &str, password: &Cred) -> Seal {
-    let mut bind = Vec::new();
-    ber::int(&mut bind, ber::INTEGER, 3);
-    ber::tlv(&mut bind, ber::OCTET_STRING, dn.as_bytes());
-    ber::push_header(&mut bind, 0x80, password.len()); // authentication: simple [0]
-
-    let mut content = Vec::new();
-    ber::int(&mut content, ber::INTEGER, i64::from(id));
-    ber::push_header(&mut content, 0x60, bind.len() + password.len()); // BindRequest
-    content.extend_from_slice(&bind);
-    let mut prefix = Vec::new();
-    ber::push_header(&mut prefix, ber::SEQUENCE, content.len() + password.len());
-    prefix.extend_from_slice(&content);
-
-    SealedValue::compose(&[
-        CredentialPart::Public(&prefix),
+/// The owner builds the public BER prefix in `prefix` (a buffer the caller reuses; it is left
+/// empty); the chip appends the opaque credential and carries its secure-connection requirement
+/// into the completed message.
+pub(crate) fn simple_bind_into(id: i32, dn: &str, password: &Cred, prefix: &mut Vec<u8>) -> Seal {
+    prefix.clear();
+    // The credential's octets close the BindRequest and the message but are not in `prefix`:
+    // both lengths count them (`extra`).
+    let held = password.len();
+    ber::nest_ext(prefix, ber::SEQUENCE, held, |prefix| {
+        ber::int(prefix, ber::INTEGER, i64::from(id));
+        // BindRequest
+        ber::nest_ext(prefix, 0x60, held, |prefix| {
+            ber::int(prefix, ber::INTEGER, 3);
+            ber::tlv(prefix, ber::OCTET_STRING, dn.as_bytes());
+            ber::push_header(prefix, 0x80, held); // authentication: simple [0]
+            Some(())
+        })
+    });
+    let sealed = SealedValue::compose(&[
+        CredentialPart::Public(prefix),
         CredentialPart::Credential(password),
     ])
-    .field()
+    .field();
+    prefix.clear();
+    sealed
 }
 
-/// A SEARCH under `base` at `scope` (`SCOPE_*`) for `filter`, asking for `attrs`.
+/// An LDAPv3 simple BIND as [`simple_bind_into`] builds it, on a buffer of its own.
+#[cfg(test)]
+pub(crate) fn simple_bind(id: i32, dn: &str, password: &Cred) -> Seal {
+    simple_bind_into(id, dn, password, &mut Vec::new())
+}
+
+/// Append a SEARCH under `base` at `scope` (`SCOPE_*`) for `filter`, asking for `attrs`, to `out`.
+///
+/// # Errors
+/// The filter does not parse: [`filter::PARSE_ERROR`] (`out` as it was).
+pub fn search_into(
+    out: &mut Vec<u8>,
+    id: i32,
+    base: &str,
+    scope: i64,
+    filter: &str,
+    attrs: &[&str],
+) -> Result<(), &'static str> {
+    message_into(out, id, SEARCH_REQUEST, |out| {
+        ber::tlv(out, ber::OCTET_STRING, base.as_bytes());
+        ber::int(out, ber::ENUMERATED, scope);
+        ber::int(out, ber::ENUMERATED, 0);
+        ber::int(out, ber::INTEGER, 0);
+        ber::int(out, ber::INTEGER, 0);
+        ber::boolean(out, ber::BOOLEAN, false);
+        filter::encode_into(filter, out).ok()?;
+        ber::nest(out, ber::SEQUENCE, |out| {
+            for a in attrs {
+                ber::tlv(out, ber::OCTET_STRING, a.as_bytes());
+            }
+            Some(())
+        })
+    })
+    .ok_or(filter::PARSE_ERROR)
+}
+
+/// A SEARCH as [`search_into`] writes it, on a buffer of its own.
 ///
 /// # Errors
 /// The filter does not parse: [`filter::PARSE_ERROR`].
+#[cfg(test)]
 pub fn search(
     id: i32,
     base: &str,
@@ -118,84 +166,40 @@ pub fn search(
     filter: &str,
     attrs: &[&str],
 ) -> Result<Vec<u8>, &'static str> {
-    let filter = filter::encode(filter)?;
-    // Every length is known before a byte is written, so the message is written once, front to
-    // back, into one buffer of exactly its size (no nested element copied into its parent).
-    let list_len: usize = attrs.iter().map(|a| ber::tlv_len(a.len())).sum();
-    let op_len = ber::tlv_len(base.len())
-        + ber::int_len(scope)
-        + ber::int_len(0) * 3
-        + ber::tlv_len(1)
-        + filter.len()
-        + ber::tlv_len(list_len);
-    let content_len = ber::int_len(i64::from(id)) + ber::tlv_len(op_len);
-    let total = ber::tlv_len(content_len);
-    let mut out = Vec::with_capacity(total);
-    ber::push_header(&mut out, ber::SEQUENCE, content_len);
-    ber::int(&mut out, ber::INTEGER, i64::from(id));
-    ber::push_header(&mut out, SEARCH_REQUEST, op_len);
-    ber::tlv(&mut out, ber::OCTET_STRING, base.as_bytes());
-    ber::int(&mut out, ber::ENUMERATED, scope);
-
-    ber::int(&mut out, ber::ENUMERATED, 0);
-    ber::int(&mut out, ber::INTEGER, 0);
-    ber::int(&mut out, ber::INTEGER, 0);
-    ber::boolean(&mut out, ber::BOOLEAN, false);
-    out.extend_from_slice(&filter);
-    ber::push_header(&mut out, ber::SEQUENCE, list_len);
-    for a in attrs {
-        ber::tlv(&mut out, ber::OCTET_STRING, a.as_bytes());
-    }
-    debug_assert_eq!(out.len(), total, "sized exactly");
+    let mut out = Vec::new();
+    search_into(&mut out, id, base, scope, filter, attrs)?;
     Ok(out)
 }
 
-/// [`search`] as it was built before it was sized up front (nested elements copied into their
-/// parents): the oracle its bytes are pinned against.
-#[cfg(test)]
-pub(crate) fn search_nested(
-    id: i32,
-    base: &str,
-    scope: i64,
-    filter: &str,
-    attrs: &[&str],
-) -> Result<Vec<u8>, &'static str> {
-    let filter = filter::encode(filter)?;
-    let mut op = Vec::new();
-    ber::tlv(&mut op, ber::OCTET_STRING, base.as_bytes());
-    ber::tlv(&mut op, ber::ENUMERATED, &ber::int_content(scope));
-    ber::tlv(&mut op, ber::ENUMERATED, &ber::int_content(0));
-    ber::tlv(&mut op, ber::INTEGER, &ber::int_content(0));
-    ber::tlv(&mut op, ber::INTEGER, &ber::int_content(0));
-    ber::boolean(&mut op, ber::BOOLEAN, false);
-    op.extend_from_slice(&filter);
-    let mut list = Vec::new();
-    for a in attrs {
-        ber::tlv(&mut list, ber::OCTET_STRING, a.as_bytes());
-    }
-    ber::tlv(&mut op, ber::SEQUENCE, &list);
-    let mut content = Vec::new();
-    ber::tlv(&mut content, ber::INTEGER, &ber::int_content(i64::from(id)));
-    content.extend_from_slice(&ber::element(SEARCH_REQUEST, &op));
-    Ok(ber::element(ber::SEQUENCE, &content))
+/// Append an UNBIND to `out`.
+pub fn unbind_into(out: &mut Vec<u8>, id: i32) {
+    message_into(out, id, UNBIND_REQUEST, |_| Some(()));
 }
 
-/// An UNBIND.
+/// An UNBIND on a buffer of its own.
+#[cfg(test)]
 #[must_use]
 pub fn unbind(id: i32) -> Vec<u8> {
-    message(id, &ber::element(UNBIND_REQUEST, &[]))
+    let mut out = Vec::new();
+    unbind_into(&mut out, id);
+    out
 }
 
-/// The StartTLS extended request.
+/// Append the StartTLS extended request to `out`.
+pub fn start_tls_into(out: &mut Vec<u8>, id: i32) {
+    message_into(out, id, EXTENDED_REQUEST, |out| {
+        ber::tlv(out, REQUEST_NAME, START_TLS_OID.as_bytes());
+        Some(())
+    });
+}
+
+/// The StartTLS extended request on a buffer of its own.
+#[cfg(test)]
 #[must_use]
 pub fn start_tls(id: i32) -> Vec<u8> {
-    message(
-        id,
-        &ber::element(
-            EXTENDED_REQUEST,
-            &ber::element(REQUEST_NAME, START_TLS_OID.as_bytes()),
-        ),
-    )
+    let mut out = Vec::new();
+    start_tls_into(&mut out, id);
+    out
 }
 
 /// An LDAPResult: the code, the matched DN and the diagnostic text.
@@ -299,28 +303,34 @@ pub const fn rc_name(rc: u32) -> &'static str {
 /// The most characters of the directory's own text (a matched DN, a diagnostic) a result shows.
 const SHOWN_TEXT: usize = 128;
 
-/// The directory's text `t` as a result shows it: its first [`SHOWN_TEXT`] characters (then `...`),
-/// escaped (`\n`, `\u{1b}`, ...) so no newline or control character reaches a log line raw.
-pub(crate) fn shown(t: &str) -> String {
-    let mut out = String::with_capacity(t.len().min(SHOWN_TEXT) + 3);
-    out.extend(t.chars().take(SHOWN_TEXT).flat_map(char::escape_debug));
-    if t.chars().nth(SHOWN_TEXT).is_some() {
-        out.push_str("...");
+/// The directory's text as a result shows it: its first [`SHOWN_TEXT`] characters (then `...`),
+/// escaped (`\n`, `\u{1b}`, ...) so no newline or control character reaches a log line raw. It
+/// writes straight into whatever it is formatted into.
+pub(crate) struct Shown<'a>(pub(crate) &'a str);
+
+impl std::fmt::Display for Shown<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for c in self.0.chars().take(SHOWN_TEXT) {
+            write!(f, "{}", c.escape_debug())?;
+        }
+        if self.0.chars().nth(SHOWN_TEXT).is_some() {
+            f.write_str("...")?;
+        }
+        Ok(())
     }
-    out
 }
 
 impl std::fmt::Display for LdapResult {
     /// The words for an operation that did not succeed (as `LdapError::LdapResult` words it), the
-    /// directory's matched DN and diagnostic escaped and capped ([`shown`]): they are far-end text.
+    /// directory's matched DN and diagnostic escaped and capped ([`Shown`]): they are far-end text.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
             "LDAP operation result: rc={} ({}), dn: \"{}\", text: \"{}\"",
             self.rc,
             rc_name(self.rc),
-            shown(&self.matched),
-            shown(&self.text)
+            Shown(&self.matched),
+            Shown(&self.text)
         )
     }
 }
@@ -352,13 +362,20 @@ pub struct Message {
     pub reply: Reply,
 }
 
-fn text(bytes: &[u8], what: &'static str) -> Result<String, BerError> {
-    std::str::from_utf8(bytes)
-        .map(crate::owned)
-        .map_err(|_| BerError::Malformed(what))
+/// An owned copy of `s`, built in the caller's `scratch` and moved out of it: the one exact-size
+/// allocation of a string the module keeps past the message it was read from.
+pub(crate) fn own(scratch: &mut String, s: &str) -> String {
+    scratch.clear();
+    scratch.push_str(s);
+    std::mem::take(scratch)
 }
 
-fn lossy_text(bytes: &[u8], budget: &mut usize) -> Result<String, BerError> {
+fn text(bytes: &[u8], what: &'static str, scratch: &mut String) -> Result<String, BerError> {
+    let s = std::str::from_utf8(bytes).map_err(|_| BerError::Malformed(what))?;
+    Ok(own(scratch, s))
+}
+
+fn lossy_text(bytes: &[u8], budget: &mut usize, scratch: &mut String) -> Result<String, BerError> {
     let mut remaining = bytes;
     let mut len = 0;
     loop {
@@ -377,23 +394,26 @@ fn lossy_text(bytes: &[u8], budget: &mut usize) -> Result<String, BerError> {
         }
     }
     charge(budget, len)?;
-    // Text that is UTF-8 already is copied once; repaired text is the one String the repair made.
     Ok(match String::from_utf8_lossy(bytes) {
-        Cow::Borrowed(valid) => crate::owned(valid),
+        Cow::Borrowed(valid) => own(scratch, valid),
         Cow::Owned(repaired) => repaired,
     })
 }
 
 /// An LDAPResult's three leading components; what follows them (a referral, an
 /// ExtendedResponse's name) is not read.
-fn ldap_result(content: &[u8], budget: &mut usize) -> Result<LdapResult, BerError> {
+fn ldap_result(
+    content: &[u8],
+    budget: &mut usize,
+    scratch: &mut String,
+) -> Result<LdapResult, BerError> {
     let (code, rest) = ber::expect(content, ber::ENUMERATED, "a result without its code")?;
     let rc = u32::try_from(ber::int_value(code)?)
         .map_err(|_| BerError::Malformed("a result code out of range"))?;
     let (matched, rest) = ber::expect(rest, ber::OCTET_STRING, "a result without its matched DN")?;
     let (diag, _) = ber::expect(rest, ber::OCTET_STRING, "a result without its diagnostic")?;
-    let matched = lossy_text(matched, budget)?;
-    let diag = lossy_text(diag, budget)?;
+    let matched = lossy_text(matched, budget, scratch)?;
+    let diag = lossy_text(diag, budget, scratch)?;
     Ok(LdapResult {
         rc,
         matched,
@@ -404,17 +424,18 @@ fn ldap_result(content: &[u8], budget: &mut usize) -> Result<LdapResult, BerErro
 /// An entry, decoded within `budget` ([`DECODE_BUDGET`]): every string it keeps is charged as it
 /// is made, and an attribute keeps at most [`MAX_VALUES_KEPT`] values, so what a hostile reply
 /// costs is bounded WHILE it decodes. `warned` counts the operation's value warn lines
-/// ([`MAX_VALUE_WARNS`]). Only the attributes `wanted` names are kept: the others are read,
-/// charged, counted and warned of the same, but none of their text is copied.
+/// ([`MAX_VALUE_WARNS`]). Only the attributes `wanted` names are kept: the others are charged and
+/// counted the same but never become strings.
 fn entry(
     content: &[u8],
     budget: &mut usize,
     warned: &mut u32,
+    scratch: &mut String,
     wanted: &dyn Fn(&str) -> bool,
 ) -> Result<Entry, BerError> {
     let (dn, rest) = ber::expect(content, ber::OCTET_STRING, "an entry without its DN")?;
     charge(budget, dn.len())?;
-    let dn = text(dn, "an entry DN that is not UTF-8")?;
+    let dn = text(dn, "an entry DN that is not UTF-8", scratch)?;
     let (mut list, _) = ber::expect(rest, ber::SEQUENCE, "an entry without its attributes")?;
     let mut found = Entry {
         dn,
@@ -432,29 +453,15 @@ fn entry(
         let name = std::str::from_utf8(name)
             .map_err(|_| BerError::Malformed("an attribute type that is not UTF-8"))?;
         let (mut vals, _) = ber::expect(rest, ber::SET, "an attribute without its values")?;
-        // The name is copied once, for the map's own key (only when it is new and wanted); the
-        // warn lines below read the borrowed one.
         let mut values = if wanted(name) {
-            if !found.attrs.contains_key(name) {
-                found.attrs.insert(crate::owned(name), Vec::new());
+            if !attrs.contains_key(name) {
+                attrs.insert(own(scratch, name), Vec::new());
             }
-            Some(
-                found
-                    .attrs
-                    .get_mut(name)
-                    .ok_or(BerError::Malformed("an attribute type"))?,
-            )
+            attrs.get_mut(name)
         } else {
             None
         };
-        // How many values the attribute keeps (or, unwanted, would keep): the cap counts them.
         let mut held = values.as_ref().map_or(0, |v| v.len());
-        if let Some(values) = values.as_mut() {
-            // Sized once for the values it can keep (the elements were validated whole already):
-            // no regrowth while a 4096-value group list decodes.
-            let room = MAX_VALUES_KEPT.saturating_sub(held);
-            values.reserve(count_elements(vals).min(room));
-        }
         let mut dropped = 0_usize;
         let mut skipped = 0_usize;
         while !vals.is_empty() {
@@ -467,7 +474,7 @@ fn entry(
                 Ok(s) if held < MAX_VALUES_KEPT => {
                     charge(budget, s.len())?;
                     if let Some(values) = values.as_mut() {
-                        values.push(crate::owned(s));
+                        values.push(own(scratch, s));
                     }
                     held += 1;
                 }
@@ -482,7 +489,7 @@ fn entry(
             tracing::warn!(
                 module = "ldap",
                 reason = "not-utf8-values",
-                attribute = %shown(name),
+                attribute = %Shown(name),
                 dropped,
                 kept = held,
                 "ldap attribute values that are not UTF-8 were dropped"
@@ -492,7 +499,7 @@ fn entry(
             tracing::warn!(
                 module = "ldap",
                 reason = "over-cap",
-                attribute = %shown(name),
+                attribute = %Shown(name),
                 kept = held,
                 skipped,
                 "ldap attribute values past the per-attribute cap were skipped"
@@ -518,8 +525,8 @@ fn count_elements(mut content: &[u8]) -> usize {
 
 /// Decode one whole message (exactly the bytes [`ber::frame`] measured), charging what it decodes
 /// to `budget`: what remains of one operation's [`DECODE_BUDGET`]. `warned` is how many value warn
-/// lines the operation has logged so far ([`MAX_VALUE_WARNS`]); an entry keeps only the attributes
-/// `wanted` names.
+/// lines the operation has logged so far ([`MAX_VALUE_WARNS`]); `scratch` is the buffer the strings
+/// it keeps are built in; an entry keeps only the attributes `wanted` names.
 ///
 /// # Errors
 /// [`BerError::Malformed`] for anything that is not an LDAPMessage, [`BerError::Overrun`] for a
@@ -528,6 +535,7 @@ pub fn decode_filtered(
     bytes: &[u8],
     budget: &mut usize,
     warned: &mut u32,
+    scratch: &mut String,
     wanted: &dyn Fn(&str) -> bool,
 ) -> Result<Message, BerError> {
     let (content, rest) = ber::expect(bytes, ber::SEQUENCE, "a message that is not a SEQUENCE")?;
@@ -546,17 +554,17 @@ pub fn decode_filtered(
 
     let (op, _) = ber::read(rest)?;
     let reply = match op.tag {
-        BIND_RESPONSE => Reply::Bind(ldap_result(op.content, budget)?),
-        SEARCH_RESULT_ENTRY => Reply::Entry(entry(op.content, budget, warned, wanted)?),
+        BIND_RESPONSE => Reply::Bind(ldap_result(op.content, budget, scratch)?),
+        SEARCH_RESULT_ENTRY => Reply::Entry(entry(op.content, budget, warned, scratch, wanted)?),
         SEARCH_RESULT_REFERENCE => Reply::Reference,
-        SEARCH_RESULT_DONE => Reply::Done(ldap_result(op.content, budget)?),
-        EXTENDED_RESPONSE => Reply::Extended(ldap_result(op.content, budget)?),
+        SEARCH_RESULT_DONE => Reply::Done(ldap_result(op.content, budget, scratch)?),
+        EXTENDED_RESPONSE => Reply::Extended(ldap_result(op.content, budget, scratch)?),
         other => Reply::Other(other),
     };
     Ok(Message { id, reply })
 }
 
-/// [`decode_filtered`] keeping every attribute.
+/// [`decode_filtered`] keeping every attribute, on a scratch buffer of its own.
 ///
 /// # Errors
 /// As [`decode_filtered`].
@@ -566,7 +574,7 @@ pub fn decode_within(
     budget: &mut usize,
     warned: &mut u32,
 ) -> Result<Message, BerError> {
-    decode_filtered(bytes, budget, warned, &|_| true)
+    decode_filtered(bytes, budget, warned, &mut String::new(), &|_| true)
 }
 
 #[cfg(test)]

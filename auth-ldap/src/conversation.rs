@@ -58,8 +58,8 @@ pub enum Security {
     StartTls,
 }
 
-/// Where the directory is: the host and port the stream dials and how it is secured, read off the
-/// URL it was configured with (the host borrows the URL).
+/// Where the directory is: the host and port the stream dials and how it is secured, read off
+/// the URL it was configured with (the host borrows the URL).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Url<'a> {
     /// The host alone.
@@ -70,22 +70,8 @@ pub(crate) struct Url<'a> {
     pub(crate) security: Security,
 }
 
-impl Url<'_> {
-    /// Write the stream's target into `out` (cleared first): `host:port`, `[v6]:port` for an IPv6
-    /// literal.
-    fn write_target(&self, out: &mut String) {
-        out.clear();
-        // Writing into a String cannot fail.
-        let _ = if self.host.contains(':') {
-            write!(out, "[{}]:{}", self.host, self.port)
-        } else {
-            write!(out, "{}:{}", self.host, self.port)
-        };
-    }
-}
-
-/// Read an `ldap://` or `ldaps://` URL (the port defaults to 389 and 636; userinfo, a path and a
-/// query are ignored). A URL that names no host is refused.
+/// Read an `ldap://` or `ldaps://` URL (the port defaults to 389 and 636; userinfo, a path
+/// and a query are ignored). A URL that names no host is refused.
 ///
 /// # Errors
 /// Another scheme, no host, or a bad port.
@@ -142,8 +128,7 @@ pub(crate) fn read_url(url: &str, start_tls: bool) -> Result<Url<'_>, &'static s
     })
 }
 
-/// Where the directory is, as owned text: the stream's target and how it is secured (the form the
-/// tests read a URL in).
+/// [`Url`] as owned text, the way a test reads it.
 #[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Endpoint {
@@ -163,8 +148,11 @@ impl Endpoint {
     /// As [`read_url`].
     pub fn parse(url: &str, start_tls: bool) -> Result<Self, String> {
         let url = read_url(url, start_tls).map_err(str::to_string)?;
-        let mut target = String::new();
-        url.write_target(&mut target);
+        let target = if url.host.contains(':') {
+            format!("[{}]:{}", url.host, url.port)
+        } else {
+            format!("{}:{}", url.host, url.port)
+        };
         Ok(Self {
             target,
             host: url.host.to_string(),
@@ -173,12 +161,14 @@ impl Endpoint {
     }
 }
 
-/// The words of a failure as the owned text an [`Io::Failed`] or a wire error carries: built once,
-/// when an operation has already failed, written straight into the one String it is carried in.
+/// The words of a failure as the owned text an [`Io::Failed`] or a wire error carries. Built once,
+/// when an operation has already failed.
 pub(crate) fn error_text(failure: &(impl fmt::Display + ?Sized)) -> String {
-    let mut text = String::new();
-    // Writing into a String cannot fail.
-    let _ = write!(text, "{failure}");
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "error: the text of a failed operation is built once, on the failure path"
+    )]
+    let text = failure.to_string();
     text
 }
 
@@ -304,8 +294,10 @@ pub struct Conversation {
     doing: Option<Doing>,
     inbound: Vec<u8>,
     buf: Vec<u8>,
-    /// The `host:port` the stream dials, written here by each connect that runs.
+    /// The `host:port` the stream dials, written here once per entry of the op.
     target: String,
+    /// The buffer the strings a decoded reply keeps are built in ([`codec::own`]).
+    scratch: String,
     next_id: i32,
     deadline_ns: Option<u64>,
 }
@@ -327,6 +319,7 @@ impl Conversation {
             inbound: Vec::new(),
             buf: vec![0; READ_CHUNK],
             target: String::new(),
+            scratch: String::new(),
             next_id: 0,
             deadline_ns: None,
         }
@@ -353,10 +346,7 @@ impl Conversation {
 pub(crate) struct Over<'a, W: Wire> {
     conv: &'a mut Conversation,
     wire: &'a mut W,
-    /// The directory URL, read ([`read_url`]) only by a connect that runs (a replayed entry
-    /// whose connect is kept never parses it).
-    url: &'a str,
-    start_tls: bool,
+    url: Result<Url<'a>, &'static str>,
     op: usize,
     now_ns: Option<u64>,
     timeout_secs: u64,
@@ -376,8 +366,7 @@ impl<'a, W: Wire> Over<'a, W> {
         Self {
             conv,
             wire,
-            url,
-            start_tls,
+            url: read_url(url, start_tls),
             op: 0,
             now_ns,
             timeout_secs,
@@ -481,9 +470,8 @@ impl<'a, W: Wire> Over<'a, W> {
 
     /// The next whole message off the stream. The deadline is checked before every read and every
     /// message, so a directory that answers Ready without end still meets it; one operation reads
-    /// at most [`OP_BYTES_CAP`] and decodes within its budget. An entry keeps only the attributes
-    /// `wanted` names.
-    fn receive_wanted(&mut self, wanted: &dyn Fn(&str) -> bool) -> Result<Message, Io> {
+    /// at most [`OP_BYTES_CAP`] and decodes within its budget.
+    fn receive(&mut self, wanted: &dyn Fn(&str) -> bool) -> Result<Message, Io> {
         loop {
             if self.expired() {
                 return self.fail(TIMEOUT);
@@ -500,6 +488,7 @@ impl<'a, W: Wire> Over<'a, W> {
                         &self.conv.inbound[..n],
                         &mut budget,
                         &mut warned,
+                        &mut self.conv.scratch,
                         wanted,
                     );
                     if let Some(d) = self.conv.doing.as_mut() {
@@ -544,11 +533,11 @@ impl<'a, W: Wire> Over<'a, W> {
     }
 
     /// The next message for the operation in progress: an unsolicited notice (id 0) ends it, a
-    /// message for another id is skipped. An entry keeps only the attributes `wanted` names.
+    /// message for another id is skipped.
     fn reply(&mut self, wanted: &dyn Fn(&str) -> bool) -> Result<Reply, Io> {
         let want = self.conv.doing.as_ref().map_or(0, |d| d.id);
         loop {
-            let m = self.receive_wanted(wanted)?;
+            let m = self.receive(wanted)?;
             let read = self.conv.doing.as_mut().map_or(0, |d| {
                 d.received += 1;
                 d.received
@@ -572,20 +561,22 @@ impl<'a, W: Wire> Over<'a, W> {
         }
     }
 
-    /// Begin a request operation whose bytes `build` makes from its message id; a refusal from
-    /// `build` (a filter that does not encode) fails the operation with its words.
-    fn request(&mut self, build: impl FnOnce(i32) -> Result<Vec<u8>, String>) -> Result<(), Io> {
+    /// Begin a request operation whose bytes `build` writes into the operation's buffer from its
+    /// message id; a refusal from `build` (a filter that does not encode) fails the operation with
+    /// its words.
+    fn request(
+        &mut self,
+        build: impl FnOnce(i32, &mut Vec<u8>) -> Result<(), &'static str>,
+    ) -> Result<(), Io> {
         let mut refused = None;
         self.doing(|c| {
             let id = c.next_id();
-            let out = build(id).unwrap_or_else(|e| {
+            let mut d = Doing::new(Stage::Send, id);
+            if let Err(e) = build(id, &mut d.out) {
                 refused = Some(e);
-                Vec::new()
-            });
-            Doing {
-                out,
-                ..Doing::new(Stage::Send, id)
+                d.out.clear();
             }
+            d
         })?;
         match refused {
             Some(e) => self.fail(&e),
@@ -604,7 +595,7 @@ fn asked(attrs: &[&str], description: &str) -> bool {
         .any(|a| crate::attribute_type(a).eq_ignore_ascii_case(kind))
 }
 
-/// Every attribute: what an operation that reads no entry keeps.
+/// Every attribute (what an operation that reads no entry asks for).
 fn any_attribute(_: &str) -> bool {
     true
 }
@@ -622,9 +613,17 @@ impl<W: Wire> LdapBackend for Over<'_, W> {
         if self.kept().is_some() {
             return Ok(());
         }
-        let url = read_url(self.url, self.start_tls).map_err(|e| Io::Failed(error_text(e)))?;
+        let url = match self.url {
+            Ok(url) => url,
+            Err(e) => return Err(Io::Failed(error_text(e))),
+        };
         self.doing(|_| Doing::new(Stage::Establish, 0))?;
-        url.write_target(&mut self.conv.target);
+        self.conv.target.clear();
+        let _ = if url.host.contains(':') {
+            write!(self.conv.target, "[{}]:{}", url.host, url.port)
+        } else {
+            write!(self.conv.target, "{}:{}", url.host, url.port)
+        };
         loop {
             match self.stage() {
                 Stage::Establish => match wired(self.wire.establish(&self.conv.target)) {
@@ -637,7 +636,8 @@ impl<W: Wire> LdapBackend for Over<'_, W> {
                             let id = self.conv.next_id();
                             if let Some(d) = self.conv.doing.as_mut() {
                                 d.id = id;
-                                d.out = codec::start_tls(id);
+                                d.out.clear();
+                                codec::start_tls_into(&mut d.out, id);
                                 d.stage = Stage::SendStartTls;
                             }
                         }
@@ -680,10 +680,11 @@ impl<W: Wire> LdapBackend for Over<'_, W> {
         }
         self.doing(|c| {
             let id = c.next_id();
-            Doing {
-                sealed: Some(SealedWrite::message(codec::simple_bind(id, dn, password))),
-                ..Doing::new(Stage::Send, id)
-            }
+            let mut d = Doing::new(Stage::Send, id);
+            d.sealed = Some(SealedWrite::message(codec::simple_bind_into(
+                id, dn, password, &mut d.out,
+            )));
+            d
         })?;
         if self.stage() == Stage::Send {
             self.send()?;
@@ -727,14 +728,14 @@ impl<W: Wire> LdapBackend for Over<'_, W> {
             SearchScope::Subtree => codec::SCOPE_SUBTREE,
         };
 
-        self.request(|id| codec::search(id, base, scope, filter, attrs).map_err(error_text))?;
+        self.request(|id, out| codec::search_into(out, id, base, scope, filter, attrs))?;
         if self.stage() == Stage::Send {
             self.send()?;
             self.set_stage(Stage::Read);
         }
         loop {
             // Only what the search asked for is kept (and replayed on every later wake): a
-            // directory may answer `1.1` or one attribute with more. The others are never copied.
+            // directory may answer `1.1` or one attribute with more.
             match self.reply(&|description: &str| asked(attrs, description))? {
                 Reply::Entry(e) => {
                     if let Some(d) = self.conv.doing.as_mut() {
@@ -782,7 +783,10 @@ impl<W: Wire> LdapBackend for Over<'_, W> {
         if self.kept().is_some() {
             return Ok(());
         }
-        self.request(|id| Ok(codec::unbind(id)))?;
+        self.request(|id, out| {
+            codec::unbind_into(out, id);
+            Ok(())
+        })?;
         self.send()?;
         self.keep(Kept::Unbound);
         Ok(())
