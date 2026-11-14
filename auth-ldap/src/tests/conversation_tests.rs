@@ -1688,3 +1688,77 @@ fn a_refused_or_malformed_start_tls_answer_fails_the_connect() {
         );
     }
 }
+
+/// WASTE-AUTH-SECRETS W6 (T6a): a search-then-bind login over a stream that pends before every
+/// service wakes many times, but its prologue (the rendered user filter and the guarded service
+/// and user passwords) is built once, at the first wake, and resumed from on every later one.
+#[test]
+fn a_login_builds_its_prologue_once_across_wakes() {
+    let m = module(
+        "ldap://127.0.0.1",
+        serde_json::json!({
+            "user_search_filter": "(uid={username})",
+            "bind_service_dn": "cn=svc,dc=corp,dc=example",
+            "bind_service_password": "svc-pw",
+        }),
+    );
+    let mut dir = Directory::new(vec![
+        bind_response(1, 0),
+        entry(2, ALICE, "dn", &[]),
+        done(2, 0),
+        bind_response(3, 0),
+        entry(4, ALICE, "memberOf", &["cn=admins,dc=corp"]),
+        done(4, 0),
+    ])
+    .pending();
+    let before = crate::counts::snapshot();
+    let (got, wakes) = login(&m, &mut dir, "pw");
+    let after = crate::counts::snapshot();
+    assert!(matches!(got, Login::Identity(_)), "{got:?}");
+    assert!(
+        wakes >= 10,
+        "the stream pended on every service: {wakes} wakes"
+    );
+    assert_eq!(
+        after.filter_renders - before.filter_renders,
+        1,
+        "the filter renders once"
+    );
+    assert_eq!(
+        after.guards - before.guards,
+        2,
+        "one service and one user guard per login"
+    );
+}
+
+/// WASTE-AUTH-SECRETS W6 (T6b): a completed search is kept once, moved in, and replayed on every
+/// later wake without copying its entries: a 4096-value group read over a pending stream clones no
+/// entry.
+#[test]
+fn a_kept_search_is_replayed_without_cloning_its_entries() {
+    let m = module("ldap://127.0.0.1", serde_json::json!({}));
+    let groups: Vec<String> = (0..4096).map(|i| format!("cn=g{i},dc=corp")).collect();
+    let groups: Vec<&str> = groups.iter().map(String::as_str).collect();
+    let mut dir = Directory::new(vec![
+        bind_response(1, 0),
+        entry(2, ALICE, "memberOf", &groups),
+        done(2, 0),
+    ])
+    .pending();
+    let before = crate::counts::snapshot();
+    let (got, wakes) = login(&m, &mut dir, "pw");
+    let after = crate::counts::snapshot();
+    let Login::Identity(p) = got else {
+        panic!("{got:?}");
+    };
+    assert!(
+        wakes >= 4,
+        "the unbind pended after the group read: {wakes} wakes"
+    );
+    assert!(!p.roles.is_empty(), "the groups were mapped to roles");
+    assert_eq!(
+        after.entry_clones - before.entry_clones,
+        0,
+        "no kept entry is cloned"
+    );
+}
