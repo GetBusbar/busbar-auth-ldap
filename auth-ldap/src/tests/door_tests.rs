@@ -330,6 +330,36 @@ fn a_kept_identity_expires_after_the_ttl() {
     assert_eq!(reached.map.len(), 1);
 }
 
+/// The take on every login is keyed: it answers (or refuses, past the TTL) its own ticket's kept
+/// identity and leaves other tickets' expired entries for the next keep to sweep, so the success
+/// path never scans the map.
+#[test]
+fn a_take_leaves_other_expired_entries_for_the_next_keep() {
+    let ttl = super::REACHED_TTL_NS;
+    let t0 = 1_000_000_000_u64;
+    let mut reached = Reached::default();
+    keep_reached(&mut reached, 8, (1, 1), who("abandoned"), Some(t0));
+    keep_reached(&mut reached, 8, (2, 1), who("stale"), Some(t0));
+    assert!(
+        take_reached(&mut reached, (2, 1), Some(t0 + ttl)).is_none(),
+        "past the TTL the call's own entry does not answer"
+    );
+    assert!(
+        !reached.map.contains_key(&(2, 1)),
+        "the call's own expired entry is taken"
+    );
+    assert!(
+        reached.map.contains_key(&(1, 1)),
+        "the take must not sweep another ticket's expired entry"
+    );
+    keep_reached(&mut reached, 8, (3, 1), who("new"), Some(t0 + ttl));
+    assert!(
+        !reached.map.contains_key(&(1, 1)),
+        "the next keep sweeps it"
+    );
+    assert_eq!(reached.map.len(), 1);
+}
+
 /// LDAP is a login method and judges no bearer credential on the data plane: its tail states the
 /// login family alone (no `CAP_INBOUND`, so `verify` is never called and answers REFUSED), and no
 /// `FACT_CACHEABLE` (a fact about verify answers it does not give), as busbar-auth-github's.
