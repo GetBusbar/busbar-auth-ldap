@@ -909,6 +909,14 @@ pub(crate) trait LdapBackend {
     fn unbind(&mut self) -> Result<(), Io>;
 }
 
+/// `s` lowercased by Unicode rules into `out` (cleared first): exactly what `str::to_lowercase` makes
+/// of it, final sigma included, which std offers only through that call. A non-ASCII DN is the one
+/// caller that needs it (an ASCII one is lowered in place).
+pub(crate) fn lowercase_unicode(s: &str, out: &mut String) {
+    out.clear();
+    out.push_str(&s.to_lowercase());
+}
+
 /// Build the STABLE principal id from the user entry's DN: the DN the directory RETURNED for the
 /// bound entry (the group read's objectName) when it returned one, else the DN bound as. The
 /// submitted username is user-controlled in its CASING (`Alice`/`alice`), its spacing
@@ -921,14 +929,6 @@ pub(crate) trait LdapBackend {
 /// mint two distinct principals for two casings of a non-ASCII username. (RFC 4518's NFKC step
 /// needs a Unicode normalisation table this crate does not carry; the directory's own spelling of
 /// the DN is preferred for that reason.)
-/// `s` lowercased by Unicode rules into `out` (cleared first): exactly what `str::to_lowercase` makes
-/// of it, final sigma included, which std offers only through that call. A non-ASCII DN is the one
-/// caller that needs it (an ASCII one is lowered in place).
-pub(crate) fn lowercase_unicode(s: &str, out: &mut String) {
-    out.clear();
-    out.push_str(&s.to_lowercase());
-}
-
 fn principal_id(user_dn: &str) -> String {
     let mut id = String::with_capacity(user_dn.len() + 5);
     id.push_str("ldap:");
