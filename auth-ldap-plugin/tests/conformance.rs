@@ -1112,7 +1112,7 @@ fn the_declared_needs_are_the_statements() {
         .iter()
         .map(|need| need.transport.as_str())
         .collect();
-    actual.sort();
+    actual.sort_by_key(|name| *name);
     actual.dedup();
     let mut named: Vec<_> = declared["needs"]
         .as_array()
@@ -1120,7 +1120,7 @@ fn the_declared_needs_are_the_statements() {
         .iter()
         .map(|name| name.as_str().unwrap())
         .collect();
-    named.sort();
+    named.sort_by_key(|name| *name);
     named.dedup();
     assert_eq!(named, actual);
     let mut diagnostics: Vec<_> = declared["diagnostics"]
@@ -1129,9 +1129,9 @@ fn the_declared_needs_are_the_statements() {
         .iter()
         .map(|id| id.as_str().unwrap())
         .collect();
-    diagnostics.sort();
+    diagnostics.sort_by_key(|name| *name);
     let mut stated: Vec<_> = read.diag_ids.iter().map(String::as_str).collect();
-    stated.sort();
+    stated.sort_by_key(|name| *name);
     assert_eq!(
         diagnostics, stated,
         "declares.json names the Statement's diagnostics"

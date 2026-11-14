@@ -669,7 +669,6 @@ impl SafeSlot for CompleteLogin {
                 let answer = login_identity(&p, input.out_buf(), &mut out);
 
                 if answer == Outcome::Failed && ticket.generation != 0 {
-                    let now_ns = now(h.host(), ticket);
                     keep_reached(
                         &mut ldap.reached.lock().unwrap_or_else(PoisonError::into_inner),
                         REACHED_MAX,
