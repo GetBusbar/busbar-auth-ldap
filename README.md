@@ -1,7 +1,7 @@
 <!-- fleet:header:begin (rendered by `busbar-release plugin heal` from example-private/busbar-release template/ and busbar's plugins.yaml; edit it there) -->
 # busbar-auth-ldap
 
-The AD/LDAP auth module as a droppable busbar plugin: a cdylib exporting the auth C ABI. Drop it in the plugins folder and define it under identity-providers.<name> with module: ldap, browser_login: {}, and directory settings. The hosted login issues keys for the data-plane auth chain.
+The AD/LDAP auth module as a droppable busbar plugin: a cdylib exporting the auth C ABI. Drop it in the plugins folder, define it once under identity-providers.<name> (module: ldap, settings: url, bind_dn_template, base_dn, group_attr) and enable browser_login for that provider.
 
 | kind | alias | crate | busbar | license |
 |---|---|---|---|---|

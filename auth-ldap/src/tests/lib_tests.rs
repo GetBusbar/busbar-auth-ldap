@@ -854,7 +854,7 @@ impl LdapBackend for FakeLdap {
         scope: SearchScope,
         filter: &str,
         attrs: &[&str],
-    ) -> Result<crate::Entries, Io> {
+    ) -> Result<crate::Found, Io> {
         let label = match scope {
             SearchScope::Base => "base",
             SearchScope::Subtree => "subtree",
@@ -870,7 +870,7 @@ impl LdapBackend for FakeLdap {
                 if self.subtree_err {
                     return Err("transport failure on user search".to_string().into());
                 }
-                Ok(std::sync::Arc::new(self.search_entries.clone()))
+                Ok(self.search_entries.clone().into())
             }
 
             SearchScope::Base => {
@@ -878,7 +878,7 @@ impl LdapBackend for FakeLdap {
                     return Err("transport failure on group read".to_string().into());
                 }
                 if self.base_empty {
-                    return Ok(crate::Entries::default());
+                    return Ok(crate::Found::from([]));
                 }
                 let mut attrs = HashMap::new();
                 if !self.group_values.is_empty() {
@@ -887,7 +887,7 @@ impl LdapBackend for FakeLdap {
                 for (k, v) in &self.extra_attrs {
                     attrs.insert(k.clone(), v.clone());
                 }
-                Ok(std::sync::Arc::new(vec![DirEntry {
+                Ok(crate::Found::from([DirEntry {
                     dn: self
                         .entry_dn
                         .clone()
@@ -1678,13 +1678,7 @@ impl LdapBackend for Unreachable {
     fn simple_bind(&mut self, _: &str, _: &Cred) -> Result<u32, Io> {
         unreachable!("no bind without a connection")
     }
-    fn search(
-        &mut self,
-        _: &str,
-        _: SearchScope,
-        _: &str,
-        _: &[&str],
-    ) -> Result<crate::Entries, Io> {
+    fn search(&mut self, _: &str, _: SearchScope, _: &str, _: &[&str]) -> Result<crate::Found, Io> {
         unreachable!("no search without a connection")
     }
     fn unbind(&mut self) -> Result<(), Io> {
@@ -2101,5 +2095,98 @@ fn the_dial_timeout_is_timeout_secs_in_milliseconds() {
             ms,
             "{secs}"
         );
+    }
+}
+
+/// The principal id built without a folded copy is the one `to_lowercase` + collapse built, for
+/// ASCII DNs and for the non-ASCII ones that keep the Unicode-aware fold (final sigma included).
+#[test]
+fn the_principal_id_is_the_folded_copy_one() {
+    fn folded_copy(user_dn: &str) -> String {
+        let mut id = String::from("ldap:");
+        let mut space = false;
+        for c in user_dn.trim().to_lowercase().chars() {
+            if c == ' ' {
+                if !space {
+                    id.push(' ');
+                }
+                space = true;
+            } else {
+                id.push(c);
+                space = false;
+            }
+        }
+        id
+    }
+    for dn in [
+        "",
+        "   ",
+        "UID=Alice,OU=People,DC=Corp",
+        "  CN=John   Smith ,  OU=x  ",
+        "cn=a\tb,dc=x",
+        "CN=ΟΔΥΣΣΕΥΣ,DC=x",
+        "CN=ΣΑΣ Σ,DC=x",
+        "CN=Ünïcödé  Ñame,DC=İstanbul",
+        "CN=\u{3000}wide\u{3000},DC=x",
+    ] {
+        assert_eq!(super::principal_id(dn), folded_copy(dn), "{dn:?}");
+    }
+}
+
+/// Roles de-duplicated without copying each into the set keep exactly what the copying set kept,
+/// first occurrences in order.
+#[test]
+fn roles_are_deduplicated_as_the_copying_set_did() {
+    fn copying(group_dns: &[String], mode: RoleFrom) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for dn in group_dns {
+            let role = match mode {
+                RoleFrom::Cn => match crate::groups::first_cn(dn) {
+                    Some(cn) if !cn.is_empty() => cn,
+                    _ => dn.trim().to_string(),
+                },
+                RoleFrom::Dn => dn.trim().to_lowercase(),
+            };
+            if !role.is_empty() && seen.insert(role.clone()) {
+                out.push(role);
+            }
+        }
+        out
+    }
+    let pool = [
+        "CN=eng,OU=G,DC=x",
+        "cn=eng,OU=Other,DC=x",
+        "CN=Eng,OU=G,DC=x",
+        "CN=ops,DC=x",
+        "  ",
+        "OU=no-cn,DC=x",
+        r"CN=a\,b,DC=x",
+        r"CN=a\2Cb,DC=x",
+        r"CN=\C3\A9t\C3\A9,DC=x",
+        "CN=été,DC=x",
+        r"CN=\FF,DC=x",
+        "CN=,DC=x",
+    ];
+    // Every sequence of up to four picks from the pool, repeats included.
+    let n = pool.len();
+    for len in 0..=4_u32 {
+        for code in 0..n.pow(len) {
+            let mut c = code;
+            let dns: Vec<String> = (0..len)
+                .map(|_| {
+                    let s = pool[c % n].to_string();
+                    c /= n;
+                    s
+                })
+                .collect();
+            for mode in [RoleFrom::Cn, RoleFrom::Dn] {
+                assert_eq!(
+                    roles_from_group_dns(&dns, mode),
+                    copying(&dns, mode),
+                    "{dns:?} {mode:?}"
+                );
+            }
+        }
     }
 }

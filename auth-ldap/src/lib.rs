@@ -812,9 +812,9 @@ pub(crate) enum SearchScope {
 /// A directory entry reduced to what the module reads: its DN and requested attributes.
 pub(crate) use codec::Entry as DirEntry;
 
-/// A completed search's entries, shared: the conversation keeps them once and every replay of the
-/// login hands out the same allocation, never a copy.
-pub(crate) type Entries = std::sync::Arc<Vec<DirEntry>>;
+/// A search's entries, shared: the conversation keeps them for its replays and the module reads
+/// the same ones, so neither copies a (possibly 4096-value) group entry.
+pub(crate) type Found = std::sync::Arc<[DirEntry]>;
 
 /// The parts of one login that do not change across its wakes: the DN template's answer (direct
 /// mode) or the rendered user filter (search-then-bind), and both passwords as a BIND carries them
@@ -859,7 +859,7 @@ pub(crate) trait LdapBackend {
         scope: SearchScope,
         filter: &str,
         attrs: &[&str],
-    ) -> Result<Entries, Io>;
+    ) -> Result<Found, Io>;
 
     /// Best-effort unbind: a failure is ignored, only a pending stream is answered.
     fn unbind(&mut self) -> Result<(), Io>;
@@ -889,8 +889,9 @@ pub(crate) trait LdapBackend {
 fn principal_id(user_dn: &str) -> String {
     let mut id = String::with_capacity(user_dn.len() + 5);
     id.push_str("ldap:");
+    let dn = user_dn.trim();
     let mut space = false;
-    for c in user_dn.trim().to_lowercase().chars() {
+    let mut push = |c: char| {
         if c == ' ' {
             if !space {
                 id.push(' ');
@@ -900,6 +901,13 @@ fn principal_id(user_dn: &str) -> String {
             id.push(c);
             space = false;
         }
+    };
+    if dn.is_ascii() {
+        // ASCII folds byte by byte exactly as `to_lowercase` does: no folded copy first.
+        dn.bytes()
+            .for_each(|b| push(char::from(b.to_ascii_lowercase())));
+    } else {
+        dn.to_lowercase().chars().for_each(push);
     }
     id
 }
@@ -941,7 +949,12 @@ impl LdapModule {
             }
             #[cfg(test)]
             counts::filter_render();
-            let filter = filter_tpl.replace("{username}", groups::escape_filter(username).as_str());
+            // A username with nothing to escape (the common case) goes in as it is: no escaped copy.
+            let filter = if username.contains(['*', '(', ')', '\\', '\0']) {
+                filter_tpl.replace("{username}", groups::escape_filter(username).as_str())
+            } else {
+                filter_tpl.replace("{username}", username)
+            };
             (None, Some(filter))
         } else {
             let dn = self.bind_dn_for(username).map_err(|reason| {
@@ -974,10 +987,13 @@ impl LdapModule {
         ldap: &mut B,
         plan: &LoginPlan,
     ) -> Result<Principal, BindError> {
+        // The context line is built only for a failure: a replayed entry (one per PENDING wake)
+        // whose connect is kept, or a connect that succeeds, formats nothing.
         ldap.connect()
             .map_err(|e| at(&format!("connect {}", shown_url(&self.cfg.url)))(e))?;
 
-        let user_dn = if let Some(filter) = &plan.filter {
+        let found_user: Found;
+        let user_dn: &str = if let Some(filter) = &plan.filter {
             let svc_dn = self.cfg.bind_service_dn.as_deref().unwrap_or("");
             let rc = ldap
                 .simple_bind(svc_dn, &plan.service_password)
@@ -988,7 +1004,7 @@ impl LdapModule {
                     codec::rc_name(rc)
                 )));
             }
-            let entries = ldap
+            found_user = ldap
                 .search(
                     &self.cfg.base_dn,
                     SearchScope::Subtree,
@@ -996,6 +1012,7 @@ impl LdapModule {
                     &[NO_ATTRIBUTES],
                 )
                 .map_err(at("user search"))?;
+            let entries = &*found_user;
 
             if entries.len() > 1 {
                 tracing::info!(
@@ -1023,13 +1040,13 @@ impl LdapModule {
                 );
                 return Err(BindError::InvalidCredentials);
             }
-            entry.dn.clone()
+            &entry.dn
         } else {
-            plan.direct_dn.clone().unwrap_or_default()
+            plan.direct_dn.as_deref().unwrap_or_default()
         };
 
         let rc = ldap
-            .simple_bind(&user_dn, &plan.user_password)
+            .simple_bind(user_dn, &plan.user_password)
             .map_err(at("bind"))?;
         if rc == LDAP_INVALID_CREDENTIALS {
             tracing::info!(
@@ -1053,7 +1070,7 @@ impl LdapModule {
 
         let mut refused = None;
         let entries = match ldap.search(
-            &user_dn,
+            user_dn,
             SearchScope::Base,
             "(objectClass=*)",
             &[self.cfg.group_attr.as_str()],
@@ -1062,7 +1079,7 @@ impl LdapModule {
                 if rc == LDAP_NO_SUCH_OBJECT || rc == LDAP_INSUFFICIENT_ACCESS =>
             {
                 refused = Some(rc);
-                Entries::default()
+                Found::from([])
             }
             read => read.map_err(at("group read"))?,
         };
@@ -1083,9 +1100,11 @@ impl LdapModule {
             );
         }
 
+        // The group values are borrowed from the shared entries, never copied: each becomes a
+        // role string (its own allocation) once, in `groups::roles_of`.
         let mut group_dns: Vec<&str> = Vec::new();
 
-        let mut entry_dn: Option<String> = None;
+        let mut entry_dn: Option<&str> = None;
         if entries.is_empty() && refused.is_none() {
             tracing::warn!(
                 module = "ldap",
@@ -1097,7 +1116,7 @@ impl LdapModule {
         }
         if let Some(entry) = entries.first() {
             if !entry.dn.trim().is_empty() {
-                entry_dn = Some(entry.dn.clone());
+                entry_dn = Some(&entry.dn);
             }
 
             let want = attribute_type(&self.cfg.group_attr);
@@ -1106,7 +1125,7 @@ impl LdapModule {
                 .iter()
                 .filter(|(description, _)| attribute_type(description).eq_ignore_ascii_case(want))
                 .collect();
-            attributes.sort_by(|(a, _), (b, _)| a.cmp(b));
+            attributes.sort_by_key(|(name, _)| *name);
             if attributes.is_empty() {
                 tracing::warn!(
                     module = "ldap",
@@ -1162,9 +1181,8 @@ impl LdapModule {
             }
         }
 
-        let roles = groups::roles_from(&group_dns, self.cfg.role_from);
-        let mut principal =
-            Principal::from_id(principal_id(entry_dn.as_deref().unwrap_or(&user_dn)));
+        let roles = groups::roles_of(&group_dns, self.cfg.role_from);
+        let mut principal = Principal::from_id(principal_id(entry_dn.unwrap_or(user_dn)));
         principal.roles = roles;
         Ok(principal)
     }
