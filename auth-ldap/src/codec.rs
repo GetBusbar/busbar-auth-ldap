@@ -35,7 +35,7 @@ const REQUEST_NAME: u8 = 0x80;
 
 /// The most values one attribute keeps: one past the group cap, so the module still sees (and
 /// logs) a truncation; the rest are skipped, never turned into strings.
-pub const MAX_VALUES_KEPT: usize = crate::MAX_GROUP_VALUES + 1;
+pub(crate) const MAX_VALUES_KEPT: usize = crate::MAX_GROUP_VALUES + 1;
 
 /// What one operation's replies may decode into memory (DNs, attribute names, values): 4 MiB. A
 /// 16 MiB message of tiny values would otherwise become millions of strings.
