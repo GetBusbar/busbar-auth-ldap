@@ -23,7 +23,7 @@ use busbar_contract::abi::sdk::cred::{Cred, SealedWrite};
 
 use crate::ber;
 use crate::codec::{self, Message, Reply};
-use crate::{DirEntry, Found, Io, LdapBackend, LoginPlan, SearchScope};
+use crate::{DirEntry, Found, Io, LdapBackend, SearchScope};
 
 /// THE BYTE STREAM a conversation runs over. Every call answers [`Poll::Pending`] when it cannot
 /// finish yet (the caller answers PENDING and is called again on its wake, making the same call

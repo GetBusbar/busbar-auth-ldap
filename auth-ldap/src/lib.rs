@@ -776,26 +776,6 @@ pub(crate) use codec::Entry as DirEntry;
 /// the same ones, so neither copies a (possibly 4096-value) group entry.
 pub(crate) type Found = std::sync::Arc<[DirEntry]>;
 
-/// The parts of one login that do not change across its wakes: the DN template's answer (direct
-/// mode) or the rendered user filter (search-then-bind), and both passwords as a BIND carries them
-/// ([`LdapModule::guarded`]). Built at the login's first wake, kept by the backend while the login
-/// is PENDING, and dropped (its guards wiped) when the login answers or is abandoned.
-pub(crate) struct LoginPlan {
-    direct_dn: Option<String>,
-    filter: Option<String>,
-    service_password: Cred,
-    user_password: Cred,
-}
-
-impl std::fmt::Debug for LoginPlan {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("LoginPlan")
-            .field("direct_dn", &self.direct_dn.is_some())
-            .field("filter", &self.filter.is_some())
-            .finish_non_exhaustive()
-    }
-}
-
 /// The minimal LDAP operations `LdapModule::bind_and_identify` needs, abstracted behind a trait
 /// so the post-connect bind logic (result-code handling, ambiguity, group cap, roles, principal id)
 /// is UNIT-TESTABLE against a fake in-memory directory. The production impl
@@ -928,32 +908,13 @@ impl LdapModule {
             })?;
             (Some(dn), None)
         };
-        let service_password = match (&filter, &self.cfg.bind_service_password) {
-            (Some(_), Some(pw)) => self.guarded(pw),
-            _ => Cred::empty(),
-        };
-        Ok(LoginPlan {
-            direct_dn,
-            filter,
-            service_password,
-            user_password: self.guarded(password),
-        })
-    }
-
-    /// One wake of the login under its `plan`: every operation that completed on an earlier wake
-    /// answers its kept result, the one in progress resumes.
-    fn identify_with<B: LdapBackend>(
-        &self,
-        ldap: &mut B,
-        plan: &LoginPlan,
-    ) -> Result<Principal, BindError> {
         // The context line is built only for a failure: a replayed entry (one per PENDING wake)
         // whose connect is kept, or a connect that succeeds, formats nothing.
         ldap.connect()
             .map_err(|e| at(&format!("connect {}", shown_url(&self.cfg.url)))(e))?;
 
         let found_user: Found;
-        let user_dn: &str = if let Some(filter) = &plan.filter {
+        let user_dn: &str = if let Some(filter_tpl) = &self.cfg.user_search_filter {
             let svc_dn = self.cfg.bind_service_dn.as_deref().unwrap_or("");
             let rc = ldap
                 .simple_bind(svc_dn, &plan.service_password)
@@ -964,6 +925,12 @@ impl LdapModule {
                     codec::rc_name(rc)
                 )));
             }
+            // A username with nothing to escape (the common case) goes in as it is: no escaped copy.
+            let filter = if username.contains(['*', '(', ')', '\\', '\0']) {
+                filter_tpl.replace("{username}", groups::escape_filter(username).as_str())
+            } else {
+                filter_tpl.replace("{username}", username)
+            };
             found_user = ldap
                 .search(
                     &self.cfg.base_dn,
@@ -1002,11 +969,11 @@ impl LdapModule {
             }
             &entry.dn
         } else {
-            plan.direct_dn.as_deref().unwrap_or_default()
+            direct_dn.as_deref().unwrap_or_default()
         };
 
         let rc = ldap
-            .simple_bind(user_dn, &plan.user_password)
+            .simple_bind(user_dn, &self.guarded(password))
             .map_err(at("bind"))?;
         if rc == LDAP_INVALID_CREDENTIALS {
             tracing::info!(
