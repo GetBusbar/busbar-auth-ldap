@@ -66,7 +66,7 @@ pub fn host(wake: ConnWake, anchors: Option<&str>) -> Arc<dyn DeclaredConns> {
         judge: None,
     })
 }
-pub fn guarded_host(wake: ConnWake, anchors: Option<&str>) -> Arc<dyn DeclaredConns> {
+fn guarded_host(wake: ConnWake, anchors: Option<&str>) -> Arc<dyn DeclaredConns> {
     // The production destination policy's default blocks private destinations; operator
     // infrastructure retains its production exception and metadata is still refused.
     let dest = Arc::new(busbar_core_connector::process::GuardJudge::new(

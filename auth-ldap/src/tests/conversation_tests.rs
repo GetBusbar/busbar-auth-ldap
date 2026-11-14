@@ -40,7 +40,7 @@ struct Directory {
 impl Directory {
     fn new(replies: Vec<Vec<u8>>) -> Self {
         Self {
-            replies: replies.into(),
+            replies: replies.into_iter().collect(),
             ..Self::default()
         }
     }
@@ -1198,7 +1198,7 @@ fn an_incomplete_reply_is_charged_as_its_bytes_arrive() {
     let mut dir = Directory::new(vec![bytes.clone()]).held();
     let mut conv = Conversation::new();
     let mut over = super::Over::new(&mut conv, &mut dir, "ldap://127.0.0.1", false, Some(0), 10);
-    over.request(|_| Ok(Vec::new())).unwrap();
+    over.request(|_, _| Ok(())).unwrap();
 
     over.conv.doing.as_mut().unwrap().read_bytes = super::OP_BYTES_CAP - bytes.len() + 1;
     let result = over.receive();
@@ -1562,7 +1562,7 @@ fn each_operation_has_its_own_timeout_from_its_own_start() {
             done(2, 0),
         ]),
         now: 0,
-        steps: VecDeque::from([9, 1, 1]),
+        steps: [9, 1, 1].into_iter().collect(),
     };
     let mut conv = Conversation::new();
     let got = m.login_text(&mut conv, &mut wire, Some("alice"), Some("pw"), Some(0));
