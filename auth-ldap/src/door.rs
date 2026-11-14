@@ -312,7 +312,7 @@ fn field<'a>(fields: &[(&[u8], &'a [u8])], name: &str) -> Option<&'a str> {
 
 /// A login's run as `drive` begins it from the submitted `username` and `password`: the module it
 /// began with, the username, and the password captured by the chip ([`Cred`], wiped on drop).
-fn begin(
+fn begin_with(
     module: Arc<LdapModule>,
     username: Option<&str>,
     password: Option<&str>,
@@ -331,6 +331,17 @@ fn begin(
         at: 0,
         release,
     }
+}
+
+/// [`begin_with`] from a slice of submitted `fields`.
+#[cfg(test)]
+fn begin(module: Arc<LdapModule>, fields: &[(&[u8], &[u8])], release: Option<Release>) -> Run {
+    begin_with(
+        module,
+        field(fields, USERNAME.0),
+        field(fields, PASSWORD.0),
+        release,
+    )
 }
 
 /// Why a submission the form's fields cannot be read from is refused, when a field was submitted
@@ -578,7 +589,7 @@ fn drive(
                 );
                 return Poll::Ready(Login::BadCredential);
             }
-            begin(
+            begin_with(
                 h.life().module(),
                 field_in(fields.clone(), USERNAME.0),
                 field_in(fields, PASSWORD.0),
