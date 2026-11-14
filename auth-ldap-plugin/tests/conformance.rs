@@ -377,7 +377,6 @@ fn login_answer(
     password: &str,
 ) -> (String, String) {
     // SAFETY: the `fields` Vec<u8>s live in `LoginLend` for the call.
-    #[allow(unused_unsafe)]
     let secret =
         |b: &[u8]| unsafe { Blob::from_raw_parts(b.as_ptr(), b.len(), BLOB_OCTETS, BLOB_SECRET) };
     let fields = [username.as_bytes().to_vec(), password.as_bytes().to_vec()];
