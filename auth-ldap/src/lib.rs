@@ -42,11 +42,107 @@ use serde::Deserialize;
 use std::task::Poll;
 use zeroize::Zeroizing;
 
+// busbar:request-path
+#[cfg_attr(
+    not(test),
+    deny(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        clippy::redundant_clone,
+        clippy::format_push_string,
+        clippy::needless_collect,
+        clippy::or_fun_call,
+        clippy::needless_pass_by_value,
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason
+    )
+)]
 pub(crate) mod ber;
+// busbar:request-path
+#[cfg_attr(
+    not(test),
+    deny(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        clippy::redundant_clone,
+        clippy::format_push_string,
+        clippy::needless_collect,
+        clippy::or_fun_call,
+        clippy::needless_pass_by_value,
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason
+    )
+)]
 pub(crate) mod codec;
+// busbar:request-path
+#[cfg_attr(
+    not(test),
+    deny(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        clippy::redundant_clone,
+        clippy::format_push_string,
+        clippy::needless_collect,
+        clippy::or_fun_call,
+        clippy::needless_pass_by_value,
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason
+    )
+)]
 pub(crate) mod conversation;
+// busbar:request-path
+#[cfg_attr(
+    not(test),
+    deny(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        clippy::redundant_clone,
+        clippy::format_push_string,
+        clippy::needless_collect,
+        clippy::or_fun_call,
+        clippy::needless_pass_by_value,
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason
+    )
+)]
 pub(crate) mod door;
+// busbar:request-path
+#[cfg_attr(
+    not(test),
+    deny(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        clippy::redundant_clone,
+        clippy::format_push_string,
+        clippy::needless_collect,
+        clippy::or_fun_call,
+        clippy::needless_pass_by_value,
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason
+    )
+)]
 pub(crate) mod filter;
+// busbar:request-path
+#[cfg_attr(
+    not(test),
+    deny(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        clippy::redundant_clone,
+        clippy::format_push_string,
+        clippy::needless_collect,
+        clippy::or_fun_call,
+        clippy::needless_pass_by_value,
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason
+    )
+)]
 pub(crate) mod groups;
 pub(crate) mod migrate;
 
@@ -54,6 +150,22 @@ use conversation::{Conversation, Over, Wire};
 
 /// THE COMPILED-IN ENTRY, in the fleet's one form: a busbar build that links this crate as a row
 /// names `busbar_auth_ldap::compiled_in::door` (the same door as [`door::door`]).
+// busbar:request-path
+#[cfg_attr(
+    not(test),
+    deny(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        clippy::redundant_clone,
+        clippy::format_push_string,
+        clippy::needless_collect,
+        clippy::or_fun_call,
+        clippy::needless_pass_by_value,
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason
+    )
+)]
 pub mod compiled_in {
     /// The door and its macro door.
     pub mod door {
@@ -75,7 +187,7 @@ mod tests;
 const MAX_GROUP_VALUES: usize = 4096;
 
 /// `url` with any userinfo cut to `***`, safe for a refusal, a log line or `Debug`. The authority ends where the dialer ends it (`/`, `?` or `#`) and its
-/// userinfo is everything up to its LAST `@`, as [`conversation::Endpoint::parse`] reads it. A URL
+/// userinfo is everything up to its LAST `@`, as [`conversation::read_url`] reads it. A URL
 /// with no userinfo is unchanged.
 pub(crate) fn shown_url(url: &str) -> String {
     let (scheme, rest) = match url.split_once("://") {
@@ -319,7 +431,7 @@ fn check_settings(cfg: &LdapConfig) -> Result<(), String> {
     let mut refuse = |key: &str, why: &str| lines.push(format!("settings.{key}: {why}"));
     if cfg.url.trim().is_empty() {
         refuse("url", "must not be empty");
-    } else if let Err(e) = conversation::Endpoint::parse(&cfg.url, cfg.start_tls) {
+    } else if let Err(e) = conversation::read_url(&cfg.url, cfg.start_tls) {
         refuse(
             "url",
             &format!("is not an ldap:// or ldaps:// URL the dialer can read: {e}"),
@@ -372,8 +484,11 @@ fn check_settings(cfg: &LdapConfig) -> Result<(), String> {
                 "user_search_filter",
                 "must contain the `{username}` placeholder",
             );
-        } else if filter::encode(&f.replace("{username}", &groups::escape_filter(SAMPLE_USERNAME)))
-            .is_err()
+        } else if filter::encode_into(
+            &f.replace("{username}", &groups::escaped(SAMPLE_USERNAME).to_string()),
+            &mut Vec::new(),
+        )
+        .is_err()
         {
             refuse(
                 "user_search_filter",
@@ -467,7 +582,7 @@ fn is_insecure_transport(url: &str, start_tls: bool) -> bool {
         return false;
     }
 
-    conversation::Endpoint::parse(url, false).is_ok_and(|e| !is_loopback_host(&e.host))
+    conversation::read_url(url, false).is_ok_and(|dialed| !is_loopback_host(dialed.host))
 }
 
 /// Is this host a loopback address that never leaves the machine? Matches the canonical trio only —
@@ -876,7 +991,7 @@ impl LdapModule {
                     codec::rc_name(rc)
                 )));
             }
-            let filter = filter_tpl.replace("{username}", groups::escape_filter(username).as_str());
+            let filter = filter_tpl.replace("{username}", &groups::escaped(username).to_string());
             let entries = ldap
                 .search(
                     &self.cfg.base_dn,
@@ -1027,8 +1142,8 @@ impl LdapModule {
                     partial += 1;
                     if partial == 1 {
                         first_partial = Some((
-                            codec::shown(&description),
-                            codec::shown(&range["range=".len()..]),
+                            codec::Shown(&description).to_string(),
+                            codec::Shown(&range["range=".len()..]).to_string(),
                         ));
                     }
                 }
@@ -1046,7 +1161,13 @@ impl LdapModule {
             }
         }
 
-        let roles = groups::roles_from_group_dns(&group_dns, self.cfg.role_from);
+        let mut roles = Vec::new();
+        groups::roles_from_group_dns_into(
+            &group_dns,
+            self.cfg.role_from,
+            &mut roles,
+            &mut String::new(),
+        );
         let mut principal =
             Principal::from_id(principal_id(entry_dn.as_deref().unwrap_or(&user_dn)));
         principal.roles = roles;

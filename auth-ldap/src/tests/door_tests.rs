@@ -1180,7 +1180,7 @@ mod reached_clock_callbacks {
     }
 
     #[test]
-    fn both_reached_cache_clock_callbacks_run_without_the_reached_lock() {
+    fn the_reached_cache_clock_callback_runs_without_the_reached_lock() {
         SAMPLES.with(|samples| samples.borrow_mut().clear());
         RETAINED.with(|retained| retained.set(false));
         let host = Arc::new(Clock::default());
@@ -1236,8 +1236,8 @@ mod reached_clock_callbacks {
         );
         assert_eq!(
             SAMPLES.with(|samples| samples.borrow().clone()),
-            [true, true],
-            "the take and keep clock callbacks both observed the reached map unlocked"
+            [true],
+            "the one clock callback of the call observed the reached map unlocked"
         );
         drop(answer);
         drop(inline);

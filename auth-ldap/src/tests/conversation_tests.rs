@@ -1199,10 +1199,10 @@ fn an_incomplete_reply_is_charged_as_its_bytes_arrive() {
     let mut dir = Directory::new(vec![bytes.clone()]).held();
     let mut conv = Conversation::new();
     let mut over = super::Over::new(&mut conv, &mut dir, "ldap://127.0.0.1", false, Some(0), 10);
-    over.request(|_| Ok(Vec::new())).unwrap();
+    over.request(|_, _| Ok(())).unwrap();
 
     over.conv.doing.as_mut().unwrap().read_bytes = super::OP_BYTES_CAP - bytes.len() + 1;
-    let result = over.receive();
+    let result = over.receive(&|_| true);
     assert!(
         matches!(result, Err(crate::Io::Failed(ref e)) if e.contains("more than 16 MiB")),
         "{result:?}"

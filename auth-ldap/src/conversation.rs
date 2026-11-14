@@ -16,7 +16,7 @@
 //! in the clear, reads its answer, then asks the connector to secure the stream
 //! (`upgrade_secure`, the connector's ONE generic mid-stream service).
 
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::task::Poll;
 
 use busbar_contract::abi::sdk::cred::{Cred, SealedWrite};
@@ -58,7 +58,78 @@ pub enum Security {
     StartTls,
 }
 
-/// Where the directory is: the stream's target and how it is secured.
+/// Where the directory is: the host and port the stream dials and how it is secured, read off
+/// the URL it was configured with (the host borrows the URL).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Url<'a> {
+    /// The host alone.
+    pub(crate) host: &'a str,
+    /// The port (the scheme's default when the URL names none).
+    pub(crate) port: u16,
+    /// How the stream is secured.
+    pub(crate) security: Security,
+}
+
+/// Read an `ldap://` or `ldaps://` URL (the port defaults to 389 and 636; userinfo, a path
+/// and a query are ignored). A URL that names no host is refused.
+///
+/// # Errors
+/// Another scheme, no host, or a bad port.
+pub(crate) fn read_url(url: &str, start_tls: bool) -> Result<Url<'_>, &'static str> {
+    let url = url.trim();
+    let (scheme, rest) = url
+        .split_once("://")
+        .ok_or("url parse error: relative URL without a base")?;
+    let (implicit, default_port) = if scheme.eq_ignore_ascii_case("ldap") {
+        (false, 389)
+    } else if scheme.eq_ignore_ascii_case("ldaps") {
+        (true, 636)
+    } else {
+        return Err("unknown LDAP URL scheme (expected ldap or ldaps)");
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let hostport = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let (host, port) = if let Some(v6) = hostport.strip_prefix('[') {
+        let (h, after) = v6
+            .split_once(']')
+            .ok_or("url parse error: invalid IPv6 address")?;
+        if !after.is_empty() && !after.starts_with(':') {
+            return Err("url parse error: invalid port number");
+        }
+        (h, after.strip_prefix(':'))
+    } else {
+        match hostport.split_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (hostport, None),
+        }
+    };
+    if host.is_empty() {
+        return Err("the URL names no host");
+    }
+    let port = match port {
+        None | Some("") => default_port,
+        // Port 0 names no listener: no directory can answer on it.
+        Some(p) if p.bytes().all(|b| b.is_ascii_digit()) => p
+            .parse::<u16>()
+            .ok()
+            .filter(|port| *port != 0)
+            .ok_or("url parse error: invalid port number")?,
+        Some(_) => return Err("url parse error: invalid port number"),
+    };
+    let security = match (implicit, start_tls) {
+        (true, _) => Security::Implicit,
+        (false, true) => Security::StartTls,
+        (false, false) => Security::Plain,
+    };
+    Ok(Url {
+        host,
+        port,
+        security,
+    })
+}
+
+/// [`Url`] as owned text, the way a test reads it.
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Endpoint {
     /// `host:port` (`[v6]:port` for an IPv6 literal).
@@ -69,69 +140,36 @@ pub struct Endpoint {
     pub security: Security,
 }
 
+#[cfg(test)]
 impl Endpoint {
-    /// Read an `ldap://` or `ldaps://` URL (the port defaults to 389 and 636; userinfo, a path
-    /// and a query are ignored). A URL that names no host is refused.
+    /// Read a URL as [`read_url`] does.
     ///
     /// # Errors
-    /// Another scheme, no host, or a bad port.
+    /// As [`read_url`].
     pub fn parse(url: &str, start_tls: bool) -> Result<Self, String> {
-        let url = url.trim();
-        let (scheme, rest) = url
-            .split_once("://")
-            .ok_or_else(|| "url parse error: relative URL without a base".to_string())?;
-        let (implicit, default_port) = if scheme.eq_ignore_ascii_case("ldap") {
-            (false, 389)
-        } else if scheme.eq_ignore_ascii_case("ldaps") {
-            (true, 636)
+        let url = read_url(url, start_tls).map_err(str::to_string)?;
+        let target = if url.host.contains(':') {
+            format!("[{}]:{}", url.host, url.port)
         } else {
-            return Err("unknown LDAP URL scheme (expected ldap or ldaps)".to_string());
-        };
-        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-        let hostport = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
-        let (host, port) = if let Some(v6) = hostport.strip_prefix('[') {
-            let (h, after) = v6
-                .split_once(']')
-                .ok_or_else(|| "url parse error: invalid IPv6 address".to_string())?;
-            if !after.is_empty() && !after.starts_with(':') {
-                return Err("url parse error: invalid port number".to_string());
-            }
-            (h, after.strip_prefix(':'))
-        } else {
-            match hostport.split_once(':') {
-                Some((h, p)) => (h, Some(p)),
-                None => (hostport, None),
-            }
-        };
-        if host.is_empty() {
-            return Err("the URL names no host".to_string());
-        }
-        let port = match port {
-            None | Some("") => default_port,
-            // Port 0 names no listener: no directory can answer on it.
-            Some(p) if p.bytes().all(|b| b.is_ascii_digit()) => p
-                .parse::<u16>()
-                .ok()
-                .filter(|port| *port != 0)
-                .ok_or_else(|| "url parse error: invalid port number".to_string())?,
-            Some(_) => return Err("url parse error: invalid port number".to_string()),
-        };
-        let target = if host.contains(':') {
-            format!("[{host}]:{port}")
-        } else {
-            format!("{host}:{port}")
-        };
-        let security = match (implicit, start_tls) {
-            (true, _) => Security::Implicit,
-            (false, true) => Security::StartTls,
-            (false, false) => Security::Plain,
+            format!("{}:{}", url.host, url.port)
         };
         Ok(Self {
             target,
-            host: host.to_string(),
-            security,
+            host: url.host.to_string(),
+            security: url.security,
         })
     }
+}
+
+/// The words of a failure as the owned text an [`Io::Failed`] or a wire error carries. Built once,
+/// when an operation has already failed.
+pub(crate) fn error_text(failure: &(impl fmt::Display + ?Sized)) -> String {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "error: the text of a failed operation is built once, on the failure path"
+    )]
+    let text = failure.to_string();
+    text
 }
 
 /// A directory operation that completed: what it answered.
@@ -251,7 +289,11 @@ pub struct Conversation {
     kept: Vec<Kept>,
     doing: Option<Doing>,
     inbound: Vec<u8>,
-    buf: Box<[u8]>,
+    buf: Vec<u8>,
+    /// The `host:port` the stream dials, written here once per entry of the op.
+    target: String,
+    /// The buffer the strings a decoded reply keeps are built in ([`codec::own`]).
+    scratch: String,
     next_id: i32,
     deadline_ns: Option<u64>,
 }
@@ -270,7 +312,9 @@ impl Conversation {
             kept: Vec::new(),
             doing: None,
             inbound: Vec::new(),
-            buf: vec![0; READ_CHUNK].into_boxed_slice(),
+            buf: vec![0; READ_CHUNK],
+            target: String::new(),
+            scratch: String::new(),
             next_id: 0,
             deadline_ns: None,
         }
@@ -297,7 +341,7 @@ impl Conversation {
 pub(crate) struct Over<'a, W: Wire> {
     conv: &'a mut Conversation,
     wire: &'a mut W,
-    endpoint: Result<Endpoint, String>,
+    url: Result<Url<'a>, &'static str>,
     op: usize,
     now_ns: Option<u64>,
     timeout_secs: u64,
@@ -309,7 +353,7 @@ impl<'a, W: Wire> Over<'a, W> {
     pub(crate) fn new(
         conv: &'a mut Conversation,
         wire: &'a mut W,
-        url: &str,
+        url: &'a str,
         start_tls: bool,
         now_ns: Option<u64>,
         timeout_secs: u64,
@@ -317,7 +361,7 @@ impl<'a, W: Wire> Over<'a, W> {
         Self {
             conv,
             wire,
-            endpoint: Endpoint::parse(url, start_tls),
+            url: read_url(url, start_tls),
             op: 0,
             now_ns,
             timeout_secs,
@@ -337,9 +381,9 @@ impl<'a, W: Wire> Over<'a, W> {
     }
 
     /// End the operation in progress with `e`.
-    fn fail<T>(&mut self, e: impl Into<String>) -> Result<T, Io> {
+    fn fail<T>(&mut self, e: &(impl fmt::Display + ?Sized)) -> Result<T, Io> {
         self.conv.doing = None;
-        Err(Io::Failed(e.into()))
+        Err(Io::Failed(error_text(e)))
     }
 
     /// The operation in progress, begun as `start` when none is, its deadline then set
@@ -388,7 +432,7 @@ impl<'a, W: Wire> Over<'a, W> {
             if let Some(w) = d.sealed.as_mut() {
                 return match self.wire.write_sealed(w) {
                     Poll::Pending => Err(Io::Pending),
-                    Poll::Ready(Err(e)) => self.fail(e),
+                    Poll::Ready(Err(e)) => self.fail(&e),
                     Poll::Ready(Ok(())) => Ok(()),
                 };
             }
@@ -397,7 +441,7 @@ impl<'a, W: Wire> Over<'a, W> {
             }
             let n = match self.wire.write(&d.out[d.sent..]) {
                 Poll::Pending => return Err(Io::Pending),
-                Poll::Ready(Err(e)) => return self.fail(e),
+                Poll::Ready(Err(e)) => return self.fail(&e),
                 Poll::Ready(Ok(0)) => return self.fail("the directory took no bytes"),
                 Poll::Ready(Ok(n)) => n,
             };
@@ -422,21 +466,26 @@ impl<'a, W: Wire> Over<'a, W> {
     /// The next whole message off the stream. The deadline is checked before every read and every
     /// message, so a directory that answers Ready without end still meets it; one operation reads
     /// at most [`OP_BYTES_CAP`] and decodes within its budget.
-    fn receive(&mut self) -> Result<Message, Io> {
+    fn receive(&mut self, wanted: &dyn Fn(&str) -> bool) -> Result<Message, Io> {
         loop {
             if self.expired() {
                 return self.fail(TIMEOUT);
             }
             match ber::frame(&self.conv.inbound) {
-                Err(e) => return self.fail(e.to_string()),
+                Err(e) => return self.fail(&e),
                 Ok(Some(n)) => {
                     let (mut budget, mut warned) = self
                         .conv
                         .doing
                         .as_ref()
                         .map_or((codec::DECODE_BUDGET, 0), |d| (d.budget, d.warned));
-                    let msg =
-                        codec::decode_within(&self.conv.inbound[..n], &mut budget, &mut warned);
+                    let msg = codec::decode_filtered(
+                        &self.conv.inbound[..n],
+                        &mut budget,
+                        &mut warned,
+                        &mut self.conv.scratch,
+                        wanted,
+                    );
                     if let Some(d) = self.conv.doing.as_mut() {
                         d.budget = budget;
                         d.warned = warned;
@@ -444,14 +493,14 @@ impl<'a, W: Wire> Over<'a, W> {
                     self.conv.inbound.drain(..n);
                     return match msg {
                         Ok(m) => Ok(m),
-                        Err(e) => self.fail(e.to_string()),
+                        Err(e) => self.fail(&e),
                     };
                 }
                 Ok(None) => {}
             }
             match self.wire.read(&mut self.conv.buf) {
                 Poll::Pending => return Err(Io::Pending),
-                Poll::Ready(Err(e)) => return self.fail(e),
+                Poll::Ready(Err(e)) => return self.fail(&e),
                 Poll::Ready(Ok(0)) => return self.fail("the directory closed the connection"),
                 Poll::Ready(Ok(n)) => {
                     let n = n.min(self.conv.buf.len());
@@ -460,7 +509,7 @@ impl<'a, W: Wire> Over<'a, W> {
                         d.read_bytes > OP_BYTES_CAP
                     });
                     if over {
-                        return self.fail(format!(
+                        return self.fail(&format_args!(
                             "the directory sent more than {} MiB for one operation",
                             OP_BYTES_CAP / (1024 * 1024)
                         ));
@@ -474,16 +523,16 @@ impl<'a, W: Wire> Over<'a, W> {
 
     /// The next message for the operation in progress: an unsolicited notice (id 0) ends it, a
     /// message for another id is skipped.
-    fn reply(&mut self) -> Result<Reply, Io> {
+    fn reply(&mut self, wanted: &dyn Fn(&str) -> bool) -> Result<Reply, Io> {
         let want = self.conv.doing.as_ref().map_or(0, |d| d.id);
         loop {
-            let m = self.receive()?;
+            let m = self.receive(wanted)?;
             let read = self.conv.doing.as_mut().map_or(0, |d| {
                 d.received += 1;
                 d.received
             });
             if read > MAX_MESSAGES {
-                return self.fail(format!(
+                return self.fail(&format_args!(
                     "the directory sent more than {MAX_MESSAGES} messages for one operation"
                 ));
             }
@@ -491,29 +540,32 @@ impl<'a, W: Wire> Over<'a, W> {
                 return Ok(m.reply);
             }
             if m.id == 0 {
-                let text = match m.reply {
-                    Reply::Extended(r) => r.to_string(),
-                    _ => "an unsolicited notification".to_string(),
+                return match m.reply {
+                    Reply::Extended(r) => {
+                        self.fail(&format_args!("the directory ended the session: {r}"))
+                    }
+                    _ => self.fail("the directory ended the session: an unsolicited notification"),
                 };
-                return self.fail(format!("the directory ended the session: {text}"));
             }
         }
     }
 
-    /// Begin a request operation whose bytes `build` makes from its message id; a refusal from
-    /// `build` (a filter that does not encode) fails the operation with its words.
-    fn request(&mut self, build: impl FnOnce(i32) -> Result<Vec<u8>, String>) -> Result<(), Io> {
+    /// Begin a request operation whose bytes `build` writes into the operation's buffer from its
+    /// message id; a refusal from `build` (a filter that does not encode) fails the operation with
+    /// its words.
+    fn request(
+        &mut self,
+        build: impl FnOnce(i32, &mut Vec<u8>) -> Result<(), &'static str>,
+    ) -> Result<(), Io> {
         let mut refused = None;
         self.doing(|c| {
             let id = c.next_id();
-            let out = build(id).unwrap_or_else(|e| {
+            let mut d = Doing::new(Stage::Send, id);
+            if let Err(e) = build(id, &mut d.out) {
                 refused = Some(e);
-                Vec::new()
-            });
-            Doing {
-                out,
-                ..Doing::new(Stage::Send, id)
+                d.out.clear();
             }
+            d
         })?;
         match refused {
             Some(e) => self.fail(e),
@@ -532,6 +584,11 @@ fn asked(attrs: &[&str], description: &str) -> bool {
         .any(|a| crate::attribute_type(a).eq_ignore_ascii_case(kind))
 }
 
+/// Every attribute (what an operation that reads no entry asks for).
+fn any_attribute(_: &str) -> bool {
+    true
+}
+
 fn wired<T>(p: Poll<Result<T, String>>) -> Result<T, Option<String>> {
     match p {
         Poll::Pending => Err(None),
@@ -545,24 +602,31 @@ impl<W: Wire> LdapBackend for Over<'_, W> {
         if self.kept().is_some() {
             return Ok(());
         }
-        let endpoint = match &self.endpoint {
-            Ok(e) => e.clone(),
-            Err(e) => return Err(Io::Failed(e.clone())),
+        let url = match self.url {
+            Ok(url) => url,
+            Err(e) => return Err(Io::Failed(error_text(e))),
         };
         self.doing(|_| Doing::new(Stage::Establish, 0))?;
+        self.conv.target.clear();
+        let _ = if url.host.contains(':') {
+            write!(self.conv.target, "[{}]:{}", url.host, url.port)
+        } else {
+            write!(self.conv.target, "{}:{}", url.host, url.port)
+        };
         loop {
             match self.stage() {
-                Stage::Establish => match wired(self.wire.establish(&endpoint.target)) {
+                Stage::Establish => match wired(self.wire.establish(&self.conv.target)) {
                     Err(None) => return Err(Io::Pending),
-                    Err(Some(e)) => return self.fail(e),
-                    Ok(()) => match endpoint.security {
+                    Err(Some(e)) => return self.fail(&e),
+                    Ok(()) => match url.security {
                         Security::Plain => break,
                         Security::Implicit => self.set_stage(Stage::Secure),
                         Security::StartTls => {
                             let id = self.conv.next_id();
                             if let Some(d) = self.conv.doing.as_mut() {
                                 d.id = id;
-                                d.out = codec::start_tls(id);
+                                d.out.clear();
+                                codec::start_tls_into(&mut d.out, id);
                                 d.stage = Stage::SendStartTls;
                             }
                         }
@@ -572,7 +636,7 @@ impl<W: Wire> LdapBackend for Over<'_, W> {
                     self.send()?;
                     self.set_stage(Stage::ReadStartTls);
                 }
-                Stage::ReadStartTls => match self.reply()? {
+                Stage::ReadStartTls => match self.reply(&any_attribute)? {
                     Reply::Extended(r) if r.rc == 0 => {
                         if !self.conv.inbound.is_empty() {
                             return self.fail(
@@ -581,12 +645,12 @@ impl<W: Wire> LdapBackend for Over<'_, W> {
                         }
                         self.set_stage(Stage::Secure);
                     }
-                    Reply::Extended(r) => return self.fail(r.to_string()),
+                    Reply::Extended(r) => return self.fail(&r),
                     _ => return self.fail("malformed reply: not an extended response"),
                 },
                 Stage::Secure => match wired(self.wire.secure()) {
                     Err(None) => return Err(Io::Pending),
-                    Err(Some(e)) => return self.fail(e),
+                    Err(Some(e)) => return self.fail(&e),
                     Ok(()) => break,
                 },
 
@@ -605,16 +669,17 @@ impl<W: Wire> LdapBackend for Over<'_, W> {
         }
         self.doing(|c| {
             let id = c.next_id();
-            Doing {
-                sealed: Some(SealedWrite::message(codec::simple_bind(id, dn, password))),
-                ..Doing::new(Stage::Send, id)
-            }
+            let mut d = Doing::new(Stage::Send, id);
+            d.sealed = Some(SealedWrite::message(codec::simple_bind_into(
+                id, dn, password, &mut d.out,
+            )));
+            d
         })?;
         if self.stage() == Stage::Send {
             self.send()?;
             self.set_stage(Stage::Read);
         }
-        match self.reply()? {
+        match self.reply(&any_attribute)? {
             Reply::Bind(r) => {
                 if r.ad_account_locked() {
                     tracing::info!(
@@ -652,19 +717,18 @@ impl<W: Wire> LdapBackend for Over<'_, W> {
             SearchScope::Subtree => codec::SCOPE_SUBTREE,
         };
 
-        self.request(|id| codec::search(id, base, scope, filter, attrs).map_err(str::to_string))?;
+        self.request(|id, out| codec::search_into(out, id, base, scope, filter, attrs))?;
         if self.stage() == Stage::Send {
             self.send()?;
             self.set_stage(Stage::Read);
         }
         loop {
-            match self.reply()? {
-                Reply::Entry(mut e) => {
+            // Only what the search asked for is kept (and replayed on every later wake): a
+            // directory may answer `1.1` or one attribute with more.
+            match self.reply(&|description: &str| asked(attrs, description))? {
+                Reply::Entry(e) => {
                     if let Some(d) = self.conv.doing.as_mut() {
                         if d.entries.len() < MAX_ENTRIES_KEPT {
-                            // Only what the search asked for is kept (and replayed on every later
-                            // wake): a directory may answer `1.1` or one attribute with more.
-                            e.attrs.retain(|description, _| asked(attrs, description));
                             d.entries.push(e);
                         }
                     }
@@ -681,7 +745,7 @@ impl<W: Wire> LdapBackend for Over<'_, W> {
                 }
 
                 Reply::Done(r) => {
-                    let text = r.to_string();
+                    let text = error_text(&r);
                     self.keep(Kept::Refused(r.rc, text.clone()));
                     return Err(Io::Refused { rc: r.rc, text });
                 }
@@ -707,7 +771,10 @@ impl<W: Wire> LdapBackend for Over<'_, W> {
         if self.kept().is_some() {
             return Ok(());
         }
-        self.request(|id| Ok(codec::unbind(id)))?;
+        self.request(|id, out| {
+            codec::unbind_into(out, id);
+            Ok(())
+        })?;
         self.send()?;
         self.keep(Kept::Unbound);
         Ok(())

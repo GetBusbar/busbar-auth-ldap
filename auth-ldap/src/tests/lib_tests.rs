@@ -12,7 +12,7 @@ use crate::{
     SearchScope,
 };
 use busbar_contract::abi::sdk::cred::{Cred, SealedWrite};
-use std::collections::HashMap;
+use foldhash::{HashMap, HashMapExt};
 
 impl LdapModule {
     /// The module from a settings blob with no lent secret.
