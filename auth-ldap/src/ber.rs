@@ -102,52 +102,7 @@ pub fn tlv(out: &mut Vec<u8>, tag: u8, content: &[u8]) {
     out.extend_from_slice(content);
 }
 
-/// Append one element whose content `body` writes straight into `out`: the tag, the definite length
-/// and the content, with no intermediate buffer. The length is patched in once the content is
-/// there (`extra` more content octets follow it on the wire, held elsewhere: a sealed credential).
-/// When `body` answers `None` everything it wrote is taken back and `None` is returned.
-pub fn nest_ext<T>(
-    out: &mut Vec<u8>,
-    tag: u8,
-    extra: usize,
-    body: impl FnOnce(&mut Vec<u8>) -> Option<T>,
-) -> Option<T> {
-    let start = out.len();
-    out.push(tag);
-    let len_at = out.len();
-    out.push(0);
-    let body_start = out.len();
-    let Some(done) = body(out) else {
-        out.truncate(start);
-        return None;
-    };
-    let len = out.len() - body_start + extra;
-    if len < 0x80 {
-        out[len_at] = len as u8;
-    } else {
-        let bytes = len.to_be_bytes();
-        let skip = bytes.iter().take_while(|b| **b == 0).count();
-        let width = bytes.len() - skip;
-        let content = out.len() - body_start;
-        out.resize(out.len() + width, 0);
-        out.copy_within(body_start..body_start + content, body_start + width);
-        out[len_at] = 0x80 | width as u8;
-        out[len_at + 1..=len_at + width].copy_from_slice(&bytes[skip..]);
-    }
-    Some(done)
-}
-
-/// [`nest_ext`] with nothing held elsewhere.
-pub fn nest<T>(
-    out: &mut Vec<u8>,
-    tag: u8,
-    body: impl FnOnce(&mut Vec<u8>) -> Option<T>,
-) -> Option<T> {
-    nest_ext(out, tag, 0, body)
-}
-
-/// One element as its own bytes (what a test compares an encoder's output against).
-#[cfg(test)]
+/// One element as its own bytes.
 #[must_use]
 pub fn element(tag: u8, content: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(content.len() + 6);
@@ -155,8 +110,9 @@ pub fn element(tag: u8, content: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Where an integer's minimal two's complement content octets start in its eight big-endian bytes.
-fn int_start(bytes: &[u8; 8]) -> usize {
+/// An integer's big-endian octets and where its minimal two's complement begins in them.
+fn int_octets(v: i64) -> ([u8; 8], usize) {
+    let bytes = v.to_be_bytes();
     let mut start = 0;
     while start < bytes.len() - 1 {
         let (b, next) = (bytes[start], bytes[start + 1]);
@@ -166,15 +122,15 @@ fn int_start(bytes: &[u8; 8]) -> usize {
         }
         start += 1;
     }
-    start
+    (bytes, start)
 }
 
-/// An integer's content octets: minimal two's complement.
+/// An integer's content octets: minimal two's complement (the tests' oracle form of [`int`]).
 #[cfg(test)]
 #[must_use]
 pub fn int_content(v: i64) -> Vec<u8> {
-    let bytes = v.to_be_bytes();
-    bytes[int_start(&bytes)..].to_vec()
+    let (bytes, start) = int_octets(v);
+    bytes[start..].to_vec()
 }
 
 /// How many bytes [`int`] appends for `v`.
@@ -185,8 +141,8 @@ pub(crate) fn int_len(v: i64) -> usize {
 
 /// Append an INTEGER-shaped element (`tag` = INTEGER or ENUMERATED), its octets written in place.
 pub fn int(out: &mut Vec<u8>, tag: u8, v: i64) {
-    let bytes = v.to_be_bytes();
-    tlv(out, tag, &bytes[int_start(&bytes)..]);
+    let (bytes, start) = int_octets(v);
+    tlv(out, tag, &bytes[start..]);
 }
 
 /// Append a BOOLEAN-shaped element: TRUE is `0xff`.

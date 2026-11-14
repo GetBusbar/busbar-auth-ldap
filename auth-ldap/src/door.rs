@@ -5,6 +5,7 @@
 //! Login uses the module's one need ([`LdapModule::need`], [`NEED`]); busbar's trust store
 //! (`advanced.tls`) secures its connections.
 
+use std::collections::BTreeMap;
 use std::marker::PhantomData;
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::task::Poll;
@@ -30,10 +31,8 @@ use busbar_contract::abi::sdk::door::{abi_str, alias, statement, AbiIn, AbiOut};
 use busbar_contract::abi::sdk::life::{Held, Life, Refreshed, Refusal};
 use busbar_contract::abi::sdk::{Instance, Lent, Out, Safe, SafeSlot};
 use busbar_contract::auth::Principal;
-use foldhash::HashMap;
 use zeroize::Zeroizing;
 
-use crate::codec::own;
 use crate::conversation::{error_text, Conversation, Wire};
 use crate::{LdapModule, Login, PASSWORD, USERNAME};
 
@@ -141,18 +140,24 @@ pub struct Ldap {
     reached: Mutex<Reached>,
 }
 
-/// Whether an identity kept at `at` is still within [`REACHED_TTL_NS`] at `now_ns` (always, without
+/// Whether an identity kept at `at` is still within [`REACHED_TTL_NS`] at `now_ns` (always without
 /// a clock, or for an entry kept without one: the count bound still holds them).
 fn live(now_ns: Option<u64>, at: Option<u64>) -> bool {
     now_ns.is_none_or(|now| at.is_none_or(|at| now.saturating_sub(at) < REACHED_TTL_NS))
 }
 
+/// Drop every kept identity older than [`REACHED_TTL_NS`] at `now_ns` (none without a clock, or for
+/// an entry kept without one: the count bound still holds them). An entry kept at `at` is expired
+/// when `now - at >= REACHED_TTL_NS`, i.e. `at <= now - REACHED_TTL_NS`: a prefix of `timed`.
+fn sweep_reached(reached: &mut Reached, now_ns: Option<u64>) {
+    if now_ns.is_some() {
+        reached.map.retain(|_, (_, at, _)| live(now_ns, *at));
+    }
+}
+
 /// Keep `p` for `key`'s re-call, at most `max` at once and for at most [`REACHED_TTL_NS`]: expired
-/// entries are swept first, and so is whatever an earlier op on the same ticket SLOT kept (an op on
-/// the slot under another generation proves the earlier op over); then at the cap the OLDEST entry
-/// goes, never the rest (an in-flight short answer awaiting its re-call must survive). Only a
-/// short answer after a failed identity write is kept, so the sweep is off the success path: the
-/// take on every login is a lookup.
+/// entries are swept first, then at the cap the OLDEST entry goes, never the rest (an in-flight
+/// short answer awaiting its re-call must survive).
 fn keep_reached(
     reached: &mut Reached,
     max: usize,
@@ -160,13 +165,7 @@ fn keep_reached(
     p: Principal,
     now_ns: Option<u64>,
 ) {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "error: a short answer is kept only after a failed identity write, never on the success path"
-    )]
-    reached
-        .map
-        .retain(|&(slot, _), (_, at, _)| slot != key.0 && live(now_ns, *at));
+    sweep_reached(reached, now_ns);
     if reached.map.len() >= max && !reached.map.contains_key(&key) {
         let oldest = reached
             .map
@@ -185,9 +184,22 @@ fn keep_reached(
     reached.map.insert(key, (reached.next, now_ns, p));
 }
 
-/// The identity a short answer kept for `key`'s re-call, taken, unless it expired. A call on no
-/// ticket (generation `0`, never minted) finds nothing.
+/// The identity a short answer kept for `key`'s re-call, taken, unless it expired. Nothing else is
+/// left behind for that ticket SLOT: an op on the slot under another generation proves the earlier
+/// op is over. A call on no ticket (generation `0`, never minted) proves nothing and drops nothing.
+/// The take is keyed to its own ticket: other tickets' expired entries are left for the next keep's
+/// sweep, so a login's success path never sweeps the map for them.
 fn take_reached(reached: &mut Reached, key: (u32, u32), now_ns: Option<u64>) -> Option<Principal> {
+    if key.1 != 0 {
+        while let Some(stale) = reached
+            .map
+            .range((key.0, 0)..=(key.0, u32::MAX))
+            .map(|(k, _)| *k)
+            .find(|k| k.1 != key.1)
+        {
+            drop_reached(reached, stale);
+        }
+    }
     let (_, at, p) = reached.map.remove(&key)?;
     live(now_ns, at).then_some(p)
 }
@@ -245,31 +257,33 @@ impl SafeSlot for BeginLogin {
     }
 }
 
-/// The submitted form fields `(name, value)`, lent for the call.
+/// The submitted form fields `(name, value)`, lent for the call and read where they lie.
 fn submitted<'a>(
     input: Lent<'a, CompleteLoginIn>,
-) -> impl Iterator<Item = (&'a [u8], &'a [u8])> + Clone {
+) -> impl Iterator<Item = (&'a [u8], &'a [u8])> + Clone + 'a {
     input
         .submitted()
         .iter()
         .map(|f| (f.name().bytes(), f.value().bytes()))
 }
 
-/// The submitted value of the field `name`, when it is text.
-fn field_of<'n, 'a>(
+/// The submitted value of the field `name` among `fields`, when it is text.
+fn field_in<'n, 'a>(
     fields: impl Iterator<Item = (&'n [u8], &'a [u8])>,
     name: &str,
 ) -> Option<&'a str> {
-    fields
-        .into_iter()
-        .find(|(n, _)| *n == name.as_bytes())
-        .and_then(|(_, v)| std::str::from_utf8(v).ok())
+    for (n, v) in fields {
+        if n == name.as_bytes() {
+            return std::str::from_utf8(v).ok();
+        }
+    }
+    None
 }
 
-/// The submitted value of the field `name` among `fields`, when it is text.
+/// The submitted value of the field `name`, when it is text.
 #[cfg(test)]
 fn field<'a>(fields: &[(&[u8], &'a [u8])], name: &str) -> Option<&'a str> {
-    field_of(fields.iter().copied(), name)
+    field_in(fields.iter().copied(), name)
 }
 
 /// A login's run as `drive` begins it from the submitted `username` and `password`: the module it
@@ -282,7 +296,7 @@ fn begin_with(
 ) -> Run {
     Run {
         module,
-        username: username.map(|u| own(&mut String::new(), u)),
+        username: username.map(crate::owned),
         password: password.map(|p| {
             let mut secret = Zeroizing::new(Vec::with_capacity(p.len()));
             secret.extend_from_slice(p.as_bytes());
@@ -295,7 +309,7 @@ fn begin_with(
     }
 }
 
-/// A login's run as [`begin_with`] begins it from the submitted `fields`.
+/// [`begin_with`] from a slice of submitted `fields`.
 #[cfg(test)]
 fn begin(module: Arc<LdapModule>, fields: &[(&[u8], &[u8])], release: Option<Release>) -> Run {
     begin_with(
@@ -308,8 +322,8 @@ fn begin(module: Arc<LdapModule>, fields: &[(&[u8], &[u8])], release: Option<Rel
 
 /// Why a submission the form's fields cannot be read from is refused, when a field was submitted
 /// but is not text, or the password contains a control character.
-fn unreadable_in<'a>(
-    fields: &(impl Iterator<Item = (&'a [u8], &'a [u8])> + Clone),
+fn unreadable_in<'n, 'a>(
+    fields: &(impl Iterator<Item = (&'n [u8], &'a [u8])> + Clone),
 ) -> Option<&'static str> {
     let not_text = |name: &str| {
         fields
@@ -341,7 +355,7 @@ fn clock_ns(answer: Answer<ClockReading>) -> Result<u64, String> {
     match answer {
         Poll::Ready(Ok(r)) => Ok(r.mono_ns),
         Poll::Ready(Err(e)) => Err(error_text(&format_args!("the host clock failed: {e}"))),
-        Poll::Pending => Err(error_text("the host clock pended (it must never pend)")),
+        Poll::Pending => Err(crate::owned("the host clock pended (it must never pend)")),
     }
 }
 
@@ -423,7 +437,7 @@ impl HostWire<'_> {
         f: impl FnOnce(&mut Connector<'_, busbar_contract::plugin::markers::AuthKind>, u64) -> Answer<T>,
     ) -> Poll<Result<T, String>> {
         let Some(c) = self.conn.as_mut() else {
-            return Poll::Ready(Err(error_text("the instance was handed no host tables")));
+            return Poll::Ready(Err(crate::owned("the instance was handed no host tables")));
         };
         match f(c, self.stream.unwrap_or(0)) {
             Poll::Pending => {
@@ -553,8 +567,8 @@ fn drive(
             }
             begin_with(
                 h.life().module(),
-                field_of(fields.clone(), USERNAME.0),
-                field_of(fields, PASSWORD.0),
+                field_in(fields.clone(), USERNAME.0),
+                field_in(fields, PASSWORD.0),
                 h.host().map(|host| Release::through(*host)),
             )
         }
@@ -640,6 +654,7 @@ impl SafeSlot for CompleteLogin {
                 let answer = login_identity(&p, input.out_buf(), &mut out);
 
                 if answer == Outcome::Failed && ticket.generation != 0 {
+                    let now_ns = now(h.host(), ticket);
                     keep_reached(
                         &mut ldap.reached.lock().unwrap_or_else(PoisonError::into_inner),
                         REACHED_MAX,

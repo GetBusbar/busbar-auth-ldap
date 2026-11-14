@@ -5,7 +5,7 @@
 //! through the encoder under test), replies decoded, and every malformed reply an error — never a
 //! panic (OWNER-SIGNED difference 1).
 
-use foldhash::HashMap;
+use std::collections::HashMap;
 
 use super::{
     decode_within, search, start_tls, unbind, Entry, LdapResult, Message, Reply, DECODE_BUDGET,

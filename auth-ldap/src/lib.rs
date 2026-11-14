@@ -514,11 +514,8 @@ fn check_settings(cfg: &LdapConfig) -> Result<(), String> {
                 "user_search_filter",
                 "must contain the `{username}` placeholder",
             );
-        } else if filter::encode_into(
-            &f.replace("{username}", &groups::escaped(SAMPLE_USERNAME).to_string()),
-            &mut Vec::new(),
-        )
-        .is_err()
+        } else if filter::encode(&f.replace("{username}", &groups::escape_filter(SAMPLE_USERNAME)))
+            .is_err()
         {
             refuse(
                 "user_search_filter",
@@ -923,6 +920,26 @@ pub(crate) fn folded(s: &str) -> String {
 /// the same ones, so neither copies a (possibly 4096-value) group entry.
 pub(crate) type Found = std::sync::Arc<[DirEntry]>;
 
+/// The parts of one login that do not change across its wakes: the DN template's answer (direct
+/// mode) or the rendered user filter (search-then-bind), and both passwords as a BIND carries them
+/// ([`LdapModule::guarded`]). Built at the login's first wake, kept by the backend while the login
+/// is PENDING, and dropped (its guards wiped) when the login answers or is abandoned.
+pub(crate) struct LoginPlan {
+    direct_dn: Option<String>,
+    filter: Option<String>,
+    service_password: Cred,
+    user_password: Cred,
+}
+
+impl std::fmt::Debug for LoginPlan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LoginPlan")
+            .field("direct_dn", &self.direct_dn.is_some())
+            .field("filter", &self.filter.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
 /// The minimal LDAP operations `LdapModule::bind_and_identify` needs, abstracted behind a trait
 /// so the post-connect bind logic (result-code handling, ambiguity, group cap, roles, principal id)
 /// is UNIT-TESTABLE against a fake in-memory directory. The production impl
@@ -959,14 +976,6 @@ pub(crate) trait LdapBackend {
 
     /// Keep `plan` for the login's next wake (it answered PENDING).
     fn keep_plan(&mut self, _plan: LoginPlan) {}
-}
-
-/// `s` lowercased by Unicode rules into `out` (cleared first): exactly what `str::to_lowercase` makes
-/// of it, final sigma included, which std offers only through that call. A non-ASCII DN is the one
-/// caller that needs it (an ASCII one is lowered in place).
-pub(crate) fn lowercase_unicode(s: &str, out: &mut String) {
-    out.clear();
-    out.push_str(&s.to_lowercase());
 }
 
 /// Build the STABLE principal id from the user entry's DN: the DN the directory RETURNED for the
@@ -1063,13 +1072,32 @@ impl LdapModule {
             })?;
             (Some(dn), None)
         };
+        let service_password = match (&filter, &self.cfg.bind_service_password) {
+            (Some(_), Some(pw)) => self.guarded(pw),
+            _ => Cred::empty(),
+        };
+        Ok(LoginPlan {
+            direct_dn,
+            filter,
+            service_password,
+            user_password: self.guarded(password),
+        })
+    }
+
+    /// One wake of the login under its `plan`: every operation that completed on an earlier wake
+    /// answers its kept result, the one in progress resumes.
+    fn identify_with<B: LdapBackend>(
+        &self,
+        ldap: &mut B,
+        plan: &LoginPlan,
+    ) -> Result<Principal, BindError> {
         // The context line is built only for a failure: a replayed entry (one per PENDING wake)
         // whose connect is kept, or a connect that succeeds, formats nothing.
         ldap.connect()
             .map_err(|e| at(&format!("connect {}", shown_url(&self.cfg.url)))(e))?;
 
         let found_user: Found;
-        let user_dn: &str = if let Some(filter_tpl) = &self.cfg.user_search_filter {
+        let user_dn: &str = if let Some(filter) = &plan.filter {
             let svc_dn = self.cfg.bind_service_dn.as_deref().unwrap_or("");
             let rc = ldap
                 .simple_bind(svc_dn, &plan.service_password)
@@ -1080,8 +1108,7 @@ impl LdapModule {
                     codec::rc_name(rc)
                 )));
             }
-            let filter = filter_tpl.replace("{username}", &groups::escaped(username).to_string());
-            let entries = ldap
+            found_user = ldap
                 .search(
                     &self.cfg.base_dn,
                     SearchScope::Subtree,
@@ -1119,11 +1146,11 @@ impl LdapModule {
             }
             &entry.dn
         } else {
-            direct_dn.as_deref().unwrap_or_default()
+            plan.direct_dn.as_deref().unwrap_or_default()
         };
 
         let rc = ldap
-            .simple_bind(user_dn, &self.guarded(password))
+            .simple_bind(user_dn, &plan.user_password)
             .map_err(at("bind"))?;
         if rc == LDAP_INVALID_CREDENTIALS {
             tracing::info!(
@@ -1234,8 +1261,8 @@ impl LdapModule {
                     partial += 1;
                     if partial == 1 {
                         first_partial = Some((
-                            codec::Shown(&description).to_string(),
-                            codec::Shown(&range["range=".len()..]).to_string(),
+                            codec::shown(description),
+                            codec::shown(&range["range=".len()..]),
                         ));
                     }
                 }
@@ -1258,15 +1285,8 @@ impl LdapModule {
             }
         }
 
-        let mut roles = Vec::new();
-        groups::roles_from_group_dns_into(
-            &group_dns,
-            self.cfg.role_from,
-            &mut roles,
-            &mut String::new(),
-        );
-        let mut principal =
-            Principal::from_id(principal_id(entry_dn.as_deref().unwrap_or(&user_dn)));
+        let roles = groups::roles_of(&group_dns, self.cfg.role_from);
+        let mut principal = Principal::from_id(principal_id(entry_dn.unwrap_or(user_dn)));
         principal.roles = roles;
         Ok(principal)
     }

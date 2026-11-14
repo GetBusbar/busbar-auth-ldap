@@ -43,20 +43,19 @@ disallowed_methods = "allow"
 disallowed_types = "allow"
 # Always on, every crate and target: each one's suggested fix is itself allowed.
 assigning_clones = "deny"
-cloned_instead_of_copied = "deny"
-stable_sort_primitive = "deny"
 unnecessary_to_owned = "deny"
 mutex_atomic = "deny"
 rc_buffer = "deny"
 large_stack_arrays = "deny"
 large_futures = "deny"
+stable_sort_primitive = "deny"
+cloned_instead_of_copied = "deny"
 
 [workspace.dependencies]
-foldhash = "0.2"
-busbar-contract = { git = "https://github.com/GetBusbar/busbar", rev = "0c9e61af5c56bd8f3e4e4fd75bfcc7130dfc8a88" }
-busbar-plugin-loader = { git = "https://github.com/GetBusbar/busbar", rev = "0c9e61af5c56bd8f3e4e4fd75bfcc7130dfc8a88" }
-"busbar-core-connector" = { "features" = ["test-support"], git = "https://github.com/GetBusbar/busbar", rev = "0c9e61af5c56bd8f3e4e4fd75bfcc7130dfc8a88" }
-# busbar's root [workspace.dependencies], third-party rows, at 1a8a677b84a1667fbb6d7603b3586ad6ffe4f23e
+busbar-contract = { git = "https://github.com/GetBusbar/busbar", rev = "77f119aaa3a05ff40270661d7f3bada91c3bfbd2" }
+busbar-plugin-loader = { git = "https://github.com/GetBusbar/busbar", rev = "77f119aaa3a05ff40270661d7f3bada91c3bfbd2" }
+"busbar-core-connector" = { "features" = ["test-support"], "git" = "https://github.com/GetBusbar/busbar", "rev" = "de53a7b85b706ff189c5ced07ee224d7924d12fa" }
+# busbar's root [workspace.dependencies], third-party rows, at 767e236d8b98e04805366b11dac31446d7723dba
 arc-swap = "1"
 async-trait = "0.1"
 aws-lc-sys = { version = "=0.47.0", default-features = false }
