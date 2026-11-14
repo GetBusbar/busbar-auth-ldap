@@ -256,6 +256,7 @@ dependencies = [
  "busbar-contract",
  "busbar-core-connector",
  "busbar-plugin-loader",
+ "foldhash",
  "jsonschema",
  "ldap3",
  "reqwest",
