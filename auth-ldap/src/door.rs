@@ -31,7 +31,6 @@ use busbar_contract::abi::sdk::door::{abi_str, alias, statement, AbiIn, AbiOut};
 use busbar_contract::abi::sdk::life::{Held, Life, Refreshed, Refusal};
 use busbar_contract::abi::sdk::{Instance, Lent, Out, Safe, SafeSlot};
 use busbar_contract::auth::Principal;
-use zeroize::Zeroizing;
 
 use crate::conversation::{error_text, Conversation, Wire};
 use crate::{LdapModule, Login, PASSWORD, USERNAME};
@@ -312,11 +311,8 @@ fn begin_with(
     Run {
         module,
         username: username.map(crate::owned),
-        password: password.map(|p| {
-            let mut secret = Zeroizing::new(Vec::with_capacity(p.len()));
-            secret.extend_from_slice(p.as_bytes());
-            Cred::captured(secret)
-        }),
+        password: password
+            .map(|p| Cred::captured(busbar_contract::secure::SecureVec::from(p.as_bytes()))),
         conv: Conversation::new(),
         stream: None,
         at: 0,

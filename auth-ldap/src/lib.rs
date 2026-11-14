@@ -40,7 +40,6 @@ use busbar_contract::auth::Principal;
 use core::fmt;
 use serde::Deserialize;
 use std::task::Poll;
-use zeroize::Zeroizing;
 
 // busbar:request-path
 #[cfg_attr(
@@ -636,7 +635,9 @@ impl LdapModule {
                     "secrets: `bind_service_password` contains a control character".to_string(),
                 );
             }
-            cfg.bind_service_password = Some(Cred::captured(Zeroizing::new(secret.to_vec())));
+            cfg.bind_service_password = Some(Cred::captured(
+                busbar_contract::secure::SecureVec::from(&secret[..]),
+            ));
         }
         Self::new(cfg)
     }

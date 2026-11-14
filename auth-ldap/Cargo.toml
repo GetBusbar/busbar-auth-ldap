@@ -21,9 +21,6 @@ base64 = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tracing = { workspace = true }
-# The bytes a credential is captured from (a resolved secret, a submitted password) are moved into
-# the chip's `Cred` in a buffer wiped on drop.
-zeroize = { workspace = true }
 # No LDAP client crate and no socket or TLS stack: the module speaks LDAP through its own sans-IO
 # codec (src/ber.rs, src/filter.rs, src/codec.rs) over the host connector's stream.
 
