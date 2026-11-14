@@ -173,14 +173,7 @@ impl Endpoint {
     }
 }
 
-/// The words of a failure as the owned text an [`Io::Failed`] or a wire error carries: built once,
-/// when an operation has already failed, written straight into the one String it is carried in.
-pub(crate) fn error_text(failure: &(impl fmt::Display + ?Sized)) -> String {
-    let mut text = String::new();
-    // Writing into a String cannot fail.
-    let _ = write!(text, "{failure}");
-    text
-}
+pub(crate) use crate::error_text;
 
 /// A directory operation that completed: what it answered.
 #[derive(Debug, Clone)]
@@ -574,18 +567,18 @@ impl<'a, W: Wire> Over<'a, W> {
 
     /// Begin a request operation whose bytes `build` makes from its message id; a refusal from
     /// `build` (a filter that does not encode) fails the operation with its words.
-    fn request(&mut self, build: impl FnOnce(i32) -> Result<Vec<u8>, String>) -> Result<(), Io> {
+    fn request(
+        &mut self,
+        build: impl FnOnce(i32, &mut Vec<u8>) -> Result<(), String>,
+    ) -> Result<(), Io> {
         let mut refused = None;
         self.doing(|c| {
             let id = c.next_id();
-            let out = build(id).unwrap_or_else(|e| {
+            let mut d = Doing::new(Stage::Send, id);
+            if let Err(e) = build(id, &mut d.out) {
                 refused = Some(e);
-                Vec::new()
-            });
-            Doing {
-                out,
-                ..Doing::new(Stage::Send, id)
             }
+            d
         })?;
         match refused {
             Some(e) => self.fail(&e),
@@ -637,7 +630,7 @@ impl<W: Wire> LdapBackend for Over<'_, W> {
                             let id = self.conv.next_id();
                             if let Some(d) = self.conv.doing.as_mut() {
                                 d.id = id;
-                                d.out = codec::start_tls(id);
+                                codec::start_tls_into(&mut d.out, id);
                                 d.stage = Stage::SendStartTls;
                             }
                         }
@@ -680,10 +673,11 @@ impl<W: Wire> LdapBackend for Over<'_, W> {
         }
         self.doing(|c| {
             let id = c.next_id();
-            Doing {
-                sealed: Some(SealedWrite::message(codec::simple_bind(id, dn, password))),
-                ..Doing::new(Stage::Send, id)
-            }
+            let mut d = Doing::new(Stage::Send, id);
+            d.sealed = Some(SealedWrite::message(codec::simple_bind_into(
+                &mut d.out, id, dn, password,
+            )));
+            d
         })?;
         if self.stage() == Stage::Send {
             self.send()?;
@@ -727,7 +721,9 @@ impl<W: Wire> LdapBackend for Over<'_, W> {
             SearchScope::Subtree => codec::SCOPE_SUBTREE,
         };
 
-        self.request(|id| codec::search(id, base, scope, filter, attrs).map_err(error_text))?;
+        self.request(|id, out| {
+            codec::search_into(out, id, base, scope, filter, attrs).map_err(error_text)
+        })?;
         if self.stage() == Stage::Send {
             self.send()?;
             self.set_stage(Stage::Read);
@@ -782,7 +778,10 @@ impl<W: Wire> LdapBackend for Over<'_, W> {
         if self.kept().is_some() {
             return Ok(());
         }
-        self.request(|id| Ok(codec::unbind(id)))?;
+        self.request(|id, out| {
+            codec::unbind_into(out, id);
+            Ok(())
+        })?;
         self.send()?;
         self.keep(Kept::Unbound);
         Ok(())

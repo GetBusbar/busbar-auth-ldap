@@ -102,12 +102,38 @@ pub fn tlv(out: &mut Vec<u8>, tag: u8, content: &[u8]) {
     out.extend_from_slice(content);
 }
 
-/// One element as its own bytes.
+/// One element as its own bytes (the tests' oracle form of [`tlv`]).
+#[cfg(test)]
 #[must_use]
 pub fn element(tag: u8, content: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(content.len() + 6);
     tlv(&mut out, tag, content);
     out
+}
+
+/// Begin an element whose length is not known yet: the tag, and one placeholder length byte. Write
+/// the content straight after it, then [`close`] the element at the position this answers.
+pub fn open(out: &mut Vec<u8>, tag: u8) -> usize {
+    out.push(tag);
+    out.push(0);
+    out.len() - 1
+}
+
+/// End the element [`open`] began (its placeholder length byte at `at`): its length is what was
+/// written after the placeholder, in its minimal form.
+pub fn close(out: &mut Vec<u8>, at: usize) {
+    let len = out.len() - at - 1;
+    if len < 0x80 {
+        out[at] = len as u8;
+        return;
+    }
+    let bytes = len.to_be_bytes();
+    let skip = bytes.iter().take_while(|b| **b == 0).count();
+    let used = bytes.len() - skip;
+    let mut head = [0_u8; 1 + std::mem::size_of::<usize>()];
+    head[0] = 0x80 | used as u8;
+    head[1..=used].copy_from_slice(&bytes[skip..]);
+    out.splice(at..=at, head[..=used].iter().copied());
 }
 
 /// An integer's big-endian octets and where its minimal two's complement begins in them.

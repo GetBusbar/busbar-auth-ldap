@@ -514,9 +514,7 @@ fn check_settings(cfg: &LdapConfig) -> Result<(), String> {
                 "user_search_filter",
                 "must contain the `{username}` placeholder",
             );
-        } else if filter::encode(&f.replace("{username}", &groups::escape_filter(SAMPLE_USERNAME)))
-            .is_err()
-        {
+        } else if !filter_parses(&f.replace("{username}", &escape_filter_value(SAMPLE_USERNAME))) {
             refuse(
                 "user_search_filter",
                 &format!(
@@ -907,6 +905,29 @@ impl Clone for Entry {
 /// A directory entry reduced to what the module reads: its DN and requested attributes.
 pub(crate) use self::Entry as DirEntry;
 
+/// The words of a failure as the owned text an [`conversation::Io::Failed`] or a wire error carries:
+/// built once, when an operation has already failed, written straight into the one String it is
+/// carried in.
+pub(crate) fn error_text(failure: &(impl fmt::Display + ?Sized)) -> String {
+    use std::fmt::Write as _;
+    let mut text = String::new();
+    // Writing into a String cannot fail.
+    let _ = write!(text, "{failure}");
+    text
+}
+
+/// Whether `filter` is an RFC 4515 search filter this module can encode.
+pub(crate) fn filter_parses(filter: &str) -> bool {
+    filter::encode_into(filter, &mut Vec::new()).is_ok()
+}
+
+/// `value` escaped for a search filter ([`groups::escape_into`]), in a String of its own.
+pub(crate) fn escape_filter_value(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    groups::escape_into(&mut out, value);
+    out
+}
+
 /// `s` as an owned String of exactly its length: the one copy of directory or submitted text a
 /// login keeps past the bytes it was read from.
 pub(crate) fn owned(s: &str) -> String {
@@ -1067,7 +1088,7 @@ impl LdapModule {
             counts::filter_render();
             // A username with nothing to escape (the common case) goes in as it is: no escaped copy.
             let filter = if username.contains(['*', '(', ')', '\\', '\0']) {
-                filter_tpl.replace("{username}", groups::escape_filter(username).as_str())
+                filter_tpl.replace("{username}", escape_filter_value(username).as_str())
             } else {
                 filter_tpl.replace("{username}", username)
             };
@@ -1297,9 +1318,13 @@ impl LdapModule {
             }
         }
 
-        let roles = groups::roles_of(&group_dns, self.cfg.role_from);
         let mut principal = Principal::from_id(principal_id(entry_dn.unwrap_or(user_dn)));
-        principal.roles = roles;
+        groups::roles_of(
+            &group_dns,
+            self.cfg.role_from,
+            &mut principal.roles,
+            &mut String::new(),
+        );
         Ok(principal)
     }
 }

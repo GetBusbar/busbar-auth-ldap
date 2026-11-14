@@ -11,8 +11,6 @@
 //!   letter, then `;option`s; a value takes `\XX` escapes and never a raw NUL, `(`, `)` or `*`
 //!   (outside a substrings pattern).
 
-use std::borrow::Cow;
-
 use crate::ber;
 
 /// Filter CHOICE tags (RFC 4511 §4.5.1).
@@ -46,75 +44,142 @@ pub const PARSE_ERROR: &str = "filter parse error";
 /// search filter comes near it.
 pub const MAX_DEPTH: usize = 32;
 
-/// `filter` as BER, or [`PARSE_ERROR`].
+/// `filter` as BER, written onto the end of the caller's `out`, or [`PARSE_ERROR`]: the filter is
+/// parsed once and each element is written in place (opened, filled, closed), so no element is
+/// built apart and copied into its parent. On an error `out` is left as it was.
 ///
 /// # Errors
 /// The filter does not parse.
-pub fn encode(filter: &str) -> Result<Vec<u8>, &'static str> {
-    match self::filter(filter.as_bytes(), 1) {
-        Some((ber, [])) => Ok(ber),
-        _ => Err(PARSE_ERROR),
+pub fn encode_into(filter: &str, out: &mut Vec<u8>) -> Result<(), &'static str> {
+    let mark = out.len();
+    match self::filter(filter.as_bytes(), 1, out) {
+        Some([]) => Ok(()),
+        _ => {
+            out.truncate(mark);
+            Err(PARSE_ERROR)
+        }
     }
 }
 
-type Parsed<'a> = Option<(Vec<u8>, &'a [u8])>;
+/// [`encode_into`] into a buffer of its own (the tests' form).
+///
+/// # Errors
+/// The filter does not parse.
+#[cfg(test)]
+pub fn encode(filter: &str) -> Result<Vec<u8>, &'static str> {
+    let mut out = Vec::new();
+    encode_into(filter, &mut out)?;
+    Ok(out)
+}
+
+/// What a parse step answers: the input left after it. The step writes its element onto the end of
+/// the output buffer.
+type Parsed<'a> = Option<&'a [u8]>;
+
+/// Run `step`; when it fails, cut whatever it wrote back off `out`.
+fn attempt<'a>(out: &mut Vec<u8>, step: impl FnOnce(&mut Vec<u8>) -> Parsed<'a>) -> Parsed<'a> {
+    let mark = out.len();
+    let rest = step(out);
+    if rest.is_none() {
+        out.truncate(mark);
+    }
+    rest
+}
 
 /// A parenthesised filter at nesting level `depth` (1 = outermost).
-fn filter(i: &[u8], depth: usize) -> Parsed<'_> {
+fn filter<'a>(i: &'a [u8], depth: usize, out: &mut Vec<u8>) -> Parsed<'a> {
     if depth > MAX_DEPTH {
         return None;
     }
-    let i = i.strip_prefix(b"(")?;
-    let (ber, i) = filtercomp(i, depth)?;
-    let i = i.strip_prefix(b")")?;
-    Some((ber, i))
+    attempt(out, |out| {
+        let i = i.strip_prefix(b"(")?;
+        let i = filtercomp(i, depth, out)?;
+        i.strip_prefix(b")")
+    })
 }
 
-fn filtercomp(i: &[u8], depth: usize) -> Parsed<'_> {
-    and_or(i, b'&', AND, depth)
-        .or_else(|| and_or(i, b'|', OR, depth))
-        .or_else(|| not(i, depth))
-        .or_else(|| item(i))
+fn filtercomp<'a>(i: &'a [u8], depth: usize, out: &mut Vec<u8>) -> Parsed<'a> {
+    attempt(out, |out| and_or(i, b'&', AND, depth, out))
+        .or_else(|| attempt(out, |out| and_or(i, b'|', OR, depth, out)))
+        .or_else(|| attempt(out, |out| not(i, depth, out)))
+        .or_else(|| item(i, out))
 }
 
 /// An AND or OR of ONE OR MORE filters (RFC 4515 §3, `filterlist = 1*filter`): the empty `(&)` and
 /// `(|)` (RFC 4526's absolute true and false) are refused, never sent as a filter that matches
 /// everything or nothing.
-fn and_or(i: &[u8], op: u8, tag: u8, depth: usize) -> Parsed<'_> {
+fn and_or<'a>(i: &'a [u8], op: u8, tag: u8, depth: usize, out: &mut Vec<u8>) -> Parsed<'a> {
     let mut i = i.strip_prefix(&[op])?;
-    let mut content = Vec::new();
-    while let Some((ber, rest)) = filter(i, depth + 1) {
-        content.extend_from_slice(&ber);
+    let at = ber::open(out, tag);
+    let content = out.len();
+    while let Some(rest) = filter(i, depth + 1, out) {
         i = rest;
     }
-    if content.is_empty() {
+    if out.len() == content {
         return None;
     }
-    Some((ber::element(tag, &content), i))
+    ber::close(out, at);
+    Some(i)
 }
 
-fn not(i: &[u8], depth: usize) -> Parsed<'_> {
+fn not<'a>(i: &'a [u8], depth: usize, out: &mut Vec<u8>) -> Parsed<'a> {
     let i = i.strip_prefix(b"!")?;
-    let (ber, i) = filter(i, depth + 1)?;
-    Some((ber::element(NOT, &ber), i))
+    let at = ber::open(out, NOT);
+    let i = filter(i, depth + 1, out)?;
+    ber::close(out, at);
+    Some(i)
 }
 
-fn item(i: &[u8]) -> Parsed<'_> {
-    eq(i).or_else(|| non_eq(i)).or_else(|| extensible(i))
+fn item<'a>(i: &'a [u8], out: &mut Vec<u8>) -> Parsed<'a> {
+    attempt(out, |out| eq(i, out))
+        .or_else(|| attempt(out, |out| non_eq(i, out)))
+        .or_else(|| extensible(i, out))
+}
+
+/// An assertion value as the filter spells it: its raw text, whose `\XX` escapes have been checked,
+/// and how many bytes it decodes to. It is decoded straight into the output, never into a copy.
+#[derive(Clone, Copy)]
+struct Value<'a> {
+    raw: &'a [u8],
+    len: usize,
+}
+
+impl Value<'_> {
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Append the decoded bytes.
+    fn push(&self, out: &mut Vec<u8>) {
+        let mut k = 0;
+        while k < self.raw.len() {
+            if self.raw[k] == b'\\' {
+                let hi = self.raw.get(k + 1).copied().and_then(hex).unwrap_or(0);
+                let lo = self.raw.get(k + 2).copied().and_then(hex).unwrap_or(0);
+                out.push((hi << 4) | lo);
+                k += 3;
+            } else {
+                out.push(self.raw[k]);
+                k += 1;
+            }
+        }
+    }
+
+    /// Append the value as one element, its length that of the decoded bytes.
+    fn tlv(&self, out: &mut Vec<u8>, tag: u8) {
+        ber::push_header(out, tag, self.len);
+        self.push(out);
+    }
 }
 
 /// Two OCTET STRINGs (an AttributeValueAssertion) inside `tag`.
-fn assertion(tag: u8, attr: &[u8], value: &[u8]) -> Vec<u8> {
-    // Written once into a buffer of exactly its size.
-    let content = ber::tlv_len(attr.len()) + ber::tlv_len(value.len());
-    let mut out = Vec::with_capacity(ber::tlv_len(content));
-    ber::push_header(&mut out, tag, content);
-    ber::tlv(&mut out, ber::OCTET_STRING, attr);
-    ber::tlv(&mut out, ber::OCTET_STRING, value);
-    out
+fn assertion(out: &mut Vec<u8>, tag: u8, attr: &[u8], value: &Value<'_>) {
+    ber::push_header(out, tag, ber::tlv_len(attr.len()) + ber::tlv_len(value.len));
+    ber::tlv(out, ber::OCTET_STRING, attr);
+    value.tlv(out, ber::OCTET_STRING);
 }
 
-fn non_eq(i: &[u8]) -> Parsed<'_> {
+fn non_eq<'a>(i: &'a [u8], out: &mut Vec<u8>) -> Parsed<'a> {
     let (attr, i) = attributedescription(i)?;
     let (tag, i) = [
         (&b">="[..], GREATER_OR_EQUAL),
@@ -123,58 +188,57 @@ fn non_eq(i: &[u8]) -> Parsed<'_> {
     ]
     .into_iter()
     .find_map(|(op, tag)| i.strip_prefix(op).map(|r| (tag, r)))?;
-    let (value, i) = unescaped(i)?;
-    Some((assertion(tag, attr, &value), i))
+    let (value, i) = value(i)?;
+    assertion(out, tag, attr, &value);
+    Some(i)
 }
 
-fn eq(i: &[u8]) -> Parsed<'_> {
+fn eq<'a>(i: &'a [u8], out: &mut Vec<u8>) -> Parsed<'a> {
     let (attr, i) = attributedescription(i)?;
     let i = i.strip_prefix(b"=")?;
-    let (initial, mut i) = unescaped(i)?;
-    let mut mid_final: Vec<Cow<'_, [u8]>> = Vec::new();
+    let (initial, mut i) = value(i)?;
+    if !i.starts_with(b"*") {
+        assertion(out, EQUALITY, attr, &initial);
+        return Some(i);
+    }
+    // Substrings: written as they are read. A part is ANY while another `*` follows it and FINAL
+    // when none does; an empty part is only allowed last (`a=b*`), where it is omitted.
+    let start = out.len();
+    let outer = ber::open(out, SUBSTRINGS);
+    ber::tlv(out, ber::OCTET_STRING, attr);
+    let subs = ber::open(out, ber::SEQUENCE);
+    if !initial.is_empty() {
+        initial.tlv(out, SUB_INITIAL);
+    }
+    let mut parts = 0_usize;
+    let mut last_empty = false;
     while let Some(rest) = i.strip_prefix(b"*") {
-        let (part, rest) = unescaped(rest)?;
-        mid_final.push(part);
+        let (part, rest) = value(rest)?;
+        parts += 1;
+        let more = rest.starts_with(b"*");
+        if part.is_empty() {
+            if more {
+                return None;
+            }
+            last_empty = true;
+        } else {
+            part.tlv(out, if more { SUB_ANY } else { SUB_FINAL });
+        }
         i = rest;
     }
-
-    let n = mid_final.len();
-    if mid_final
-        .iter()
-        .enumerate()
-        .any(|(k, p)| p.is_empty() && k + 1 != n)
-    {
-        return None;
+    if initial.is_empty() && parts == 1 && last_empty {
+        // `attr=*`: presence.
+        out.truncate(start);
+        ber::tlv(out, PRESENT, attr);
+        return Some(i);
     }
-    let ber = if mid_final.is_empty() {
-        assertion(EQUALITY, attr, &initial)
-    } else if initial.is_empty() && n == 1 && mid_final[0].is_empty() {
-        ber::element(PRESENT, attr)
-    } else {
-        let mut subs = Vec::new();
-        if !initial.is_empty() {
-            ber::tlv(&mut subs, SUB_INITIAL, &initial);
-        }
-        for (k, part) in mid_final.iter().enumerate() {
-            if part.is_empty() {
-                break;
-            }
-            ber::tlv(
-                &mut subs,
-                if k + 1 != n { SUB_ANY } else { SUB_FINAL },
-                part,
-            );
-        }
-        let mut content = Vec::new();
-        ber::tlv(&mut content, ber::OCTET_STRING, attr);
-        ber::tlv(&mut content, ber::SEQUENCE, &subs);
-        ber::element(SUBSTRINGS, &content)
-    };
-    Some((ber, i))
+    ber::close(out, subs);
+    ber::close(out, outer);
+    Some(i)
 }
 
-fn extensible(i: &[u8]) -> Parsed<'_> {
-    attr_dn_mrule(i).or_else(|| dn_mrule(i))
+fn extensible<'a>(i: &'a [u8], out: &mut Vec<u8>) -> Parsed<'a> {
+    attempt(out, |out| attr_dn_mrule(i, out)).or_else(|| dn_mrule(i, out))
 }
 
 /// The `:dn` dnAttributes marker (`dnattrs = COLON "dn"`, an ABNF string, so any case: RFC 5234
@@ -186,7 +250,7 @@ fn dnattrs(i: &[u8]) -> (bool, &[u8]) {
     }
 }
 
-fn attr_dn_mrule(i: &[u8]) -> Parsed<'_> {
+fn attr_dn_mrule<'a>(i: &'a [u8], out: &mut Vec<u8>) -> Parsed<'a> {
     let (attr, i) = attributedescription(i)?;
     let (dn, i) = dnattrs(i);
     let (mrule, i) = match i.strip_prefix(b":").and_then(attributetype) {
@@ -194,31 +258,39 @@ fn attr_dn_mrule(i: &[u8]) -> Parsed<'_> {
         None => (None, i),
     };
     let i = i.strip_prefix(b":=")?;
-    let (value, i) = unescaped(i)?;
-    Some((extensible_tag(mrule, Some(attr), &value, dn), i))
+    let (value, i) = value(i)?;
+    extensible_tag(out, mrule, Some(attr), &value, dn);
+    Some(i)
 }
 
-fn dn_mrule(i: &[u8]) -> Parsed<'_> {
+fn dn_mrule<'a>(i: &'a [u8], out: &mut Vec<u8>) -> Parsed<'a> {
     let (dn, i) = dnattrs(i);
     let (mrule, i) = attributetype(i.strip_prefix(b":")?)?;
     let i = i.strip_prefix(b":=")?;
-    let (value, i) = unescaped(i)?;
-    Some((extensible_tag(Some(mrule), None, &value, dn), i))
+    let (value, i) = value(i)?;
+    extensible_tag(out, Some(mrule), None, &value, dn);
+    Some(i)
 }
 
-fn extensible_tag(mrule: Option<&[u8]>, attr: Option<&[u8]>, value: &[u8], dn: bool) -> Vec<u8> {
-    let mut content = Vec::new();
+fn extensible_tag(
+    out: &mut Vec<u8>,
+    mrule: Option<&[u8]>,
+    attr: Option<&[u8]>,
+    value: &Value<'_>,
+    dn: bool,
+) {
+    let at = ber::open(out, EXTENSIBLE);
     if let Some(m) = mrule {
-        ber::tlv(&mut content, MRA_RULE, m);
+        ber::tlv(out, MRA_RULE, m);
     }
     if let Some(a) = attr {
-        ber::tlv(&mut content, MRA_TYPE, a);
+        ber::tlv(out, MRA_TYPE, a);
     }
-    ber::tlv(&mut content, MRA_VALUE, value);
+    value.tlv(out, MRA_VALUE);
     if dn {
-        ber::boolean(&mut content, MRA_DN_ATTRIBUTES, true);
+        ber::boolean(out, MRA_DN_ATTRIBUTES, true);
     }
-    ber::element(EXTENSIBLE, &content)
+    ber::close(out, at);
 }
 
 fn is_value_char(c: u8) -> bool {
@@ -229,28 +301,23 @@ fn hex(c: u8) -> Option<u8> {
     (c as char).to_digit(16).map(|d| d as u8)
 }
 
-/// An assertion value: value characters, `\XX` escapes decoded; `None` on a broken escape. A
-/// value with no escape is borrowed as it stands.
-fn unescaped(i: &[u8]) -> Option<(Cow<'_, [u8]>, &[u8])> {
+/// An assertion value: value characters, `\XX` escapes checked; `None` on a broken escape.
+fn value(i: &[u8]) -> Option<(Value<'_>, &[u8])> {
     let end = i.iter().position(|c| !is_value_char(*c)).unwrap_or(i.len());
     let (raw, rest) = i.split_at(end);
-    if !raw.contains(&b'\\') {
-        return Some((Cow::Borrowed(raw), rest));
-    }
-    let mut out = Vec::with_capacity(raw.len());
     let mut k = 0;
+    let mut len = 0;
     while k < raw.len() {
         if raw[k] == b'\\' {
-            let hi = raw.get(k + 1).copied().and_then(hex)?;
-            let lo = raw.get(k + 2).copied().and_then(hex)?;
-            out.push((hi << 4) | lo);
+            raw.get(k + 1).copied().and_then(hex)?;
+            raw.get(k + 2).copied().and_then(hex)?;
             k += 3;
         } else {
-            out.push(raw[k]);
             k += 1;
         }
+        len += 1;
     }
-    Some((Cow::Owned(out), rest))
+    Some((Value { raw, len }, rest))
 }
 
 fn is_alnum_hyphen(c: u8) -> bool {

@@ -75,42 +75,88 @@ pub const SCOPE_BASE: i64 = 0;
 /// SEARCH scope `wholeSubtree`.
 pub const SCOPE_SUBTREE: i64 = 2;
 
-/// One LDAPMessage around `op`.
-fn message(id: i32, op: &[u8]) -> Vec<u8> {
-    let mut content = Vec::with_capacity(op.len() + 6);
-    ber::int(&mut content, ber::INTEGER, i64::from(id));
-    content.extend_from_slice(op);
-    ber::element(ber::SEQUENCE, &content)
+/// Begin one LDAPMessage: its SEQUENCE and message id. Write the protocol op after it, then
+/// [`ber::close`] at the position this answers.
+fn begin_message(out: &mut Vec<u8>, id: i32) -> usize {
+    let at = ber::open(out, ber::SEQUENCE);
+    ber::int(out, ber::INTEGER, i64::from(id));
+    at
 }
 
 /// An LDAPv3 simple BIND, with its password held only in sealed custody.
 /// The owner builds the public BER prefix; the chip appends the opaque credential
 /// and carries its secure-connection requirement into the completed message.
-pub(crate) fn simple_bind(id: i32, dn: &str, password: &Cred) -> Seal {
-    let mut bind = Vec::new();
-    ber::int(&mut bind, ber::INTEGER, 3);
-    ber::tlv(&mut bind, ber::OCTET_STRING, dn.as_bytes());
-    ber::push_header(&mut bind, 0x80, password.len()); // authentication: simple [0]
-
-    let mut content = Vec::new();
-    ber::int(&mut content, ber::INTEGER, i64::from(id));
-    ber::push_header(&mut content, 0x60, bind.len() + password.len()); // BindRequest
-    content.extend_from_slice(&bind);
-    let mut prefix = Vec::new();
-    ber::push_header(&mut prefix, ber::SEQUENCE, content.len() + password.len());
-    prefix.extend_from_slice(&content);
-
-    SealedValue::compose(&[
-        CredentialPart::Public(&prefix),
+pub(crate) fn simple_bind_into(out: &mut Vec<u8>, id: i32, dn: &str, password: &Cred) -> Seal {
+    // Every length is known before a byte is written, the password's included: the public prefix is
+    // written once, front to back, into the caller's buffer.
+    let head = |n: usize| ber::tlv_len(n) - n;
+    let bind_public = ber::int_len(3) + ber::tlv_len(dn.len()) + head(password.len());
+    let op_len = bind_public + password.len();
+    let content_len = ber::int_len(i64::from(id)) + head(op_len) + op_len;
+    out.clear();
+    ber::push_header(out, ber::SEQUENCE, content_len);
+    ber::int(out, ber::INTEGER, i64::from(id));
+    ber::push_header(out, 0x60, op_len); // BindRequest
+    ber::int(out, ber::INTEGER, 3);
+    ber::tlv(out, ber::OCTET_STRING, dn.as_bytes());
+    ber::push_header(out, 0x80, password.len()); // authentication: simple [0]
+    let sealed = SealedValue::compose(&[
+        CredentialPart::Public(out),
         CredentialPart::Credential(password),
     ])
-    .field()
+    .field();
+    out.clear();
+    sealed
 }
 
-/// A SEARCH under `base` at `scope` (`SCOPE_*`) for `filter`, asking for `attrs`.
+/// [`simple_bind_into`] into a buffer of its own (the tests' form).
+#[cfg(test)]
+pub(crate) fn simple_bind(id: i32, dn: &str, password: &Cred) -> Seal {
+    simple_bind_into(&mut Vec::new(), id, dn, password)
+}
+
+/// A SEARCH under `base` at `scope` (`SCOPE_*`) for `filter`, asking for `attrs`, written into the
+/// caller's `out` (cleared first): every nested element is opened, written in place and closed, so
+/// no element is built apart and copied into its parent.
+///
+/// # Errors
+/// The filter does not parse: [`filter::PARSE_ERROR`]. `out` is then left empty.
+pub fn search_into(
+    out: &mut Vec<u8>,
+    id: i32,
+    base: &str,
+    scope: i64,
+    filter: &str,
+    attrs: &[&str],
+) -> Result<(), &'static str> {
+    out.clear();
+    let message = begin_message(out, id);
+    let op = ber::open(out, SEARCH_REQUEST);
+    ber::tlv(out, ber::OCTET_STRING, base.as_bytes());
+    ber::int(out, ber::ENUMERATED, scope);
+    ber::int(out, ber::ENUMERATED, 0);
+    ber::int(out, ber::INTEGER, 0);
+    ber::int(out, ber::INTEGER, 0);
+    ber::boolean(out, ber::BOOLEAN, false);
+    if let Err(refused) = filter::encode_into(filter, out) {
+        out.clear();
+        return Err(refused);
+    }
+    let list = ber::open(out, ber::SEQUENCE);
+    for a in attrs {
+        ber::tlv(out, ber::OCTET_STRING, a.as_bytes());
+    }
+    ber::close(out, list);
+    ber::close(out, op);
+    ber::close(out, message);
+    Ok(())
+}
+
+/// [`search_into`] into a buffer of its own (the tests' form).
 ///
 /// # Errors
 /// The filter does not parse: [`filter::PARSE_ERROR`].
+#[cfg(test)]
 pub fn search(
     id: i32,
     base: &str,
@@ -118,35 +164,8 @@ pub fn search(
     filter: &str,
     attrs: &[&str],
 ) -> Result<Vec<u8>, &'static str> {
-    let filter = filter::encode(filter)?;
-    // Every length is known before a byte is written, so the message is written once, front to
-    // back, into one buffer of exactly its size (no nested element copied into its parent).
-    let list_len: usize = attrs.iter().map(|a| ber::tlv_len(a.len())).sum();
-    let op_len = ber::tlv_len(base.len())
-        + ber::int_len(scope)
-        + ber::int_len(0) * 3
-        + ber::tlv_len(1)
-        + filter.len()
-        + ber::tlv_len(list_len);
-    let content_len = ber::int_len(i64::from(id)) + ber::tlv_len(op_len);
-    let total = ber::tlv_len(content_len);
-    let mut out = Vec::with_capacity(total);
-    ber::push_header(&mut out, ber::SEQUENCE, content_len);
-    ber::int(&mut out, ber::INTEGER, i64::from(id));
-    ber::push_header(&mut out, SEARCH_REQUEST, op_len);
-    ber::tlv(&mut out, ber::OCTET_STRING, base.as_bytes());
-    ber::int(&mut out, ber::ENUMERATED, scope);
-
-    ber::int(&mut out, ber::ENUMERATED, 0);
-    ber::int(&mut out, ber::INTEGER, 0);
-    ber::int(&mut out, ber::INTEGER, 0);
-    ber::boolean(&mut out, ber::BOOLEAN, false);
-    out.extend_from_slice(&filter);
-    ber::push_header(&mut out, ber::SEQUENCE, list_len);
-    for a in attrs {
-        ber::tlv(&mut out, ber::OCTET_STRING, a.as_bytes());
-    }
-    debug_assert_eq!(out.len(), total, "sized exactly");
+    let mut out = Vec::new();
+    search_into(&mut out, id, base, scope, filter, attrs)?;
     Ok(out)
 }
 
@@ -180,22 +199,40 @@ pub(crate) fn search_nested(
     Ok(ber::element(ber::SEQUENCE, &content))
 }
 
-/// An UNBIND.
-#[must_use]
-pub fn unbind(id: i32) -> Vec<u8> {
-    message(id, &ber::element(UNBIND_REQUEST, &[]))
+/// An UNBIND, written into the caller's `out` (cleared first).
+pub fn unbind_into(out: &mut Vec<u8>, id: i32) {
+    out.clear();
+    let message = begin_message(out, id);
+    ber::tlv(out, UNBIND_REQUEST, &[]);
+    ber::close(out, message);
 }
 
-/// The StartTLS extended request.
+/// [`unbind_into`] into a buffer of its own (the tests' form).
+#[cfg(test)]
+#[must_use]
+pub fn unbind(id: i32) -> Vec<u8> {
+    let mut out = Vec::new();
+    unbind_into(&mut out, id);
+    out
+}
+
+/// The StartTLS extended request, written into the caller's `out` (cleared first).
+pub fn start_tls_into(out: &mut Vec<u8>, id: i32) {
+    out.clear();
+    let message = begin_message(out, id);
+    let request = ber::open(out, EXTENDED_REQUEST);
+    ber::tlv(out, REQUEST_NAME, START_TLS_OID.as_bytes());
+    ber::close(out, request);
+    ber::close(out, message);
+}
+
+/// [`start_tls_into`] into a buffer of its own (the tests' form).
+#[cfg(test)]
 #[must_use]
 pub fn start_tls(id: i32) -> Vec<u8> {
-    message(
-        id,
-        &ber::element(
-            EXTENDED_REQUEST,
-            &ber::element(REQUEST_NAME, START_TLS_OID.as_bytes()),
-        ),
-    )
+    let mut out = Vec::new();
+    start_tls_into(&mut out, id);
+    out
 }
 
 /// An LDAPResult: the code, the matched DN and the diagnostic text.
@@ -301,13 +338,27 @@ const SHOWN_TEXT: usize = 128;
 
 /// The directory's text `t` as a result shows it: its first [`SHOWN_TEXT`] characters (then `...`),
 /// escaped (`\n`, `\u{1b}`, ...) so no newline or control character reaches a log line raw.
-pub(crate) fn shown(t: &str) -> String {
-    let mut out = String::with_capacity(t.len().min(SHOWN_TEXT) + 3);
-    out.extend(t.chars().take(SHOWN_TEXT).flat_map(char::escape_debug));
-    if t.chars().nth(SHOWN_TEXT).is_some() {
-        out.push_str("...");
+pub(crate) fn shown(t: &str) -> Shown<'_> {
+    Shown(t)
+}
+
+/// The text [`shown`] answers, written as it is displayed: no `String` is built first.
+pub(crate) struct Shown<'a>(&'a str);
+
+impl std::fmt::Display for Shown<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use std::fmt::Write as _;
+        let mut chars = self.0.chars();
+        for c in chars.by_ref().take(SHOWN_TEXT) {
+            for e in c.escape_debug() {
+                f.write_char(e)?;
+            }
+        }
+        if chars.next().is_some() {
+            f.write_str("...")?;
+        }
+        Ok(())
     }
-    out
 }
 
 impl std::fmt::Display for LdapResult {

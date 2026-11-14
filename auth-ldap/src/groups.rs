@@ -21,29 +21,43 @@ use std::collections::BTreeSet;
 
 use crate::RoleFrom;
 
-/// [`roles_of`] over owned values (the tests' form).
+/// [`roles_of`] over owned values, into lists of its own (the tests' form).
 #[cfg(test)]
 pub fn roles_from_group_dns(group_dns: &[String], mode: RoleFrom) -> Vec<String> {
-    roles_of(group_dns, mode)
+    let mut out = Vec::new();
+    roles_of(group_dns, mode, &mut out, &mut String::new());
+    out
 }
 
+/// The most roles one call maps: one past the group cap, so the module still sees a truncation.
+const MAX_ROLES: usize = crate::MAX_GROUP_VALUES + 1;
+
 /// Map the raw group-membership DN values off the directory to [`crate::Principal`] role strings,
-/// honoring [`RoleFrom`], de-duplicated and order-preserving. Generic over the string form: the
-/// module hands it the values borrowed from the directory's entry, so a group DN is never copied
-/// before it becomes its role.
-pub(crate) fn roles_of<S: AsRef<str>>(group_dns: &[S], mode: RoleFrom) -> Vec<String> {
-    let mut out: Vec<String> = Vec::with_capacity(group_dns.len());
+/// honoring [`RoleFrom`], de-duplicated and order-preserving, appended to the caller's `out` (the
+/// list the identity carries) with `scratch` the caller's text buffer for an unescaped CN. Generic
+/// over the string form: the module hands it the values borrowed from the directory's entry, so a
+/// group DN is never copied before it becomes its role.
+pub(crate) fn roles_of<S: AsRef<str>>(
+    group_dns: &[S],
+    mode: RoleFrom,
+    out: &mut Vec<String>,
+    scratch: &mut String,
+) {
+    out.reserve(group_dns.len().min(MAX_ROLES));
 
     let mut omitted = 0_usize;
-    for dn in group_dns {
+    for dn in group_dns.iter().take(MAX_ROLES) {
         let dn = dn.as_ref();
         let role = match mode {
-            RoleFrom::Cn => match first_cn(dn) {
-                Some(cn) if !cn.is_empty() => cn,
-                // A memberOf value with no usable CN (no CN RDN, or an empty one) falls back to
-                // the whole trimmed value so membership is never silently dropped.
-                _ => crate::owned(dn.trim()),
-            },
+            RoleFrom::Cn => {
+                if first_cn_into(dn, scratch) && !scratch.is_empty() {
+                    crate::owned(scratch)
+                } else {
+                    // A memberOf value with no usable CN (no CN RDN, or an empty one) falls back
+                    // to the whole trimmed value so membership is never silently dropped.
+                    crate::owned(dn.trim())
+                }
+            }
             RoleFrom::Dn => crate::folded(dn.trim()),
         };
         if role.is_empty() {
@@ -52,7 +66,7 @@ pub(crate) fn roles_of<S: AsRef<str>>(group_dns: &[S], mode: RoleFrom) -> Vec<St
             out.push(role);
         }
     }
-    dedup_keeping_first(&mut out);
+    dedup_keeping_first(out);
     if omitted > 0 {
         tracing::warn!(
             module = "ldap",
@@ -61,29 +75,32 @@ pub(crate) fn roles_of<S: AsRef<str>>(group_dns: &[S], mode: RoleFrom) -> Vec<St
             "ldap group values map to an empty role and were omitted"
         );
     }
-    out
 }
 
 /// Drop every role that repeats an earlier one, keeping the first of each in order. The set
-/// borrows the roles (no copy of any string); the firsts then move down over the repeats in one
-/// pass, and the repeats are cut off the end.
+/// borrows the roles (no copy of any string) and marks the repeats in a fixed bitmap; the firsts
+/// then move down over the repeats in one pass, and the repeats are cut off the end.
 fn dedup_keeping_first(roles: &mut Vec<String>) {
     if roles.len() < 2 {
         return;
     }
-    let mut first = Vec::with_capacity(roles.len());
+    let mut repeats = [0_u64; MAX_ROLES.div_ceil(64)];
+    let mut any = false;
     {
         let mut seen: BTreeSet<&str> = BTreeSet::new();
-        for role in roles.iter() {
-            first.push(seen.insert(role.as_str()));
+        for (at, role) in roles.iter().enumerate().take(MAX_ROLES) {
+            if !seen.insert(role.as_str()) {
+                repeats[at / 64] |= 1 << (at % 64);
+                any = true;
+            }
         }
     }
-    if first.iter().all(|f| *f) {
+    if !any {
         return;
     }
     let mut kept = 0;
-    for (at, is_first) in first.into_iter().enumerate() {
-        if is_first {
+    for at in 0..roles.len().min(MAX_ROLES) {
+        if repeats[at / 64] >> (at % 64) & 1 == 0 {
             roles.swap(kept, at);
             kept += 1;
         }
@@ -94,20 +111,28 @@ fn dedup_keeping_first(roles: &mut Vec<String>) {
 /// Extract the value of the first `CN=` attribute of a DN, unescaping its RFC 4514 escapes (every
 /// `\c` single-character escape and `\XX` hex pair). Case-insensitive on the `CN` attribute name (LDAP is). A
 /// multi-valued RDN (`CN=a+UID=b`) is split at its unescaped `+`, and an RDN with no `=` is
-/// skipped. Returns `None` if there is no CN component, or if its hex escapes do not decode as
-/// UTF-8 (the caller then uses the whole value).
-pub(crate) fn first_cn(dn: &str) -> Option<String> {
+/// skipped. `false` if there is no CN component, or if its hex escapes do not decode as UTF-8 (the
+/// caller then uses the whole value); the value is written into `out`, cleared first.
+pub(crate) fn first_cn_into(dn: &str, out: &mut String) -> bool {
+    out.clear();
     for rdn in split_unescaped(dn, b',') {
         for ava in split_unescaped(rdn, b'+') {
             let Some((attr, val)) = ava.split_once('=') else {
                 continue;
             };
             if attr.trim().eq_ignore_ascii_case("cn") {
-                return unescape_rdn_value(trim_unescaped(val));
+                return unescape_rdn_value(trim_unescaped(val), out);
             }
         }
     }
-    None
+    false
+}
+
+/// [`first_cn_into`] into a String of its own (the tests' form).
+#[cfg(test)]
+pub(crate) fn first_cn(dn: &str) -> Option<String> {
+    let mut out = String::new();
+    first_cn_into(dn, &mut out).then_some(out)
 }
 
 /// Trim `v` of leading whitespace and of trailing whitespace that is not escaped (RFC 4514: a
@@ -160,35 +185,40 @@ fn split_unescaped(dn: &str, sep: u8) -> impl Iterator<Item = &str> {
 ///
 /// Consecutive `\XX` bytes are buffered and decoded together as UTF-8, so a multi-byte character
 /// encoded as several hex escapes (e.g. `\C3\A9` → `é`) round-trips correctly.
-fn unescape_rdn_value(v: &str) -> Option<String> {
+fn unescape_rdn_value(v: &str, out: &mut String) -> bool {
     // No escape at all (the common case): every character is copied as it is.
     if !v.contains('\\') {
-        return Some(crate::owned(v));
+        out.push_str(v);
+        return true;
     }
     let bytes = v.as_bytes();
-    let mut out = String::with_capacity(v.len());
-
-    let mut pending: Vec<u8> = Vec::new();
-    macro_rules! flush {
-        () => {
-            if !pending.is_empty() {
-                out.push_str(std::str::from_utf8(&pending).ok()?);
-                pending.clear();
-            }
-        };
-    }
+    // A run of `\XX` bytes decodes as UTF-8 as a whole. A character is at most four bytes and is
+    // written the moment it is complete, so the run is only ever held as one incomplete character.
+    let mut pending = [0_u8; 4];
+    let mut held = 0_usize;
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'\\' && i + 1 < bytes.len() {
             let hi = (bytes[i + 1] as char).to_digit(16);
             let lo = bytes.get(i + 2).and_then(|b| (*b as char).to_digit(16));
             if let (Some(hi), Some(lo)) = (hi, lo) {
-                pending.push((hi * 16 + lo) as u8);
+                pending[held] = (hi * 16 + lo) as u8;
+                held += 1;
+                match std::str::from_utf8(&pending[..held]) {
+                    Ok(text) => {
+                        out.push_str(text);
+                        held = 0;
+                    }
+                    Err(e) if e.error_len().is_none() && held < pending.len() => {}
+                    Err(_) => return false,
+                }
                 i += 3;
                 continue;
             }
 
-            flush!();
+            if held != 0 {
+                return false;
+            }
             if let Some(ch) = v[i + 1..].chars().next() {
                 out.push(ch);
                 i += 1 + ch.len_utf8();
@@ -198,7 +228,9 @@ fn unescape_rdn_value(v: &str) -> Option<String> {
             continue;
         }
 
-        flush!();
+        if held != 0 {
+            return false;
+        }
         if let Some(ch) = v[i..].chars().next() {
             out.push(ch);
             i += ch.len_utf8();
@@ -206,8 +238,7 @@ fn unescape_rdn_value(v: &str) -> Option<String> {
             i += 1;
         }
     }
-    flush!();
-    Some(out)
+    held == 0
 }
 
 /// Validate a username destined for a BIND-DN TEMPLATE. A DN component cannot safely contain the DN
@@ -240,8 +271,7 @@ pub fn validate_username(username: &str) -> Result<&str, &'static str> {
 /// path where the username goes into a filter like `(sAMAccountName={username})`. Unlike the DN path
 /// we escape (not reject), because a search value can legitimately be broader — but `*()\NUL` must be
 /// neutralized so a username can't inject filter syntax.
-pub fn escape_filter(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
+pub fn escape_into(out: &mut String, value: &str) {
     for c in value.chars() {
         match c {
             '*' => out.push_str("\\2a"),
@@ -252,5 +282,12 @@ pub fn escape_filter(value: &str) -> String {
             _ => out.push(c),
         }
     }
+}
+
+/// [`escape_into`] into a String of its own (the tests' form).
+#[cfg(test)]
+pub fn escape_filter(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    escape_into(&mut out, value);
     out
 }
