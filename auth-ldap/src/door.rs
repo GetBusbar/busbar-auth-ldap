@@ -5,7 +5,7 @@
 //! Login uses the module's one need ([`LdapModule::need`], [`NEED`]); busbar's trust store
 //! (`advanced.tls`) secures its connections.
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::marker::PhantomData;
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::task::Poll;
@@ -33,7 +33,7 @@ use busbar_contract::abi::sdk::{Instance, Lent, Out, Safe, SafeSlot};
 use busbar_contract::auth::Principal;
 use zeroize::Zeroizing;
 
-use crate::conversation::{Conversation, Wire};
+use crate::conversation::{error_text, Conversation, Wire};
 use crate::{LdapModule, Login, PASSWORD, USERNAME};
 
 /// The plugin's registry name.
@@ -124,10 +124,12 @@ const REACHED_MAX: usize = MAX_INFLIGHT as usize;
 const REACHED_TTL_NS: u64 = 10 * 60 * crate::NS_PER_SEC;
 
 /// The identities short answers reached, by ticket `(slot, generation)`, each stamped with the
-/// order it was kept in and the host clock's reading then.
+/// order it was kept in and the host clock's reading then. `timed` indexes the entries kept with a
+/// clock reading by `(reading, order)`, so the expired ones are its first entries.
 #[derive(Default)]
 struct Reached {
-    map: HashMap<(u32, u32), (u64, Option<u64>, Principal)>,
+    map: BTreeMap<(u32, u32), (u64, Option<u64>, Principal)>,
+    timed: BTreeMap<(u64, u64), (u32, u32)>,
     next: u64,
 }
 
@@ -138,17 +140,27 @@ pub struct Ldap {
     reached: Mutex<Reached>,
 }
 
-/// Whether an identity kept at `at` is still within [`REACHED_TTL_NS`] at `now_ns` (always without
-/// a clock, or for an entry kept without one: the count bound still holds them).
-fn live(now_ns: Option<u64>, at: Option<u64>) -> bool {
-    now_ns.is_none_or(|now| at.is_none_or(|at| now.saturating_sub(at) < REACHED_TTL_NS))
+/// Take `key`'s kept entry out of `reached` (and out of its clock index).
+fn drop_reached(reached: &mut Reached, key: (u32, u32)) -> Option<Principal> {
+    let (order, at, p) = reached.map.remove(&key)?;
+    if let Some(at) = at {
+        reached.timed.remove(&(at, order));
+    }
+    Some(p)
 }
 
 /// Drop every kept identity older than [`REACHED_TTL_NS`] at `now_ns` (none without a clock, or for
-/// an entry kept without one: the count bound still holds them).
+/// an entry kept without one: the count bound still holds them). An entry kept at `at` is expired
+/// when `now - at >= REACHED_TTL_NS`, i.e. `at <= now - REACHED_TTL_NS`: a prefix of `timed`.
 fn sweep_reached(reached: &mut Reached, now_ns: Option<u64>) {
-    if now_ns.is_some() {
-        reached.map.retain(|_, (_, at, _)| live(now_ns, *at));
+    let Some(oldest_live) = now_ns.and_then(|now| now.checked_sub(REACHED_TTL_NS)) else {
+        return;
+    };
+    while let Some((&(at, _), &key)) = reached.timed.first_key_value() {
+        if at > oldest_live {
+            break;
+        }
+        drop_reached(reached, key);
     }
 }
 
@@ -170,26 +182,34 @@ fn keep_reached(
             .min_by_key(|(_, (order, _, _))| *order)
             .map(|(k, _)| *k);
         if let Some(oldest) = oldest {
-            reached.map.remove(&oldest);
+            drop_reached(reached, oldest);
         }
     }
+    drop_reached(reached, key);
     reached.next += 1;
+    if let Some(at) = now_ns {
+        reached.timed.insert((at, reached.next), key);
+    }
     reached.map.insert(key, (reached.next, now_ns, p));
 }
 
-/// The identity a short answer kept for `key`'s re-call, taken, unless it expired. Nothing else is
-/// left behind for that ticket SLOT: an op on the slot under another generation proves the earlier
-/// op is over. A call on no ticket (generation `0`, never minted) proves nothing and drops nothing.
-/// The take is keyed to its own ticket: other tickets' expired entries are left for the next keep's
-/// sweep, so a login's success path never sweeps the map for them.
+/// The identity a short answer kept for `key`'s re-call, taken, unless it expired (expired entries
+/// are swept first). Nothing else is left behind for that ticket SLOT: an op on the slot under
+/// another generation proves the earlier op is over (the map is ordered by ticket, so the slot's
+/// entries are one range). A call on no ticket (generation `0`, never minted) proves nothing and
+/// drops nothing.
 fn take_reached(reached: &mut Reached, key: (u32, u32), now_ns: Option<u64>) -> Option<Principal> {
     if key.1 != 0 {
-        reached
+        while let Some(stale) = reached
             .map
-            .retain(|&(slot, generation), _| slot != key.0 || generation == key.1);
+            .range((key.0, 0)..=(key.0, u32::MAX))
+            .map(|(k, _)| *k)
+            .find(|k| k.1 != key.1)
+        {
+            drop_reached(reached, stale);
+        }
     }
-    let (_, at, p) = reached.map.remove(&key)?;
-    live(now_ns, at).then_some(p)
+    drop_reached(reached, key)
 }
 
 impl Ldap {
@@ -245,31 +265,51 @@ impl SafeSlot for BeginLogin {
     }
 }
 
-/// The submitted form fields `(name, value)`, lent for the call.
-fn submitted<'a>(input: Lent<'a, CompleteLoginIn>) -> Vec<(&'a [u8], &'a [u8])> {
+/// The submitted form fields `(name, value)`, lent for the call and read where they lie.
+fn submitted<'a>(
+    input: Lent<'a, CompleteLoginIn>,
+) -> impl Iterator<Item = (&'a [u8], &'a [u8])> + Clone + 'a {
     input
         .submitted()
         .iter()
         .map(|f| (f.name().bytes(), f.value().bytes()))
-        .collect()
+}
+
+/// The submitted value of the field `name` among `fields`, when it is text.
+fn field_in<'n, 'a>(
+    fields: impl Iterator<Item = (&'n [u8], &'a [u8])>,
+    name: &str,
+) -> Option<&'a str> {
+    for (n, v) in fields {
+        if n == name.as_bytes() {
+            return std::str::from_utf8(v).ok();
+        }
+    }
+    None
 }
 
 /// The submitted value of the field `name`, when it is text.
+#[cfg(test)]
 fn field<'a>(fields: &[(&[u8], &'a [u8])], name: &str) -> Option<&'a str> {
-    fields
-        .iter()
-        .find(|(n, _)| *n == name.as_bytes())
-        .and_then(|(_, v)| std::str::from_utf8(v).ok())
+    field_in(fields.iter().copied(), name)
 }
 
-/// A login's run as `drive` begins it from the submitted `fields`: the module it began with, the
-/// username, and the password captured by the chip ([`Cred`], wiped on drop).
-fn begin(module: Arc<LdapModule>, fields: &[(&[u8], &[u8])], release: Option<Release>) -> Run {
+/// A login's run as `drive` begins it from the submitted `username` and `password`: the module it
+/// began with, the username, and the password captured by the chip ([`Cred`], wiped on drop).
+fn begin_with(
+    module: Arc<LdapModule>,
+    username: Option<&str>,
+    password: Option<&str>,
+    release: Option<Release>,
+) -> Run {
     Run {
         module,
-        username: field(fields, USERNAME.0).map(str::to_owned),
-        password: field(fields, PASSWORD.0)
-            .map(|p| Cred::captured(Zeroizing::new(p.as_bytes().to_vec()))),
+        username: username.map(crate::owned),
+        password: password.map(|p| {
+            let mut secret = Zeroizing::new(Vec::with_capacity(p.len()));
+            secret.extend_from_slice(p.as_bytes());
+            Cred::captured(secret)
+        }),
         conv: Conversation::new(),
         stream: None,
         at: 0,
@@ -277,20 +317,33 @@ fn begin(module: Arc<LdapModule>, fields: &[(&[u8], &[u8])], release: Option<Rel
     }
 }
 
+/// [`begin_with`] from a slice of submitted `fields`.
+#[cfg(test)]
+fn begin(module: Arc<LdapModule>, fields: &[(&[u8], &[u8])], release: Option<Release>) -> Run {
+    begin_with(
+        module,
+        field(fields, USERNAME.0),
+        field(fields, PASSWORD.0),
+        release,
+    )
+}
+
 /// Why a submission the form's fields cannot be read from is refused, when a field was submitted
 /// but is not text, or the password contains a control character.
-fn unreadable(fields: &[(&[u8], &[u8])]) -> Option<&'static str> {
+fn unreadable_in<'n, 'a>(
+    fields: &(impl Iterator<Item = (&'n [u8], &'a [u8])> + Clone),
+) -> Option<&'static str> {
     let not_text = |name: &str| {
         fields
-            .iter()
-            .any(|(n, v)| *n == name.as_bytes() && std::str::from_utf8(v).is_err())
+            .clone()
+            .any(|(n, v)| n == name.as_bytes() && std::str::from_utf8(v).is_err())
     };
     if not_text(USERNAME.0) {
         Some("the username field is not UTF-8")
     } else if not_text(PASSWORD.0) {
         Some("the password field is not UTF-8")
-    } else if fields.iter().any(|(name, value)| {
-        *name == PASSWORD.0.as_bytes()
+    } else if fields.clone().any(|(name, value)| {
+        name == PASSWORD.0.as_bytes()
             && std::str::from_utf8(value).is_ok_and(|text| text.chars().any(char::is_control))
     }) {
         Some("the password field contains a control character")
@@ -299,12 +352,18 @@ fn unreadable(fields: &[(&[u8], &[u8])]) -> Option<&'static str> {
     }
 }
 
+/// [`unreadable_in`] over a slice of fields.
+#[cfg(test)]
+fn unreadable(fields: &[(&[u8], &[u8])]) -> Option<&'static str> {
+    unreadable_in(&fields.iter().copied())
+}
+
 /// The host clock's reading, or why there is none.
 fn clock_ns(answer: Answer<ClockReading>) -> Result<u64, String> {
     match answer {
         Poll::Ready(Ok(r)) => Ok(r.mono_ns),
-        Poll::Ready(Err(e)) => Err(format!("the host clock failed: {e}")),
-        Poll::Pending => Err("the host clock pended (it must never pend)".to_string()),
+        Poll::Ready(Err(e)) => Err(error_text(&format_args!("the host clock failed: {e}"))),
+        Poll::Pending => Err(crate::owned("the host clock pended (it must never pend)")),
     }
 }
 
@@ -386,7 +445,7 @@ impl HostWire<'_> {
         f: impl FnOnce(&mut Connector<'_, busbar_contract::plugin::markers::AuthKind>, u64) -> Answer<T>,
     ) -> Poll<Result<T, String>> {
         let Some(c) = self.conn.as_mut() else {
-            return Poll::Ready(Err("the instance was handed no host tables".to_string()));
+            return Poll::Ready(Err(crate::owned("the instance was handed no host tables")));
         };
         match f(c, self.stream.unwrap_or(0)) {
             Poll::Pending => {
@@ -395,7 +454,7 @@ impl HostWire<'_> {
             }
             Poll::Ready(r) => {
                 self.at = c.issued();
-                Poll::Ready(r.map_err(|e| e.to_string()))
+                Poll::Ready(r.map_err(|e| error_text(&e)))
             }
         }
     }
@@ -505,7 +564,7 @@ fn drive(
         None => {
             let fields = submitted(input);
 
-            if let Some(reason) = unreadable(&fields) {
+            if let Some(reason) = unreadable_in(&fields) {
                 tracing::info!(
                     module = "ldap",
                     reason = "invalid-field",
@@ -514,9 +573,10 @@ fn drive(
                 );
                 return Poll::Ready(Login::BadCredential);
             }
-            begin(
+            begin_with(
                 h.life().module(),
-                &fields,
+                field_in(fields.clone(), USERNAME.0),
+                field_in(fields, PASSWORD.0),
                 h.host().map(|host| Release::through(*host)),
             )
         }

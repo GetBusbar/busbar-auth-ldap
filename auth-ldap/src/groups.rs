@@ -17,7 +17,7 @@
 //! full DN. The normalization decision sits with the plugin because the ABI has nowhere else to put
 //! it; an engine-side DN-normalizing role mapper would be an additive improvement.
 
-use std::collections::HashSet;
+use std::collections::BTreeSet;
 
 use crate::RoleFrom;
 
@@ -42,9 +42,9 @@ pub(crate) fn roles_of<S: AsRef<str>>(group_dns: &[S], mode: RoleFrom) -> Vec<St
                 Some(cn) if !cn.is_empty() => cn,
                 // A memberOf value with no usable CN (no CN RDN, or an empty one) falls back to
                 // the whole trimmed value so membership is never silently dropped.
-                _ => dn.trim().to_string(),
+                _ => crate::owned(dn.trim()),
             },
-            RoleFrom::Dn => dn.trim().to_lowercase(),
+            RoleFrom::Dn => crate::folded(dn.trim()),
         };
         if role.is_empty() {
             omitted += 1;
@@ -65,21 +65,30 @@ pub(crate) fn roles_of<S: AsRef<str>>(group_dns: &[S], mode: RoleFrom) -> Vec<St
 }
 
 /// Drop every role that repeats an earlier one, keeping the first of each in order. The set
-/// borrows the roles (no copy of any string); the duplicates are then removed in one pass.
+/// borrows the roles (no copy of any string); the firsts then move down over the repeats in one
+/// pass, and the repeats are cut off the end.
 fn dedup_keeping_first(roles: &mut Vec<String>) {
     if roles.len() < 2 {
         return;
     }
-    let first: Vec<bool> = {
-        let mut seen: HashSet<&str> = HashSet::with_capacity(roles.len());
-        roles.iter().map(|r| seen.insert(r.as_str())).collect()
-    };
+    let mut first = Vec::with_capacity(roles.len());
+    {
+        let mut seen: BTreeSet<&str> = BTreeSet::new();
+        for role in roles.iter() {
+            first.push(seen.insert(role.as_str()));
+        }
+    }
     if first.iter().all(|f| *f) {
         return;
     }
-    // `retain` visits every element exactly once, in order.
-    let mut first = first.into_iter();
-    roles.retain(|_| first.next().unwrap_or(false));
+    let mut kept = 0;
+    for (at, is_first) in first.into_iter().enumerate() {
+        if is_first {
+            roles.swap(kept, at);
+            kept += 1;
+        }
+    }
+    roles.truncate(kept);
 }
 
 /// Extract the value of the first `CN=` attribute of a DN, unescaping its RFC 4514 escapes (every
@@ -154,7 +163,7 @@ fn split_unescaped(dn: &str, sep: u8) -> impl Iterator<Item = &str> {
 fn unescape_rdn_value(v: &str) -> Option<String> {
     // No escape at all (the common case): every character is copied as it is.
     if !v.contains('\\') {
-        return Some(v.to_owned());
+        return Some(crate::owned(v));
     }
     let bytes = v.as_bytes();
     let mut out = String::with_capacity(v.len());
@@ -205,9 +214,9 @@ fn unescape_rdn_value(v: &str) -> Option<String> {
 /// special characters, and a username with them is either a typo or an injection attempt (e.g.
 /// `admin,dc=corp,dc=example` trying to rewrite the DN). Reject rather than escape here: a login
 /// username legitimately has none of these. Returns the username unchanged on success.
-pub fn validate_username(username: &str) -> Result<&str, String> {
+pub fn validate_username(username: &str) -> Result<&str, &'static str> {
     if username.is_empty() {
-        return Err("empty username".to_string());
+        return Err("empty username");
     }
 
     const FORBIDDEN: &[char] = &[',', '+', '"', '\\', '<', '>', ';', '='];
@@ -215,14 +224,13 @@ pub fn validate_username(username: &str) -> Result<&str, String> {
         .chars()
         .any(|c| FORBIDDEN.contains(&c) || c.is_control())
     {
-        return Err("username contains characters not allowed in a bind DN".to_string());
+        return Err("username contains characters not allowed in a bind DN");
     }
 
     if username.starts_with(' ') || username.ends_with(' ') || username.starts_with('#') {
         return Err(
             "username starts or ends with a space, or starts with `#`, which a bind DN value \
-             cannot"
-                .to_string(),
+             cannot",
         );
     }
     Ok(username)
