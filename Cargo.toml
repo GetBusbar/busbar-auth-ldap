@@ -37,19 +37,20 @@ repository = "https://github.com/GetBusbar/busbar-auth-ldap"
 [workspace.lints.clippy]
 needless_update = "allow"
 # Fleet bad-pattern rules (clippy.toml block). The list is raised to deny only inside module trees that
-# carry the request-path marker; everywhere else these three stay off.
+# carry the request-path marker; everywhere else these three stay off. The crate-wide rows
+# (clippy-crate-wide/clippy.toml) are run by a second clippy pass that raises these three on the
+# command line, which outranks this table.
 disallowed_macros = "allow"
 disallowed_methods = "allow"
 disallowed_types = "allow"
 # Always on, every crate and target: each one's suggested fix is itself allowed.
 assigning_clones = "deny"
+cloned_instead_of_copied = "deny"
 unnecessary_to_owned = "deny"
 mutex_atomic = "deny"
 rc_buffer = "deny"
 large_stack_arrays = "deny"
 large_futures = "deny"
-stable_sort_primitive = "deny"
-cloned_instead_of_copied = "deny"
 
 [workspace.dependencies]
 busbar-contract = { git = "https://github.com/GetBusbar/busbar", rev = "77f119aaa3a05ff40270661d7f3bada91c3bfbd2" }

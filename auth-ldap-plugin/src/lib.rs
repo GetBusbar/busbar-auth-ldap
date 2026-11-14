@@ -10,7 +10,7 @@
 //! This crate is `deny`, not `forbid`: the export macro's `#[unsafe(no_mangle)]` is the one
 //! reviewed exemption (a `forbid` cannot be lifted for it). No other `unsafe` exists here.
 
-#![deny(unsafe_code)]
+#![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
 pub use busbar_auth_ldap::{door, MACRO_DOOR};
@@ -35,6 +35,4 @@ pub use busbar_auth_ldap::{door, MACRO_DOOR};
     )
 )]
 #[cfg(feature = "dropped-in")]
-mod exported {
-    busbar_contract::export_door!(busbar_auth_ldap::door);
-}
+busbar_contract::export_door!(busbar_auth_ldap::door);
