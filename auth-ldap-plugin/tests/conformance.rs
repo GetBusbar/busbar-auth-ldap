@@ -1130,9 +1130,9 @@ fn the_declared_needs_are_the_statements() {
         .iter()
         .map(|id| id.as_str().unwrap())
         .collect();
-    diagnostics.sort_unstable();
+    diagnostics.sort();
     let mut stated: Vec<_> = read.diag_ids.iter().map(String::as_str).collect();
-    stated.sort_unstable();
+    stated.sort();
     assert_eq!(
         diagnostics, stated,
         "declares.json names the Statement's diagnostics"

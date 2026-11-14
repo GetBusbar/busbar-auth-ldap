@@ -1512,7 +1512,7 @@ fn a_search_keeps_only_the_attributes_it_asked_for() {
         found[0]
     );
     let mut kept: Vec<_> = found[1][0].attrs.keys().map(String::as_str).collect();
-    kept.sort_unstable();
+    kept.sort();
     assert_eq!(
         kept,
         ["MEMBEROF;range=0-0", "memberOf"],
