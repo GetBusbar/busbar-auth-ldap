@@ -166,6 +166,8 @@ pub fn search(
 ) -> Result<Vec<u8>, &'static str> {
     let mut out = Vec::new();
     search_into(&mut out, id, base, scope, filter, attrs)?;
+    // The message in one exact allocation, as the tests pin it.
+    out.shrink_to_fit();
     Ok(out)
 }
 
