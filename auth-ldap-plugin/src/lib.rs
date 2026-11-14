@@ -15,8 +15,8 @@
 
 pub use busbar_auth_ldap::{door, MACRO_DOOR};
 
-/// The exported door, behind `dropped-in` (the cdylib build only): the macro's `#[no_mangle]` symbol is
-/// the one exemption.
+/// The exported door, behind `dropped-in` (the cdylib build only): the macro carries its own
+/// `unsafe_code` exemption for its `#[no_mangle]` symbol.
 // busbar:request-path
 #[cfg_attr(
     not(test),
@@ -34,10 +34,6 @@ pub use busbar_auth_ldap::{door, MACRO_DOOR};
     )
 )]
 #[cfg(feature = "dropped-in")]
-#[expect(
-    unsafe_code,
-    reason = "boot: the export macro's #[unsafe(no_mangle)] symbol is the one reviewed unsafe exemption of this crate"
-)]
 mod exported {
     busbar_contract::export_door!(busbar_auth_ldap::door);
 }
