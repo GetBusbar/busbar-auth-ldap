@@ -669,12 +669,15 @@ impl SafeSlot for CompleteLogin {
                 let answer = login_identity(&p, input.out_buf(), &mut out);
 
                 if answer == Outcome::Failed && ticket.generation != 0 {
+                    // The entry is stamped when it is kept, after the login ran: a reading of its
+                    // own, taken before the reached lock (a host callback never runs under it).
+                    let kept_at = now(h.host(), ticket);
                     keep_reached(
                         &mut ldap.reached.lock().unwrap_or_else(PoisonError::into_inner),
                         REACHED_MAX,
                         key,
                         p,
-                        now_ns,
+                        kept_at,
                     );
                 }
                 answer
