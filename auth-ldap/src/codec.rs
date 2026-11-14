@@ -116,8 +116,9 @@ pub(crate) fn simple_bind(id: i32, dn: &str, password: &Cred) -> Seal {
 }
 
 /// A SEARCH under `base` at `scope` (`SCOPE_*`) for `filter`, asking for `attrs`, written into the
-/// caller's `out` (cleared first): every nested element is opened, written in place and closed, so
-/// no element is built apart and copied into its parent.
+/// caller's `out` (cleared first). Every length is known before a byte is written (the filter's
+/// from a counting parse), so `out` is reserved to exactly the message's size and the message is
+/// written once, front to back: no element is built apart and copied into its parent.
 ///
 /// # Errors
 /// The filter does not parse: [`filter::PARSE_ERROR`]. `out` is then left empty.
@@ -130,8 +131,20 @@ pub fn search_into(
     attrs: &[&str],
 ) -> Result<(), &'static str> {
     out.clear();
-    let message = begin_message(out, id);
-    let op = ber::open(out, SEARCH_REQUEST);
+    let filter_len = filter::encoded_len(filter)?;
+    let list_len: usize = attrs.iter().map(|a| ber::tlv_len(a.len())).sum();
+    let op_len = ber::tlv_len(base.len())
+        + ber::int_len(scope)
+        + ber::int_len(0) * 3
+        + ber::tlv_len(1)
+        + filter_len
+        + ber::tlv_len(list_len);
+    let content_len = ber::int_len(i64::from(id)) + ber::tlv_len(op_len);
+    let total = ber::tlv_len(content_len);
+    out.reserve_exact(total);
+    ber::push_header(out, ber::SEQUENCE, content_len);
+    ber::int(out, ber::INTEGER, i64::from(id));
+    ber::push_header(out, SEARCH_REQUEST, op_len);
     ber::tlv(out, ber::OCTET_STRING, base.as_bytes());
     ber::int(out, ber::ENUMERATED, scope);
     ber::int(out, ber::ENUMERATED, 0);
@@ -142,13 +155,11 @@ pub fn search_into(
         out.clear();
         return Err(refused);
     }
-    let list = ber::open(out, ber::SEQUENCE);
+    ber::push_header(out, ber::SEQUENCE, list_len);
     for a in attrs {
         ber::tlv(out, ber::OCTET_STRING, a.as_bytes());
     }
-    ber::close(out, list);
-    ber::close(out, op);
-    ber::close(out, message);
+    debug_assert_eq!(out.len(), total, "sized exactly");
     Ok(())
 }
 
@@ -166,8 +177,6 @@ pub fn search(
 ) -> Result<Vec<u8>, &'static str> {
     let mut out = Vec::new();
     search_into(&mut out, id, base, scope, filter, attrs)?;
-    // The message in one exact allocation, as the tests pin it.
-    out.shrink_to_fit();
     Ok(out)
 }
 

@@ -67,8 +67,85 @@ impl fmt::Display for BerError {
 
 impl std::error::Error for BerError {}
 
+/// Where an encoder writes: a byte buffer, or a [`Measure`] that only counts the bytes the same
+/// writes would leave in one. An encoder generic over it runs once to size its buffer and once to
+/// fill it, so the buffer is reserved exactly before a byte is written.
+pub trait Sink {
+    /// How many bytes have been written.
+    fn len(&self) -> usize;
+    /// Write one byte.
+    fn push(&mut self, byte: u8);
+    /// Write `bytes`.
+    fn extend_from_slice(&mut self, bytes: &[u8]);
+    /// Cut what was written back to `len` bytes.
+    fn truncate(&mut self, len: usize);
+    /// End the element [`open`] began (its placeholder length byte at `at`).
+    fn close(&mut self, at: usize);
+}
+
+impl Sink for Vec<u8> {
+    fn len(&self) -> usize {
+        Self::len(self)
+    }
+
+    fn push(&mut self, byte: u8) {
+        Self::push(self, byte);
+    }
+
+    fn extend_from_slice(&mut self, bytes: &[u8]) {
+        Self::extend_from_slice(self, bytes);
+    }
+
+    fn truncate(&mut self, len: usize) {
+        Self::truncate(self, len);
+    }
+
+    fn close(&mut self, at: usize) {
+        let len = Self::len(self) - at - 1;
+        if len < 0x80 {
+            self[at] = len as u8;
+            return;
+        }
+        let bytes = len.to_be_bytes();
+        let skip = bytes.iter().take_while(|b| **b == 0).count();
+        let used = bytes.len() - skip;
+        let mut head = [0_u8; 1 + std::mem::size_of::<usize>()];
+        head[0] = 0x80 | used as u8;
+        head[1..=used].copy_from_slice(&bytes[skip..]);
+        self.splice(at..=at, head[..=used].iter().copied());
+    }
+}
+
+/// A [`Sink`] that writes nothing and counts what a buffer would hold.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Measure(usize);
+
+impl Sink for Measure {
+    fn len(&self) -> usize {
+        self.0
+    }
+
+    fn push(&mut self, _byte: u8) {
+        self.0 += 1;
+    }
+
+    fn extend_from_slice(&mut self, bytes: &[u8]) {
+        self.0 += bytes.len();
+    }
+
+    fn truncate(&mut self, len: usize) {
+        self.0 = self.0.min(len);
+    }
+
+    fn close(&mut self, at: usize) {
+        // The placeholder byte grows into the long form's count byte plus its length octets.
+        let len = self.0 - at - 1;
+        self.0 += tlv_len(len) - len - 2;
+    }
+}
+
 /// Append a definite length in its minimal form.
-fn push_len(out: &mut Vec<u8>, len: usize) {
+fn push_len(out: &mut (impl Sink + ?Sized), len: usize) {
     if len < 0x80 {
         out.push(len as u8);
         return;
@@ -91,13 +168,13 @@ pub(crate) const fn tlv_len(len: usize) -> usize {
 }
 
 /// Append a tag and definite length, including for content held in sealed custody.
-pub(crate) fn push_header(out: &mut Vec<u8>, tag: u8, len: usize) {
+pub(crate) fn push_header(out: &mut (impl Sink + ?Sized), tag: u8, len: usize) {
     out.push(tag);
     push_len(out, len);
 }
 
 /// Append one element: `tag`, the length of `content`, `content`.
-pub fn tlv(out: &mut Vec<u8>, tag: u8, content: &[u8]) {
+pub fn tlv(out: &mut (impl Sink + ?Sized), tag: u8, content: &[u8]) {
     push_header(out, tag, content.len());
     out.extend_from_slice(content);
 }
@@ -113,7 +190,7 @@ pub fn element(tag: u8, content: &[u8]) -> Vec<u8> {
 
 /// Begin an element whose length is not known yet: the tag, and one placeholder length byte. Write
 /// the content straight after it, then [`close`] the element at the position this answers.
-pub fn open(out: &mut Vec<u8>, tag: u8) -> usize {
+pub fn open(out: &mut (impl Sink + ?Sized), tag: u8) -> usize {
     out.push(tag);
     out.push(0);
     out.len() - 1
@@ -121,19 +198,8 @@ pub fn open(out: &mut Vec<u8>, tag: u8) -> usize {
 
 /// End the element [`open`] began (its placeholder length byte at `at`): its length is what was
 /// written after the placeholder, in its minimal form.
-pub fn close(out: &mut Vec<u8>, at: usize) {
-    let len = out.len() - at - 1;
-    if len < 0x80 {
-        out[at] = len as u8;
-        return;
-    }
-    let bytes = len.to_be_bytes();
-    let skip = bytes.iter().take_while(|b| **b == 0).count();
-    let used = bytes.len() - skip;
-    let mut head = [0_u8; 1 + std::mem::size_of::<usize>()];
-    head[0] = 0x80 | used as u8;
-    head[1..=used].copy_from_slice(&bytes[skip..]);
-    out.splice(at..=at, head[..=used].iter().copied());
+pub fn close(out: &mut (impl Sink + ?Sized), at: usize) {
+    out.close(at);
 }
 
 /// An integer's big-endian octets and where its minimal two's complement begins in them.
@@ -166,13 +232,13 @@ pub(crate) fn int_len(v: i64) -> usize {
 }
 
 /// Append an INTEGER-shaped element (`tag` = INTEGER or ENUMERATED), its octets written in place.
-pub fn int(out: &mut Vec<u8>, tag: u8, v: i64) {
+pub fn int(out: &mut (impl Sink + ?Sized), tag: u8, v: i64) {
     let (bytes, start) = int_octets(v);
     tlv(out, tag, &bytes[start..]);
 }
 
 /// Append a BOOLEAN-shaped element: TRUE is `0xff`.
-pub fn boolean(out: &mut Vec<u8>, tag: u8, v: bool) {
+pub fn boolean(out: &mut (impl Sink + ?Sized), tag: u8, v: bool) {
     tlv(out, tag, &[if v { 0xff } else { 0x00 }]);
 }
 

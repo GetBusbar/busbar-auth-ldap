@@ -918,7 +918,7 @@ pub(crate) fn error_text(failure: &(impl fmt::Display + ?Sized)) -> String {
 
 /// Whether `filter` is an RFC 4515 search filter this module can encode.
 pub(crate) fn filter_parses(filter: &str) -> bool {
-    filter::encode_into(filter, &mut Vec::new()).is_ok()
+    filter::encoded_len(filter).is_ok()
 }
 
 /// `value` escaped for a search filter ([`groups::escape_into`]), in a String of its own.
