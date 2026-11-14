@@ -1173,10 +1173,14 @@ mod reached_clock_callbacks {
                 open_outbound: Safe<NotServed<OpenOutboundIn, OpenOutboundOut>>,
                 outbound_ready: Safe<NotServed<OutboundReadyIn, OutboundReadyOut>>,
                 fields: Safe<NotServed<FieldsIn, FieldsOut>>,
+                serve: Safe<NotServed<busbar_contract::abi::auth::ServeIn, busbar_contract::abi::auth::ServeOut>>,
             },
         }
     }
 
+    /// The take and the keep of a short answer's identity share the call's one host clock reading
+    /// (BP05: read the clock once at the op's entry), and that callback runs with the reached map
+    /// unlocked.
     #[test]
     fn both_reached_cache_clock_callbacks_run_without_the_reached_lock() {
         SAMPLES.with(|samples| samples.borrow_mut().clear());
@@ -1234,8 +1238,9 @@ mod reached_clock_callbacks {
         );
         assert_eq!(
             SAMPLES.with(|samples| samples.borrow().clone()),
-            [true, true],
-            "the take and keep clock callbacks both observed the reached map unlocked"
+            [true],
+            "one clock callback per call (BP05), observed with the reached map unlocked; its reading \
+             stamps both the take and the keep"
         );
         drop(answer);
         drop(inline);

@@ -665,15 +665,14 @@ impl SafeSlot for CompleteLogin {
                 let answer = login_identity(&p, input.out_buf(), &mut out);
 
                 if answer == Outcome::Failed && ticket.generation != 0 {
-                    // The entry is stamped when it is kept, after the login ran: a reading of its
-                    // own, taken before the reached lock (a host callback never runs under it).
-                    let kept_at = now(h.host(), ticket);
+                    // Stamped with this call's one clock reading (BP05), taken at entry before
+                    // the reached lock: no host callback runs under it.
                     keep_reached(
                         &mut ldap.reached.lock().unwrap_or_else(PoisonError::into_inner),
                         REACHED_MAX,
                         key,
                         p,
-                        kept_at,
+                        now_ns,
                     );
                 }
                 answer
@@ -705,6 +704,7 @@ mod table {
         BeginLogin, CompleteLogin, FieldsIn, FieldsOut, IdentifyOut, Ldap, NotServed,
         OpenOutboundIn, OpenOutboundOut, OutboundReadyIn, OutboundReadyOut, Safe, VerifyIn,
     };
+    use busbar_contract::abi::auth::{ServeIn, ServeOut};
 
     busbar_contract::plugin_door! {
         ops: busbar_contract::abi::auth::Ops,
@@ -718,6 +718,7 @@ mod table {
             open_outbound: Safe<NotServed<OpenOutboundIn, OpenOutboundOut>>,
             outbound_ready: Safe<NotServed<OutboundReadyIn, OutboundReadyOut>>,
             fields: Safe<NotServed<FieldsIn, FieldsOut>>,
+            serve: Safe<NotServed<ServeIn, ServeOut>>,
         },
     }
 }
