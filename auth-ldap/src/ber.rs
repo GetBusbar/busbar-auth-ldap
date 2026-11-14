@@ -79,6 +79,17 @@ fn push_len(out: &mut Vec<u8>, len: usize) {
     out.extend_from_slice(&bytes[skip..]);
 }
 
+/// How many bytes one element of `len` content bytes takes: its tag, its minimal length, and the
+/// content. An encoder sizes its buffer with it once instead of nesting copies.
+pub(crate) const fn tlv_len(len: usize) -> usize {
+    let head = if len < 0x80 {
+        2
+    } else {
+        2 + (usize::BITS - len.leading_zeros()).div_ceil(8) as usize
+    };
+    head + len
+}
+
 /// Append a tag and definite length, including for content held in sealed custody.
 pub(crate) fn push_header(out: &mut Vec<u8>, tag: u8, len: usize) {
     out.push(tag);
@@ -99,9 +110,8 @@ pub fn element(tag: u8, content: &[u8]) -> Vec<u8> {
     out
 }
 
-/// An integer's content octets: minimal two's complement.
-#[must_use]
-pub fn int_content(v: i64) -> Vec<u8> {
+/// An integer's big-endian octets and where its minimal two's complement begins in them.
+fn int_octets(v: i64) -> ([u8; 8], usize) {
     let bytes = v.to_be_bytes();
     let mut start = 0;
     while start < bytes.len() - 1 {
@@ -112,12 +122,27 @@ pub fn int_content(v: i64) -> Vec<u8> {
         }
         start += 1;
     }
+    (bytes, start)
+}
+
+/// An integer's content octets: minimal two's complement (the tests' oracle form of [`int`]).
+#[cfg(test)]
+#[must_use]
+pub fn int_content(v: i64) -> Vec<u8> {
+    let (bytes, start) = int_octets(v);
     bytes[start..].to_vec()
 }
 
-/// Append an INTEGER-shaped element (`tag` = INTEGER or ENUMERATED).
+/// How many bytes [`int`] appends for `v`.
+pub(crate) fn int_len(v: i64) -> usize {
+    let (bytes, start) = int_octets(v);
+    tlv_len(bytes.len() - start)
+}
+
+/// Append an INTEGER-shaped element (`tag` = INTEGER or ENUMERATED), its octets written in place.
 pub fn int(out: &mut Vec<u8>, tag: u8, v: i64) {
-    tlv(out, tag, &int_content(v));
+    let (bytes, start) = int_octets(v);
+    tlv(out, tag, &bytes[start..]);
 }
 
 /// Append a BOOLEAN-shaped element: TRUE is `0xff`.

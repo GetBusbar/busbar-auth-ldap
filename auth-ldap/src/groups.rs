@@ -21,14 +21,22 @@ use std::collections::HashSet;
 
 use crate::RoleFrom;
 
-/// Map the raw group-membership DN values off the directory to [`crate::Principal`] role strings,
-/// honoring [`RoleFrom`], de-duplicated and order-preserving.
+/// [`roles_of`] over owned values (the tests' form).
+#[cfg(test)]
 pub fn roles_from_group_dns(group_dns: &[String], mode: RoleFrom) -> Vec<String> {
+    roles_of(group_dns, mode)
+}
+
+/// Map the raw group-membership DN values off the directory to [`crate::Principal`] role strings,
+/// honoring [`RoleFrom`], de-duplicated and order-preserving. Generic over the string form: the
+/// module hands it the values borrowed from the directory's entry, so a group DN is never copied
+/// before it becomes its role.
+pub(crate) fn roles_of<S: AsRef<str>>(group_dns: &[S], mode: RoleFrom) -> Vec<String> {
     let mut out: Vec<String> = Vec::with_capacity(group_dns.len());
 
-    let mut seen: HashSet<String> = HashSet::with_capacity(group_dns.len());
     let mut omitted = 0_usize;
     for dn in group_dns {
+        let dn = dn.as_ref();
         let role = match mode {
             RoleFrom::Cn => match first_cn(dn) {
                 Some(cn) if !cn.is_empty() => cn,
@@ -40,10 +48,11 @@ pub fn roles_from_group_dns(group_dns: &[String], mode: RoleFrom) -> Vec<String>
         };
         if role.is_empty() {
             omitted += 1;
-        } else if seen.insert(role.clone()) {
+        } else {
             out.push(role);
         }
     }
+    dedup_keeping_first(&mut out);
     if omitted > 0 {
         tracing::warn!(
             module = "ldap",
@@ -53,6 +62,24 @@ pub fn roles_from_group_dns(group_dns: &[String], mode: RoleFrom) -> Vec<String>
         );
     }
     out
+}
+
+/// Drop every role that repeats an earlier one, keeping the first of each in order. The set
+/// borrows the roles (no copy of any string); the duplicates are then removed in one pass.
+fn dedup_keeping_first(roles: &mut Vec<String>) {
+    if roles.len() < 2 {
+        return;
+    }
+    let first: Vec<bool> = {
+        let mut seen: HashSet<&str> = HashSet::with_capacity(roles.len());
+        roles.iter().map(|r| seen.insert(r.as_str())).collect()
+    };
+    if first.iter().all(|f| *f) {
+        return;
+    }
+    // `retain` visits every element exactly once, in order.
+    let mut first = first.into_iter();
+    roles.retain(|_| first.next().unwrap_or(false));
 }
 
 /// Extract the value of the first `CN=` attribute of a DN, unescaping its RFC 4514 escapes (every
@@ -125,6 +152,10 @@ fn split_unescaped(dn: &str, sep: u8) -> impl Iterator<Item = &str> {
 /// Consecutive `\XX` bytes are buffered and decoded together as UTF-8, so a multi-byte character
 /// encoded as several hex escapes (e.g. `\C3\A9` → `é`) round-trips correctly.
 fn unescape_rdn_value(v: &str) -> Option<String> {
+    // No escape at all (the common case): every character is copied as it is.
+    if !v.contains('\\') {
+        return Some(v.to_owned());
+    }
     let bytes = v.as_bytes();
     let mut out = String::with_capacity(v.len());
 

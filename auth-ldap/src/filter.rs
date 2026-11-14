@@ -11,6 +11,8 @@
 //!   letter, then `;option`s; a value takes `\XX` escapes and never a raw NUL, `(`, `)` or `*`
 //!   (outside a substrings pattern).
 
+use std::borrow::Cow;
+
 use crate::ber;
 
 /// Filter CHOICE tags (RFC 4511 §4.5.1).
@@ -103,10 +105,13 @@ fn item(i: &[u8]) -> Parsed<'_> {
 
 /// Two OCTET STRINGs (an AttributeValueAssertion) inside `tag`.
 fn assertion(tag: u8, attr: &[u8], value: &[u8]) -> Vec<u8> {
-    let mut content = Vec::new();
-    ber::tlv(&mut content, ber::OCTET_STRING, attr);
-    ber::tlv(&mut content, ber::OCTET_STRING, value);
-    ber::element(tag, &content)
+    // Written once into a buffer of exactly its size.
+    let content = ber::tlv_len(attr.len()) + ber::tlv_len(value.len());
+    let mut out = Vec::with_capacity(ber::tlv_len(content));
+    ber::push_header(&mut out, tag, content);
+    ber::tlv(&mut out, ber::OCTET_STRING, attr);
+    ber::tlv(&mut out, ber::OCTET_STRING, value);
+    out
 }
 
 fn non_eq(i: &[u8]) -> Parsed<'_> {
@@ -126,7 +131,7 @@ fn eq(i: &[u8]) -> Parsed<'_> {
     let (attr, i) = attributedescription(i)?;
     let i = i.strip_prefix(b"=")?;
     let (initial, mut i) = unescaped(i)?;
-    let mut mid_final: Vec<Vec<u8>> = Vec::new();
+    let mut mid_final: Vec<Cow<'_, [u8]>> = Vec::new();
     while let Some(rest) = i.strip_prefix(b"*") {
         let (part, rest) = unescaped(rest)?;
         mid_final.push(part);
@@ -224,10 +229,14 @@ fn hex(c: u8) -> Option<u8> {
     (c as char).to_digit(16).map(|d| d as u8)
 }
 
-/// An assertion value: value characters, `\XX` escapes decoded; `None` on a broken escape.
-fn unescaped(i: &[u8]) -> Option<(Vec<u8>, &[u8])> {
+/// An assertion value: value characters, `\XX` escapes decoded; `None` on a broken escape. A
+/// value with no escape is borrowed as it stands.
+fn unescaped(i: &[u8]) -> Option<(Cow<'_, [u8]>, &[u8])> {
     let end = i.iter().position(|c| !is_value_char(*c)).unwrap_or(i.len());
     let (raw, rest) = i.split_at(end);
+    if !raw.contains(&b'\\') {
+        return Some((Cow::Borrowed(raw), rest));
+    }
     let mut out = Vec::with_capacity(raw.len());
     let mut k = 0;
     while k < raw.len() {
@@ -241,7 +250,7 @@ fn unescaped(i: &[u8]) -> Option<(Vec<u8>, &[u8])> {
             k += 1;
         }
     }
-    Some((out, rest))
+    Some((Cow::Owned(out), rest))
 }
 
 fn is_alnum_hyphen(c: u8) -> bool {
