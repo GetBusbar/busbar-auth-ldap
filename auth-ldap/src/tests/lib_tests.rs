@@ -381,10 +381,7 @@ fn query_or_fragment_cannot_hide_a_remote_host_behind_a_loopback_userinfo() {
         assert!(crate::is_insecure_transport(url, false), "{url}");
         let mut cfg = base_cfg();
         cfg.url = url.to_string();
-        assert!(
-            LdapModule::new(cfg).is_err(),
-            "{url} must be refused"
-        );
+        assert!(LdapModule::new(cfg).is_err(), "{url} must be refused");
     }
 }
 

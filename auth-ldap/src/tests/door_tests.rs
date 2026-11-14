@@ -678,8 +678,8 @@ mod private_ca {
     #[test]
     fn a_plugin_ca_is_refused_by_name_and_the_module_dials_the_one_need() {
         for ca in [include_str!("ca.pem"), "hunter2"] {
-            let r = Ldap::validate(&blob(serde_json::json!({"ca_cert_pem": ca})))
-                .expect_err("refused");
+            let r =
+                Ldap::validate(&blob(serde_json::json!({"ca_cert_pem": ca}))).expect_err("refused");
             let text = r.text().expect("a reason");
             assert!(
                 text.starts_with("settings.ca_cert_pem: BUSBAR-3415"),
