@@ -245,4 +245,9 @@ skip = [
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
-allow-git = ["https://github.com/GetBusbar/busbar"]
+allow-git = [
+    "https://github.com/GetBusbar/busbar",
+    # busbar-contract's YAML patches (the root [patch.crates-io] rows), as busbar core's deny.toml allows them.
+    "https://github.com/MattJackson/serde-saphyr",
+    "https://github.com/MattJackson/granit-parser",
+]
