@@ -1682,17 +1682,22 @@ extern "C" fn another_version_door() -> &'static Door {
 }
 #[test]
 fn a_restated_version_does_not_match_the_honest_row() {
-    let d = Dispatcher::new(
-        DispatchConfig::default(),
-        busbar_contract::services::test_caller_binding(),
+    use busbar_plugin_test::{Host, Image, Mutant, Refused};
+    let host = Host::new(busbar_contract::services::test_caller_binding());
+    // The honest door's Statement is the row; the door states another version.
+    let restated = host.open(
+        Image::<Auth>::mutant_as(
+            Mutant::of(busbar_auth_ldap::door).version("99.0.0"),
+            busbar_auth_ldap::door,
+        ),
+        "ldap-restated",
+        b"{}",
     );
-    let row = LinkedRow {
-        statement: rendering_of(busbar_auth_ldap::door).unwrap(),
-        door: busbar_plugin_loader::dispatch::load::raw(another_version_door),
-    };
     assert_eq!(
-        load_linked::<Auth>(&row, network_bind(&d)).err(),
-        Some(busbar_plugin_loader::dispatch::LoadError::StatementMismatch)
+        restated.err(),
+        Some(Refused::Load(
+            busbar_plugin_loader::dispatch::LoadError::StatementMismatch
+        ))
     );
 }
 
