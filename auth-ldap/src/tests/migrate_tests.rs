@@ -261,3 +261,71 @@ fn null_filter_and_password_are_unchanged_and_unreported() {
         Migrated::unchanged(settings)
     );
 }
+
+/// (tls2, r41) A 1.5.5 bag with `allow_insecure_transport`, true or false, comes out without the
+/// key: one report line with BUSBAR-3417's text, no need (so no CORE_CFG fragment) for it.
+#[test]
+fn allow_insecure_transport_is_dropped_with_its_3417_text() {
+    for flag in [true, false] {
+        let mut old = old_settings();
+        old["allow_insecure_transport"] = json!(flag);
+        let answer = door_migrate(&old, "1.5.5");
+        let seal = busbar_contract::caps::KernelSeal::acquire_for_kernel();
+        let kept = serde_json::to_value(answer.clone().authoring(&seal)).expect("serializes");
+        assert!(
+            kept.get("allow_insecure_transport").is_none(),
+            "{flag}: {kept}"
+        );
+        let lines: Vec<&String> = answer
+            .report
+            .iter()
+            .filter(|l| l.starts_with("BUSBAR-3417"))
+            .collect();
+        assert_eq!(lines.len(), 1, "{flag}: {:?}", answer.report);
+        assert!(
+            lines[0].contains("allow_insecure_transport"),
+            "{}",
+            lines[0]
+        );
+        assert!(lines[0].contains("never sends a bind password in clear"));
+        assert!(!lines[0].contains("--migrate-config"));
+        assert!(
+            answer
+                .needs
+                .iter()
+                .all(|n| matches!(n, MigrateNeed::ExternalizeSecret { .. })),
+            "{:?}",
+            answer.needs
+        );
+    }
+}
+
+/// (tls3, r41) The retired-setting refusals name the setting and the fix, and never send the
+/// operator to the removed `--migrate-config`.
+#[test]
+fn retired_setting_refusals_do_not_name_the_removed_flag() {
+    let base = json!({
+        "url": "ldaps://ad.corp.example:636",
+        "bind_dn_template": "uid={username},ou=people,dc=corp,dc=example",
+        "base_dn": "dc=corp,dc=example"
+    });
+    for (key, value, named) in [
+        (
+            "ca_cert_pem",
+            json!("pem"),
+            "settings.ca_cert_pem: BUSBAR-3415",
+        ),
+        (
+            "allow_insecure_transport",
+            json!(true),
+            "settings.allow_insecure_transport: BUSBAR-3146",
+        ),
+    ] {
+        let mut settings = base.clone();
+        settings[key] = value;
+        let cfg: crate::LdapConfig = serde_json::from_value(settings).expect("parses");
+        let e = crate::LdapModule::new(cfg).err().expect("refused");
+        assert!(e.contains(named), "{e}");
+        assert!(!e.contains("--migrate-config"), "{e}");
+    }
+}
