@@ -4,220 +4,234 @@
 //! An `ldaps://` BIND the chip refuses (the host reports the stream not secure) closes the stream
 //! exactly once: the chip's own close, never a second release of the same handle.
 //!
-//! Driven through the SDK safe test host (`busbar_plugin_test`): the LDAP door is loaded and opened
-//! by `Host::auth`, the login is the typed `AuthCalls::complete_login`, and the host's stream is a
-//! scripted `DeclaredConns` that records what the door asks of it.
+//! TST-4: this test is the ORIGINAL raw-ABI form, kept unchanged. The busbar-plugin-test host cannot
+//! yet observe the CLOSE outcome (the original asserts CLOSE == Ready). Missing SDK row:
+//! "close-outcome observation" (tracked by the STH missing-rows work). Port once that row lands.
 
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
-
-use busbar_contract::abi::mechanism::rendering::ReadNeed;
-use busbar_contract::auth::{CompleteLogin, LoginOutcome};
-use busbar_contract::auth_calls::{AuthCalls, LoginCallback};
-use busbar_contract::conn::{
-    ConnError, ConnId, ConnSlab, Conns, DeclaredConns, InstanceId, NeedId, OpenDesc, Piece, Ticket,
+use busbar_contract::abi::auth::{
+    slot as auth_slot, CompleteLoginIn, IdentifyOut, NamedValue, Ops, LOGIN_OUTAGE,
 };
-use busbar_contract::transport::ConnFacts;
-use busbar_contract::Secret;
-use busbar_plugin_test::{ConnTable, Host, Image, Reading, Services};
+use busbar_contract::abi::host::conn::connector::{
+    ConnectorSlots, FactsIn, IoIn, StreamFacts, StreamIn,
+};
+use busbar_contract::abi::host::service::{ClockNowIn, ClockReading, HostSlots, ServiceOut};
+use busbar_contract::abi::mechanism::call::{
+    AbiStr, Blob, InHead, OutHead, Outcome, RawOutcome, BLOB_JSON, BLOB_SECRET,
+};
+use busbar_contract::abi::mechanism::door::Door;
+use busbar_contract::abi::mechanism::lifecycle::{slot as life_slot, OpenIn, OpenOut};
+use busbar_contract::abi::mechanism::ticket::{HostCtx, HostTables, Ticket};
+use busbar_contract::abi::sdk::test_support::zeroed;
+use std::cell::RefCell;
+use std::ffi::c_void;
+use std::mem::size_of;
 
-/// What the door asked of the host's stream.
-#[derive(Default)]
-struct Asked {
-    /// Every connection opened, in order.
-    opened: Vec<ConnId>,
-    /// Every connection closed, in order.
-    closed: Vec<ConnId>,
-    /// Every byte offered to a stream (none may be: the BIND carries the password).
-    written: Vec<u8>,
+const STREAM: u64 = 71;
+
+thread_local! {
+    static CLOSES: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
+    static WRITTEN: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
-/// The host's streams: opened at once, never secured (the FACTS carry no peer certificate), every
-/// request recorded.
-struct Insecure {
-    streams: ConnSlab<()>,
-    asked: Mutex<Asked>,
+fn ready(out: *mut ServiceOut) -> RawOutcome {
+    // SAFETY: every callback below is handed a writable ServiceOut by the SDK.
+    unsafe { (*out).outcome = RawOutcome::of(Outcome::Ready) };
+    RawOutcome::of(Outcome::Ready)
 }
 
-impl Insecure {
-    fn new() -> Self {
-        Self {
-            streams: ConnSlab::default(),
-            asked: Mutex::new(Asked::default()),
-        }
+unsafe extern "C" fn clock(_: HostCtx, input: *const c_void, out: *mut ServiceOut) -> RawOutcome {
+    // SAFETY: installed only at CLOCK_NOW; the SDK lends the typed input and its reading.
+    unsafe {
+        (*input.cast::<ClockNowIn>()).reading.write(ClockReading {
+            size: size_of::<ClockReading>() as u32,
+            _reserved: 0,
+            wall_ns: 0,
+            mono_ns: 0,
+        });
     }
+    ready(out)
 }
 
-impl Conns for Insecure {
-    fn open(&self, owner: InstanceId, need: NeedId, _: &OpenDesc<'_>) -> Result<ConnId, ConnError> {
-        let conn = self.streams.insert(owner, need, ())?;
-        self.asked.lock().unwrap().opened.push(conn);
-        Ok(conn)
-    }
-
-    fn write(
-        &self,
-        caller: InstanceId,
-        conn: ConnId,
-        bytes: &[u8],
-        _: bool,
-        _: bool,
-    ) -> Result<usize, ConnError> {
-        self.streams.get(caller, conn)?;
-        self.asked.lock().unwrap().written.extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-
-    fn read(
-        &self,
-        caller: InstanceId,
-        conn: ConnId,
-        _: Ticket,
-        _: &mut [u8],
-    ) -> Result<Piece, ConnError> {
-        self.streams.get(caller, conn)?;
-        Err(ConnError::Refused)
-    }
-
-    fn wait(&self, caller: InstanceId, set: &[ConnId], _: Ticket) -> Result<usize, ConnError> {
-        for conn in set {
-            self.streams.get(caller, *conn)?;
-        }
-        Err(ConnError::Pending)
-    }
-
-    /// The host's FACTS for the stream: answered, and NOT secure.
-    fn facts(&self, caller: InstanceId, conn: ConnId) -> Result<ConnFacts, ConnError> {
-        self.streams.get(caller, conn)?;
-        Ok(ConnFacts::default())
-    }
-
-    fn close(&self, caller: InstanceId, conn: ConnId) -> Result<(), ConnError> {
-        self.streams.remove(caller, conn)?;
-        self.asked.lock().unwrap().closed.push(conn);
-        Ok(())
-    }
+unsafe extern "C" fn establish(_: HostCtx, _: *const c_void, out: *mut ServiceOut) -> RawOutcome {
+    // SAFETY: the SDK lends a writable ServiceOut to ESTABLISH.
+    unsafe { (*out).value = STREAM };
+    ready(out)
 }
 
-impl DeclaredConns for Insecure {
-    fn open_request(
-        &self,
-        caller: InstanceId,
-        need: NeedId,
-        desc: &OpenDesc<'_>,
-        require_secure: bool,
-        _dial_timeout_ms: u64,
-    ) -> Result<ConnId, ConnError> {
-        self.open_with_security(caller, need, desc, require_secure)
-    }
+unsafe extern "C" fn secured(_: HostCtx, _: *const c_void, out: *mut ServiceOut) -> RawOutcome {
+    ready(out)
+}
 
-    fn declare(
-        &self,
-        owner: InstanceId,
-        need: NeedId,
-        _: &ReadNeed,
-        _: Option<&str>,
-        _: Option<&str>,
-    ) -> Result<(), ConnError> {
-        self.streams.declare(owner, need);
-        Ok(())
+/// The host's FACTS for the stream: answered, and NOT secure.
+unsafe extern "C" fn facts(_: HostCtx, input: *const c_void, out: *mut ServiceOut) -> RawOutcome {
+    // SAFETY: installed at FACTS; the SDK lends FactsIn whose `facts` points at its slot.
+    unsafe {
+        let slot = &mut *(*input.cast::<FactsIn>()).facts;
+        *slot = StreamFacts {
+            size: size_of::<StreamFacts>() as u32,
+            secure: 0,
+            ..*slot
+        };
     }
+    ready(out)
+}
 
-    fn declared(&self, owner: InstanceId, need: NeedId) -> Option<Result<(), ConnError>> {
-        self.streams.check_need(owner, need).ok().map(|()| Ok(()))
+/// Every byte offered to the stream, recorded (none may be: the BIND carries the password).
+unsafe extern "C" fn write(_: HostCtx, input: *const c_void, out: *mut ServiceOut) -> RawOutcome {
+    // SAFETY: installed at WRITE; the SDK lends IoIn, whose buffer is readable for its length.
+    unsafe {
+        let io = &*input.cast::<IoIn>();
+        WRITTEN.with(|w| {
+            w.borrow_mut()
+                .extend_from_slice(std::slice::from_raw_parts(io.buf, io.len))
+        });
+        (*out).len = io.len as u64;
     }
+    ready(out)
+}
 
-    fn forget(&self, owner: InstanceId) {
-        self.streams.forget(owner);
-    }
-
-    fn landed(&self, caller: InstanceId, conn: ConnId, _: Ticket) -> Result<(), ConnError> {
-        self.streams.get(caller, conn)?;
-        Ok(())
-    }
-
-    /// The host takes the upgrade; the stream's FACTS still state no peer certificate.
-    fn upgrade_secure(
-        &self,
-        caller: InstanceId,
-        conn: ConnId,
-        _: Option<&str>,
-        _: Option<&str>,
-        _: bool,
-        _: Ticket,
-    ) -> Result<(), ConnError> {
-        self.streams.get(caller, conn)?;
-        Ok(())
-    }
-
-    fn serves_scheme(&self, scheme: &str) -> bool {
-        scheme == "tcp"
-    }
+unsafe extern "C" fn close(_: HostCtx, input: *const c_void, out: *mut ServiceOut) -> RawOutcome {
+    // SAFETY: installed only at CLOSE; the SDK lends StreamIn.
+    let stream = unsafe { (*input.cast::<StreamIn>()).stream };
+    CLOSES.with(|closes| closes.borrow_mut().push(stream));
+    ready(out)
 }
 
 #[test]
 fn a_bind_refused_for_an_insecure_stream_closes_it_once() {
-    let carrier = Arc::new(Insecure::new());
-    let host = Host::new(busbar_contract::services::test_caller_binding())
-        .services(Arc::new(Services::new().on_now(|| Reading {
-            wall_ns: 0,
-            mono_ns: 0,
-        })))
-        .conns(ConnTable::Host(
-            busbar_contract::conn::admissions::AdmissionAuthority::issue(
-                &busbar_contract::caps::KernelSeal::acquire_for_kernel(),
-                carrier.clone(),
-                Default::default(),
-            ),
-        ));
-    assert!(
-        host.dispatcher()
-            .lend_seal(busbar_contract::plugin::TestKernelSeal),
-        "the dispatcher takes the test kernel seal"
-    );
-    let settings = br#"{"url":"ldaps://ad.corp.example","bind_dn_template":"uid={username},dc=x","base_dn":"dc=x"}"#;
-    let door = match host.auth(
-        Image::linked(busbar_auth_ldap::door),
-        "ldap-insecure-bind",
-        settings,
-    ) {
-        Ok(door) => door,
-        Err(refused) => panic!("the actual LDAP door opens: {refused:?}"),
+    CLOSES.with(|closes| closes.borrow_mut().clear());
+    WRITTEN.with(|w| w.borrow_mut().clear());
+    let services = HostSlots {
+        size: size_of::<HostSlots>() as u32,
+        slots: busbar_contract::abi::host::service::SERVICES,
+        clock_now: Some(clock),
+        ..zeroed()
     };
-    let mut login = door.complete_login(LoginCallback {
-        login: CompleteLogin {
-            submitted: vec![
-                ("username".to_string(), Secret::new("alice".to_string())),
-                ("password".to_string(), Secret::new("pw".to_string())),
-            ],
-            ..CompleteLogin::default()
+    let conns = ConnectorSlots {
+        size: size_of::<ConnectorSlots>() as u32,
+        slots: busbar_contract::abi::host::conn::connector::SERVICES,
+        establish: Some(establish),
+        upgrade_secure: Some(secured),
+        facts: Some(facts),
+        write: Some(write),
+        close: Some(close),
+        ..zeroed()
+    };
+    let host = HostTables {
+        size: size_of::<HostTables>() as u32,
+        _reserved: 0,
+        ctx: HostCtx::NONE,
+        wake: None,
+        conns: &conns,
+        services: &services,
+        io: std::ptr::null(),
+    };
+    // SAFETY: the actual macro-generated static LDAP door, whose ops is the auth table.
+    let parts = unsafe { Door::read_parts(busbar_auth_ldap::door()) };
+    let ops = unsafe { &*parts.ops.cast::<Ops>() };
+    let settings = br#"{"url":"ldaps://ad.corp.example","bind_dn_template":"uid={username},dc=x","base_dn":"dc=x"}"#;
+    let open = OpenIn {
+        head: InHead {
+            size: size_of::<OpenIn>() as u32,
+            op: life_slot::OPEN,
+            ..zeroed()
         },
-        ..LoginCallback::default()
-    });
-    // About ten seconds of 10 ms polls.
-    let outcome = (0..1000)
-        .find_map(|_| {
-            let settled = login.settled();
-            if settled.is_none() {
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            settled
-        })
-        .expect("complete_login never answered");
-    drop(login);
-    drop(door);
-    assert!(
-        matches!(outcome, LoginOutcome::Outage { .. }),
-        "an insecure ldaps:// stream is an outage: {outcome:?}"
+        host: &host,
+        settings: Blob {
+            fmt: BLOB_JSON,
+            ..Blob::of(settings)
+        },
+        generation: 1,
+        ..zeroed()
+    };
+    let mut opened = OpenOut {
+        head: OutHead {
+            size: size_of::<OpenOut>() as u32,
+            ..zeroed()
+        },
+        ..zeroed()
+    };
+    // SAFETY: matching live typed OPEN frames and host tables; no instance exists yet.
+    let outcome = unsafe {
+        ops.head.open.unwrap()(
+            std::ptr::null_mut(),
+            (&open as *const OpenIn).cast(),
+            (&mut opened as *mut OpenOut).cast(),
+        )
+    }
+    .outcome();
+    assert_eq!(outcome, Outcome::Ready);
+    let submitted = [
+        NamedValue {
+            name: AbiStr::of("username"),
+            value: Blob::of(b"alice").with_flags(BLOB_SECRET),
+        },
+        NamedValue {
+            name: AbiStr::of("password"),
+            value: Blob::of(b"pw").with_flags(BLOB_SECRET),
+        },
+    ];
+    let input = CompleteLoginIn {
+        head: InHead {
+            size: size_of::<CompleteLoginIn>() as u32,
+            op: auth_slot::COMPLETE_LOGIN,
+            ticket: Ticket {
+                slot: 2,
+                generation: 1,
+            },
+            ..zeroed()
+        },
+        submitted: submitted.as_ptr(),
+        submitted_len: submitted.len(),
+        ..zeroed()
+    };
+    let mut answer = IdentifyOut {
+        head: OutHead {
+            size: size_of::<IdentifyOut>() as u32,
+            ..zeroed()
+        },
+        ..zeroed()
+    };
+    // SAFETY: the real opened instance and matching live COMPLETE_LOGIN input/output.
+    let login = unsafe {
+        ops.complete_login.unwrap()(
+            opened.instance,
+            (&input as *const CompleteLoginIn).cast(),
+            (&mut answer as *mut IdentifyOut).cast(),
+        )
+    }
+    .outcome();
+    let close_in = InHead {
+        size: size_of::<InHead>() as u32,
+        op: life_slot::CLOSE,
+        ..zeroed()
+    };
+    let mut closed = OutHead {
+        size: size_of::<OutHead>() as u32,
+        ..zeroed()
+    };
+    // SAFETY: no concurrent call remains; CLOSE consumes the instance created by OPEN.
+    let close_outcome = unsafe {
+        ops.head.close.unwrap()(
+            opened.instance,
+            (&close_in as *const InHead).cast(),
+            (&mut closed as *mut OutHead).cast(),
+        )
+    }
+    .outcome();
+    assert_eq!(close_outcome, Outcome::Ready);
+    assert_eq!(login, Outcome::Ready);
+    assert_eq!(
+        answer.verdict, LOGIN_OUTAGE,
+        "an insecure ldaps:// stream is an outage"
     );
-    let asked = carrier.asked.lock().unwrap();
     assert!(
-        asked.written.is_empty(),
+        WRITTEN.with(|w| w.borrow().is_empty()),
         "no byte of the BIND reached the insecure stream"
     );
-    assert_eq!(asked.opened.len(), 1, "one stream was opened");
     assert_eq!(
-        asked.closed, asked.opened,
+        CLOSES.with(|closes| closes.borrow().clone()),
+        [STREAM],
         "the stream the chip refused to bind on is closed once"
     );
 }

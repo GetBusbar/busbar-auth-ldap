@@ -25,7 +25,7 @@ tracing = { workspace = true }
 # codec (src/ber.rs, src/filter.rs, src/codec.rs) over the host connector's stream.
 
 [dev-dependencies]
-# The SDK safe test host (SDK-SAFE-TEST-HOST): tests/insecure_bind_release.rs drives the door through it.
+# The SDK safe test host (SDK-SAFE-TEST-HOST): the other ports in this MR; insecure_bind_release stays raw until the "close-outcome observation" SDK row lands.
 busbar-plugin-test = { workspace = true }
 jsonschema = { workspace = true }
 tracing-subscriber = { workspace = true }
