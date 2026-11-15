@@ -292,7 +292,7 @@ fn red_the_statement_declares_a_public_and_an_anchored_stream_and_never_blocks()
         .expect("the linked door renders")
         .statement;
     let read = rendering::read(&stated).expect("the rendering reads");
-    assert_eq!(read.needs.len(), 2);
+    assert_eq!(read.needs.len(), 1);
     for need in &read.needs {
         assert_eq!(need.direction, DIRECTION_OUTBOUND);
         assert_eq!(need.egress_class, EGRESS_OPERATOR_INFRASTRUCTURE);
@@ -301,11 +301,7 @@ fn red_the_statement_declares_a_public_and_an_anchored_stream_and_never_blocks()
     }
     assert!(
         read.needs[0].trust_from.is_empty(),
-        "the connector's own trust"
-    );
-    assert_eq!(
-        read.needs[1].trust_from, "settings.ca_cert_pem",
-        "the private CA"
+        "the connector's own trust: a private CA is busbar's trust store, never the plugin's"
     );
     assert_eq!(read.secret_refs, vec!["bind_service_password".to_string()]);
     assert_eq!(read.marks & MARK_BLOCKS, 0, "no call blocks");
@@ -803,8 +799,7 @@ impl busbar_plugin_loader::dispatch::EnvelopeSink for Heard {
 }
 
 fn settings() -> Vec<u8> {
-    let mut v: serde_json::Value = conformance_inputs();
-    v["settings"]["ca_cert_pem"] = conformance_host::anchors().into();
+    let v: serde_json::Value = conformance_inputs();
     serde_json::to_vec(&v["settings"]).unwrap()
 }
 
@@ -1006,11 +1001,9 @@ fn direct_script(leg: Leg) -> (Vec<String>, Vec<String>) {
         "every LDAP wait was woken"
     );
     let envelope = heard.0.lock().unwrap().clone();
-    // A settings value no refusal, log or diagnostic may quote: a line of the CA's body.
-    let configured: serde_json::Value = serde_json::from_slice(&settings).unwrap();
-    let ca_line = configured["ca_cert_pem"]
-        .as_str()
-        .unwrap()
+    // A trust value no refusal, log or diagnostic may quote: a line of the CA's body (the private CA
+    // the host's trust store holds).
+    let ca_line = conformance_host::anchors()
         .lines()
         .find(|line| line.len() > 32 && !line.starts_with("-----"))
         .expect("the CA has a body");
@@ -1069,7 +1062,6 @@ fn no_configured_credential_crosses_back() {
                 },
             );
             let mut v: serde_json::Value = conformance_inputs();
-            v["settings"]["ca_cert_pem"] = conformance_host::anchors().into();
             v["settings"]["user_search_filter"] = "(cn={username})".into();
             v["settings"]["bind_service_dn"] = ADMIN_DN.into();
             let settings = serde_json::to_vec(&v["settings"]).unwrap();
@@ -1391,7 +1383,7 @@ fn red_a_networked_door_with_no_connection_table_is_refused() {
     let row = LinkedRow::of_macro(MACRO_DOOR).unwrap();
     let wanted = LoadError::NoConnectionTable {
         plugin: "busbar-auth-ldap".into(),
-        needs: 2,
+        needs: 1,
     };
     for refused in [
         load_linked::<Auth>(&row, bind(&d, "ldap-no-table")).err(),

@@ -163,7 +163,7 @@ fn the_statement_states_a_non_blocking_credential_login_over_one_need() {
 
     assert_eq!(
         (STATEMENT.needs_ptr(), STATEMENT.needs_len()),
-        (NEEDS.as_ptr(), 2)
+        (NEEDS.as_ptr(), 1)
     );
     for need in NEEDS {
         assert_eq!(need.direction, DIRECTION_OUTBOUND);
@@ -583,7 +583,7 @@ mod refusal_lines {
             (with(json!({"url": "ldaps://"})), "settings.url: "),
             (
                 with(json!({"url": "ldap://ad.corp.example:389"})),
-                "settings.url: plaintext ldap://",
+                "settings.url: BUSBAR-3146: plaintext ldap://",
             ),
             (
                 with(json!({"user_search_filter": "(uid=fixed)", "bind_service_dn": "cn=svc"})),
