@@ -720,6 +720,7 @@ mod table {
             fields: Safe<NotServed<FieldsIn, FieldsOut>>,
             serve: Safe<NotServed<ServeIn, ServeOut>>,
         },
+        former_names: &["busbar-auth-ldap-plugin"],
     }
 }
 
