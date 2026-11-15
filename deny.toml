@@ -255,4 +255,6 @@ allow-git = [
     "https://github.com/MattJackson/dunce",
     "https://github.com/MattJackson/fs_extra",
     "https://github.com/MattJackson/h2",
+    "https://github.com/MattJackson/sonic-rs",
+    "https://github.com/MattJackson/olpc-cjson",
 ]
