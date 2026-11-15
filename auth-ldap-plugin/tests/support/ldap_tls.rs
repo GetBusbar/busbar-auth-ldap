@@ -6,10 +6,12 @@
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use busbar_core_connector::test_support::{private_ca, ServerTls, TestCa};
+use busbar_core_connector::test_support::{private_ca, TestCa};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use rustls::{ServerConfig, ServerConnection, StreamOwned};
 
 fn ca() -> &'static TestCa {
     static CA: OnceLock<TestCa> = OnceLock::new();
@@ -29,8 +31,17 @@ pub fn start(
     let address = listener
         .local_addr()
         .expect("the bound LDAP TLS relay address");
-    let tls = ServerTls::new(&[ca().leaf_der.clone()], &ca().key_der, None, &[])
-        .expect("the LDAP relay has a TLS identity");
+    let tls = Arc::new(
+        ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_safe_default_protocol_versions()
+            .expect("the LDAP relay speaks the default TLS versions")
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![CertificateDer::from(ca().leaf_der.clone())],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(ca().key_der.clone())),
+            )
+            .expect("the LDAP relay has a TLS identity"),
+    );
     let upstream = upstream.to_owned();
     std::thread::spawn(move || {
         for tcp in listener.incoming() {
@@ -49,7 +60,7 @@ pub fn start(
 
 fn relay(
     mut tcp: TcpStream,
-    tls: &ServerTls,
+    tls: &Arc<ServerConfig>,
     preamble: fn(&mut TcpStream) -> bool,
     upstream: &str,
 ) {
@@ -57,12 +68,15 @@ fn relay(
         return;
     }
     let ctl = tcp.try_clone().expect("clone the LDAP relay socket");
-    let Ok(mut secured) = tls.accept_std(tcp) else {
+    let Ok(mut connection) = ServerConnection::new(Arc::clone(tls)) else {
         return;
     };
-    if !secured.handshake_ok() {
-        return;
+    while connection.is_handshaking() {
+        if connection.complete_io(&mut tcp).is_err() {
+            return;
+        }
     }
+    let mut secured = StreamOwned::new(connection, tcp);
     let mut directory = TcpStream::connect(upstream).expect("connect the live LDAP directory");
     let tick = Some(Duration::from_millis(2));
     ctl.set_read_timeout(tick).unwrap();
@@ -87,7 +101,8 @@ fn relay(
         }
         match directory.read(&mut bytes) {
             Ok(0) => {
-                secured.close();
+                secured.conn.send_close_notify();
+                let _ = secured.flush();
                 return;
             }
             Ok(n) => {
