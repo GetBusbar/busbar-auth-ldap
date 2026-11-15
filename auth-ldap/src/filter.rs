@@ -226,36 +226,34 @@ fn eq<'a, S: Sink + ?Sized>(i: &'a [u8], out: &mut S) -> Parsed<'a> {
         assertion(out, EQUALITY, attr, &initial);
         return Some(i);
     }
+    if initial.is_empty() {
+        // `attr=*`: presence, recognised before a byte is written, so nothing written is cut back
+        // (a request sized exactly never holds more than its final bytes).
+        let (part, rest) = value(i.strip_prefix(b"*")?)?;
+        if part.is_empty() && !rest.starts_with(b"*") {
+            ber::tlv(out, PRESENT, attr);
+            return Some(rest);
+        }
+    }
     // Substrings: written as they are read. A part is ANY while another `*` follows it and FINAL
     // when none does; an empty part is only allowed last (`a=b*`), where it is omitted.
-    let start = out.len();
     let outer = ber::open(out, SUBSTRINGS);
     ber::tlv(out, ber::OCTET_STRING, attr);
     let subs = ber::open(out, ber::SEQUENCE);
     if !initial.is_empty() {
         initial.tlv(out, SUB_INITIAL);
     }
-    let mut parts = 0_usize;
-    let mut last_empty = false;
     while let Some(rest) = i.strip_prefix(b"*") {
         let (part, rest) = value(rest)?;
-        parts += 1;
         let more = rest.starts_with(b"*");
         if part.is_empty() {
             if more {
                 return None;
             }
-            last_empty = true;
         } else {
             part.tlv(out, if more { SUB_ANY } else { SUB_FINAL });
         }
         i = rest;
-    }
-    if initial.is_empty() && parts == 1 && last_empty {
-        // `attr=*`: presence.
-        out.truncate(start);
-        ber::tlv(out, PRESENT, attr);
-        return Some(i);
     }
     ber::close(out, subs);
     ber::close(out, outer);
