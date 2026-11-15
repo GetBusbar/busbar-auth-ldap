@@ -69,11 +69,10 @@ use subject::build_real_binaries;
 
 /// THE TEST-ONLY FIRST-PARTY KEYPAIR (ed25519, `busbar-plugin-pack keygen`), never the release key.
 /// busbar grants the `operator-infrastructure` egress class this module's `tcp` need declares to a
-/// FIRST-PARTY plugin only (`busbar_plugin_loader::sign::egress_grant`): the busbar built here
-/// embeds the public half (`BUSBAR_RELEASE_PUBKEY`, compile time, as busbar's signing gate builds
-/// it) and the tarball is signed with the private half, so the plugin under test is first-party.
-/// Fixed, so the cached busbar build is reused across runs (the same pair busbar-store-postgres's
-/// e2e uses).
+/// FIRST-PARTY plugin only (`busbar_plugin_loader::sign::egress_grant`): the busbar under test
+/// (`BUSBAR_BIN`) must embed the public half (`BUSBAR_RELEASE_PUBKEY`, compile time) and the tarball
+/// is signed with the private half, so the plugin under test is first-party (the same pair
+/// busbar-store-postgres's e2e uses).
 const E2E_RELEASE_PRIVKEY: &str =
     "290f2453f236650ab21b85a95d49b9dab088518e829e4d524b01e441636ab327";
 
