@@ -33,6 +33,12 @@ fn convert(document: &mut Value, from: &str, migrated: &mut Migrated) {
         return;
     };
 
+    // `allow_insecure_transport`, true or false, has no 1.6.0 meaning: the key is dropped and
+    // maps to nothing (no limit, no need), so a bind password never crosses in clear.
+    if settings.remove("allow_insecure_transport").is_some() {
+        migrated.report.push(INSECURE_TRANSPORT_REMOVED.into());
+    }
+
     if let Some(value) = settings.get_mut("user_search_filter") {
         match value {
             Value::Null => {}
@@ -102,6 +108,11 @@ fn convert(document: &mut Value, from: &str, migrated: &mut Migrated) {
         }
     }
 }
+
+const INSECURE_TRANSPORT_REMOVED: &str =
+    "BUSBAR-3417: settings.allow_insecure_transport was removed: busbar never sends a bind \
+     password in clear to a host that is not loopback. Use ldaps:// or start_tls: true, and \
+     list the directory's CA under advanced.tls.destinations if it is not publicly trusted";
 
 const FILTER_TODO: &str =
     "TODO settings.user_search_filter: supply a parenthesised RFC 4515 filter \

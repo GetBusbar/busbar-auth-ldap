@@ -315,8 +315,7 @@ pub(crate) struct LdapConfig {
 
     /// RETIRED: a private directory CA belongs in busbar's trust store
     /// (`advanced.tls.destinations: [{match: <directory host>, trust_anchors: [...]}]`), which
-    /// verifies every LDAPS and STARTTLS connection. A value here is refused (BUSBAR-3415);
-    /// `busbar --migrate-config` moves it.
+    /// verifies every LDAPS and STARTTLS connection. A value here is refused (BUSBAR-3415).
     #[serde(default)]
     pub ca_cert_pem: Option<String>,
 
@@ -326,7 +325,7 @@ pub(crate) struct LdapConfig {
 
     /// RETIRED: busbar never sends a bind password in clear to a host that is not loopback, so a
     /// plaintext `ldap://` URL to such a host with no STARTTLS is always refused, and `true` here is
-    /// refused (BUSBAR-3146). `busbar --migrate-config` removes it.
+    /// refused (BUSBAR-3146).
     #[serde(default)]
     pub allow_insecure_transport: bool,
 
@@ -466,8 +465,7 @@ fn check_settings(cfg: &LdapConfig) -> Result<(), String> {
         refuse(
             "ca_cert_pem",
             "BUSBAR-3415: retired: list the directory's CA in busbar's trust store \
-             (advanced.tls.destinations: [{match: <the directory host>, trust_anchors: [...]}]); \
-             busbar --migrate-config moves it",
+             (advanced.tls.destinations: [{match: <the directory host>, trust_anchors: [...]}])",
         );
     }
     if cfg.allow_insecure_transport {
