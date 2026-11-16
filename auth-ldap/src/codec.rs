@@ -20,7 +20,7 @@ use crate::secret::Secret;
 pub(crate) use crate::Entry;
 
 /// The StartTLS extended operation's name (RFC 4511 §4.14.1).
-pub const START_TLS_OID: &str = "1.3.6.1.4.1.1466.20037";
+const START_TLS_OID: &str = "1.3.6.1.4.1.1466.20037";
 
 const BIND_RESPONSE: u8 = 0x61;
 const UNBIND_REQUEST: u8 = 0x42;

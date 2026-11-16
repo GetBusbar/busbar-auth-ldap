@@ -222,6 +222,8 @@ pub(crate) struct Over<S: Stream> {
     /// The connection is already upgraded (a pooled in-band connection that kept its TLS).
     secured: bool,
     inbound: Vec<u8>,
+    /// Reused non-secret StartTLS, search and unbind request encoding.
+    request: Vec<u8>,
     next_id: i32,
     bound: Bound,
     notes: Notes,
@@ -238,6 +240,7 @@ impl<S: Stream> Over<S> {
             security,
             secured,
             inbound: Vec::new(),
+            request: Vec::new(),
             next_id: 0,
             bound,
             notes: Notes::default(),
@@ -274,6 +277,14 @@ impl<S: Stream> Over<S> {
     async fn put(&mut self, bytes: &[u8]) -> Result<(), Io> {
         self.stream
             .write(bytes)
+            .await
+            .inspect_err(|_| self.broken = true)
+    }
+
+    /// Writes the prepared non-secret request; a failure breaks the connection.
+    async fn put_request(&mut self) -> Result<(), Io> {
+        self.stream
+            .write(&self.request)
             .await
             .inspect_err(|_| self.broken = true)
     }
@@ -397,9 +408,9 @@ impl<S: Stream> LdapBackend for Over<S> {
         }
         let id = self.next_id();
         let mut op = Op::new(id);
-        let mut request = Vec::new();
-        codec::start_tls_into(&mut request, id);
-        self.put(&request).await?;
+        self.request.clear();
+        codec::start_tls_into(&mut self.request, id);
+        self.put_request().await?;
         match self.reply(&mut op, &any_attribute).await? {
             Reply::Extended(r) if r.rc == 0 => {
                 if !self.inbound.is_empty() {
@@ -459,10 +470,10 @@ impl<S: Stream> LdapBackend for Over<S> {
         };
         let id = self.next_id();
         let mut op = Op::new(id);
-        let mut request = Vec::new();
-        codec::search_into(&mut request, id, base, scope, filter, attrs)
+        self.request.clear();
+        codec::search_into(&mut self.request, id, base, scope, filter, attrs)
             .map_err(|e| Io::Failed(error_text(e)))?;
-        self.put(&request).await?;
+        self.put_request().await?;
         loop {
             // Only what the search asked for is kept: a directory may answer `1.1` or one attribute with
             // more. The others are never copied.
@@ -499,9 +510,9 @@ impl<S: Stream> LdapBackend for Over<S> {
 
     async fn unbind(&mut self) -> Result<(), Io> {
         let id = self.next_id();
-        let mut request = Vec::new();
-        codec::unbind_into(&mut request, id);
-        self.put(&request).await
+        self.request.clear();
+        codec::unbind_into(&mut self.request, id);
+        self.put_request().await
     }
 
     fn serving(&mut self, dn: &str) {
