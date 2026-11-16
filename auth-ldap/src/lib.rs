@@ -29,7 +29,7 @@
 #![deny(missing_docs)]
 
 use core::fmt;
-use serde::{Deserialize, Serialize};
+use serde::{de, Deserialize, Serialize};
 use std::future::Future;
 
 // busbar:request-path
@@ -224,16 +224,18 @@ pub(crate) enum RoleFrom {
 
 /// A secret position of the bound settings: `{"$secret": n}` (IF §12.7), the handle core wrote for the
 /// operator's reference. The plugin never sees the reference behind it; `need::secret` resolves it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
+/// It is read by [`ServicePassword`]'s own `Deserialize` (one key, `$secret`, a `u32`; nothing else).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub(crate) struct SecretSlot {
     /// The handle's number.
     #[serde(rename = "$secret")]
     pub(crate) n: u32,
 }
 
-/// The service account's password as the settings carry it.
-#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
+/// The service account's password as the settings carry it. Written untagged (the handle object or the
+/// string); read by the hand-written `Deserialize` below, not serde's untagged buffering: with sonic-rs's
+/// `arbitrary_precision` a buffered number is a one-entry `NUMBER_TOKEN` map no `u32` reads.
+#[derive(Clone, Serialize, PartialEq, Eq)]
 #[serde(untagged)]
 pub(crate) enum ServicePassword {
     /// The handle core bound (the 1.6 shape, and what an unstamped boot's `bind_any` makes of a 1.5.5 reference).
@@ -246,6 +248,143 @@ pub(crate) enum ServicePassword {
 impl fmt::Debug for ServicePassword {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("[REDACTED]")
+    }
+}
+
+/// The one key of a secret handle.
+const SECRET_KEY: &str = "$secret";
+
+impl<'de> Deserialize<'de> for ServicePassword {
+    fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(PasswordVisitor)
+    }
+}
+
+/// A string is a 1.5.5 literal; an object is the handle `{"$secret": n}` and nothing more.
+struct PasswordVisitor;
+
+impl<'de> de::Visitor<'de> for PasswordVisitor {
+    type Value = ServicePassword;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a secret handle {\"$secret\": n} or a literal password string")
+    }
+
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+        Ok(ServicePassword::Literal(String::from(v)))
+    }
+
+    fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+        Ok(ServicePassword::Literal(v))
+    }
+
+    fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        if map.next_key_seed(HandleKey)?.is_none() {
+            return Err(de::Error::missing_field(SECRET_KEY));
+        }
+        let n = map.next_value_seed(SlotNumber)?;
+        if map.next_key_seed(HandleKey)?.is_some() {
+            return Err(de::Error::duplicate_field(SECRET_KEY));
+        }
+        Ok(ServicePassword::Handle(SecretSlot { n }))
+    }
+}
+
+/// A handle object's key: `$secret`, refusing any other (the handle is `deny_unknown_fields`). A number
+/// handed over as sonic-rs's raw-number map (its key is `NUMBER_TOKEN`) is refused as a number.
+struct HandleKey;
+
+impl<'de> de::DeserializeSeed<'de> for HandleKey {
+    type Value = ();
+
+    fn deserialize<D: de::Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_identifier(self)
+    }
+}
+
+impl de::Visitor<'_> for HandleKey {
+    type Value = ();
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the key `$secret`")
+    }
+
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<(), E> {
+        if v == SECRET_KEY {
+            Ok(())
+        } else if sonic_rs::is_number_token(v) {
+            Err(E::invalid_type(
+                de::Unexpected::Other("number"),
+                &PasswordVisitor,
+            ))
+        } else {
+            Err(E::unknown_field(v, &[SECRET_KEY]))
+        }
+    }
+}
+
+/// The handle's number: a JSON integer that fits a `u32`, whether the deserializer hands it as an integer or (sonic-rs
+/// `arbitrary_precision`, behind any serde buffering) as the one-entry map `{NUMBER_TOKEN: "<lexeme>"}`.
+struct SlotNumber;
+
+impl<'de> de::DeserializeSeed<'de> for SlotNumber {
+    type Value = u32;
+
+    fn deserialize<D: de::Deserializer<'de>>(self, deserializer: D) -> Result<u32, D::Error> {
+        deserializer.deserialize_u32(self)
+    }
+}
+
+impl<'de> de::Visitor<'de> for SlotNumber {
+    type Value = u32;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a secret handle number (an integer from 0 to 4294967295)")
+    }
+
+    fn visit_u64<E: de::Error>(self, v: u64) -> Result<u32, E> {
+        u32::try_from(v).map_err(|_| E::invalid_value(de::Unexpected::Unsigned(v), &self))
+    }
+
+    fn visit_i64<E: de::Error>(self, v: i64) -> Result<u32, E> {
+        u32::try_from(v).map_err(|_| E::invalid_value(de::Unexpected::Signed(v), &self))
+    }
+
+    fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<u32, A::Error> {
+        if map.next_key_seed(NumberToken)? != Some(true) {
+            return Err(de::Error::invalid_type(de::Unexpected::Map, &self));
+        }
+        let lexeme: String = map.next_value()?;
+        let n = lexeme
+            .parse::<u32>()
+            .map_err(|_| de::Error::invalid_value(de::Unexpected::Str(&lexeme), &self))?;
+        if map.next_key::<de::IgnoredAny>()?.is_some() {
+            return Err(de::Error::invalid_type(de::Unexpected::Map, &self));
+        }
+        Ok(n)
+    }
+}
+
+/// Whether a map key is sonic-rs's own `NUMBER_TOKEN` (the static itself, not a document's key spelled the same).
+struct NumberToken;
+
+impl<'de> de::DeserializeSeed<'de> for NumberToken {
+    type Value = bool;
+
+    fn deserialize<D: de::Deserializer<'de>>(self, deserializer: D) -> Result<bool, D::Error> {
+        deserializer.deserialize_str(self)
+    }
+}
+
+impl de::Visitor<'_> for NumberToken {
+    type Value = bool;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a map key")
+    }
+
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<bool, E> {
+        Ok(sonic_rs::is_number_token(v))
     }
 }
 
@@ -275,11 +414,14 @@ pub(crate) struct LdapConfig {
 
     /// The attribute on the user entry that lists group memberships. Default `memberOf` (AD and most
     /// directories). Each value is a group DN.
-    #[serde(default = "default_group_attr")]
+    #[serde(
+        default = "default_group_attr",
+        skip_serializing_if = "is_default_group_attr"
+    )]
     pub group_attr: String,
 
     /// How a group DN becomes a role string. Default [`RoleFrom::Cn`].
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_role_from_cn")]
     pub role_from: RoleFrom,
 
     /// Optional search-then-bind: an LDAP filter to locate the user entry BEFORE binding, e.g.
@@ -304,7 +446,7 @@ pub(crate) struct LdapConfig {
     pub ca_cert_pem: Option<String>,
 
     /// Use STARTTLS over an `ldap://` connection instead of implicit LDAPS.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub start_tls: bool,
 
     /// 1.5.5 only. Retired: busbar decides transport security for every plugin (core refuses a plaintext
@@ -319,8 +461,25 @@ pub(crate) struct LdapConfig {
     pub timeout_secs: Option<u64>,
 }
 
+/// The default `group_attr`.
+const DEFAULT_GROUP_ATTR: &str = "memberOf";
+
 fn default_group_attr() -> String {
-    "memberOf".to_string()
+    String::from(DEFAULT_GROUP_ATTR)
+}
+
+// The canonical bag the conversion answers (`Open::settled` CONFIG) holds what the operator's bag held, less the
+// legacy keys: a defaulted setting is not written back into it.
+fn is_default_group_attr(attr: &str) -> bool {
+    attr == DEFAULT_GROUP_ATTR
+}
+
+fn is_role_from_cn(role_from: &RoleFrom) -> bool {
+    *role_from == RoleFrom::Cn
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// The longest 1.5.5 `timeout_secs` may be, in seconds.
@@ -460,17 +619,10 @@ pub(crate) fn check_settings(cfg: &LdapConfig) -> Result<(), String> {
                 "is required with user_search_filter (search-then-bind binds as it first)",
             );
         }
-        if let Some(ServicePassword::Literal(text)) = &cfg.bind_service_password {
-            if text.is_empty() {
-                refuse(
-                    "bind_service_password",
-                    "must not be empty (an empty password becomes an unauthenticated bind for \
-                     search-then-bind)",
-                );
-            } else if text.chars().any(char::is_control) {
-                refuse("bind_service_password", "contains a control character");
-            }
-        }
+        // A 1.5.5 literal password is not judged here: `migrate::convert` names it for CORE_CFG(LIFT) and reports
+        // an empty or control-character one with a TODO, and core lifts it to a secret file like any literal. Its
+        // value is then judged where a handle's is, at login: an empty service password never binds
+        // (`bind_and_identify_on` refuses it as a directory failure before any bind goes out).
     }
 
     if lines.is_empty() {
