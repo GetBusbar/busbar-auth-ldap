@@ -15,7 +15,10 @@ workspace = true
 # The ONE busbar crate a plugin names (IF §1, rule 1a): the MIN-3 plugin interface, at its default features.
 busbar-plugin-abi = { workspace = true }
 serde = { workspace = true }
-sonic-rs = { workspace = true }
+# `arbitrary_precision`: the build core links this crate into has it on (busbar-contract), so a number behind serde
+# buffering arrives as the raw-number map `ServicePassword` reads by `sonic_rs::is_number_token`; on here too, so
+# the shipped cdylib reads settings exactly as the linked build does.
+sonic-rs = { workspace = true, features = ["arbitrary_precision"] }
 # Wipes the user's and the service account's password when the login that held it ends.
 zeroize = { workspace = true }
 

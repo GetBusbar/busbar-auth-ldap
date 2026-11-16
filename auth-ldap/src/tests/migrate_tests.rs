@@ -60,11 +60,20 @@ fn released_settings_convert_without_disclosing_the_password() {
 
 #[test]
 fn a_second_conversion_is_a_no_op() {
-    let once = canonical(&old_settings());
+    let mut once = canonical(&old_settings());
+    // The answered CONFIG keeps the literal only until core acts on CORE_CFG(LIFT): core writes it to a secret
+    // file and replaces the slot with a reference before the bag is stored or read again (busbar-plugin-abi
+    // records.rs `core_cfg::LIFT`), so the next load binds that slot to a handle.
+    assert_eq!(
+        once["bind_service_password"],
+        json!("MIGRATION_SECRET_CANARY")
+    );
+    once["bind_service_password"] = json!({"$secret": 1});
     let again = convert(&bag(&once)).expect("converts");
     assert!(!again.changed, "the canonical bag is a fixed point");
     assert!(again.report.is_empty(), "{:?}", again.report);
     assert_eq!(again.timeout_ms, None);
+    assert!(!again.lift, "a lifted slot is not named again");
 }
 
 #[test]
