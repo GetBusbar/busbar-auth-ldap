@@ -251,13 +251,13 @@ depends on it as a normal workspace path dependency (`../auth-ldap`).
 The one [busbar](https://github.com/GetBusbar/busbar) crate either crate
 names is `busbar-contract` — the plugin contract, whose `abi::sdk` module
 carries the export macros. `busbar-plugin-loader` is a dev-dependency only,
-for the linked + dropped-in conformance test and the end-to-end test. Both
+for the linked + dropped-in conformance test. Both
 are **git dependencies pinned to one busbar commit**: the `rev` in every
 `Cargo.toml` is field 1 of `.busbar-ref`, and CI refuses a manifest that
-disagrees. No sibling checkout of busbar is needed to build or test; the
-live end-to-end test (`auth-ldap-plugin/tests/e2e.rs`) builds the real
-`busbar` binary from a checkout named by `BUSBAR_CHECKOUT` (CI provides
-one at `.busbar-ref`).
+disagrees. No sibling checkout of busbar is needed to build or test.
+The OpenLDAP login flows through a booted core (form flow, LDAPS with a private CA) are
+tested in core's QA suite (`dist/default/tests/auth_ldap_login_flow.rs`,
+GetBusbar/busbar#217), not here.
 
 ### Pack and sign
 
