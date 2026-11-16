@@ -12,11 +12,20 @@ use super::{
     SCOPE_BASE, SCOPE_SUBTREE,
 };
 use crate::ber::{self, BerError};
+use crate::notes::Notes;
+use crate::secret::Secret;
 
 /// Decode one whole message within a fresh [`DECODE_BUDGET`], as the first message of an operation.
 fn decode(bytes: &[u8]) -> Result<Message, BerError> {
+    decode_noted(bytes).0
+}
+
+/// [`decode`], with the lines the decoder noted.
+fn decode_noted(bytes: &[u8]) -> (Result<Message, BerError>, Notes) {
     let mut budget = DECODE_BUDGET;
-    decode_within(bytes, &mut budget, &mut 0)
+    let mut notes = Notes::default();
+    let got = decode_within(bytes, &mut budget, &mut 0, &mut notes);
+    (got, notes)
 }
 
 /// `tag len content`, short form only (every hand-built message here is under 128 bytes).
@@ -80,21 +89,6 @@ fn simple_bind_preserves_long_ber_lengths_and_multibyte_ids() {
         expected.extend_from_slice(&password_header);
         expected.extend_from_slice(&vec![b'p'; length]);
         assert_eq!(bind(1, "", &"p".repeat(length)), expected);
-    }
-}
-
-#[test]
-fn simple_bind_seal_preserves_the_credential_security_requirement() {
-    use busbar_contract::abi::sdk::cred::SealedWrite;
-
-    for password in ["", "private-password"] {
-        for secure in [false, true] {
-            let credential = crate::tests::cred(password).require_secure_if(secure);
-            let sealed = super::simple_bind(1, "cn=a", &credential);
-            assert_eq!(sealed.secure_required(), secure);
-            let write = SealedWrite::message(sealed);
-            assert_eq!(write.secure_required(), secure);
-        }
     }
 }
 
@@ -214,8 +208,7 @@ fn a_search_entry_keeps_its_text_values_and_warns_of_the_rest() {
     ]
     .into_iter()
     .collect();
-    let cap = crate::diagnostics::Diagnostics::default();
-    let got = tracing::subscriber::with_default(cap.subscriber(), || decode(&m));
+    let (got, notes) = decode_noted(&m);
     assert_eq!(
         got,
         Ok(Message {
@@ -226,10 +219,14 @@ fn a_search_entry_keeps_its_text_values_and_warns_of_the_rest() {
             })
         })
     );
-    assert_eq!(cap.count("not UTF-8"), 2, "{:?}", cap.messages());
-    assert!(cap.contains("attribute=mixed"), "{:?}", cap.messages());
-    assert!(cap.contains("dropped=1"), "{:?}", cap.messages());
-    assert!(!cap.contains("attribute=memberOf"), "{:?}", cap.messages());
+    assert_eq!(notes.count("not UTF-8"), 2, "{:?}", notes.lines());
+    assert!(notes.contains("attribute mixed"), "{:?}", notes.lines());
+    assert!(
+        notes.contains("1 values that are not UTF-8"),
+        "{:?}",
+        notes.lines()
+    );
+    assert!(!notes.contains("attribute memberOf"), "{:?}", notes.lines());
 }
 
 /// A failed search reads in 1.5.5's words (`LdapError::LdapResult`'s Display).
@@ -366,22 +363,11 @@ fn an_overrunning_nested_length_fails_fast() {
     assert_eq!(decode(&m), Err(BerError::Overrun));
 }
 
-/// The owner's sealed BIND message, as the wire carries it: the bytes above are
-/// 1.5.5's, so the chip's BIND is held to them.
+/// The BIND message as the wire carries it: the bytes above are 1.5.5's, so this BIND is held to them.
 fn bind(id: i32, dn: &str, password: &str) -> Vec<u8> {
-    let mut w = busbar_contract::abi::sdk::cred::SealedWrite::message(super::simple_bind(
-        id,
-        dn,
-        &crate::tests::cred(password),
-    ));
-    let mut bytes = Vec::new();
-    let sent: std::task::Poll<Result<(), ()>> =
-        busbar_contract::abi::sdk::test_support::chip::drive_sealed(&mut w, |b| {
-            bytes.extend_from_slice(b);
-            std::task::Poll::Ready(Ok(b.len()))
-        });
-    assert!(sent.is_ready(), "the BIND is written whole");
-    bytes
+    super::simple_bind(id, dn, &Secret::copied(password.as_bytes()))
+        .as_bytes()
+        .to_vec()
 }
 
 /// An entry of `n` values of `value` under `memberOf`, long-form lengths allowed.
@@ -461,11 +447,11 @@ fn a_results_far_end_text_is_escaped_and_capped() {
 fn directory_result_strings_share_the_decode_budget() {
     let bind = msg(1, &tlv(0x61, &result(0, b"dn", b"diagnostic")));
     let mut budget = 2 * super::PER_STRING + 2 + 10;
-    assert!(super::decode_within(&bind, &mut budget, &mut 0).is_ok());
+    assert!(super::decode_within(&bind, &mut budget, &mut 0, &mut Notes::default()).is_ok());
     assert_eq!(budget, 0);
     let mut short = 2 * super::PER_STRING + 2 + 9;
     assert_eq!(
-        super::decode_within(&bind, &mut short, &mut 0),
+        super::decode_within(&bind, &mut short, &mut 0, &mut Notes::default()),
         Err(BerError::OverBudget)
     );
 
@@ -475,12 +461,12 @@ fn directory_result_strings_share_the_decode_budget() {
     );
     // The responseName is not read, so it costs nothing: only the result's two strings.
     let mut budget = 2 * super::PER_STRING;
-    assert!(super::decode_within(&extended, &mut budget, &mut 0).is_ok());
+    assert!(super::decode_within(&extended, &mut budget, &mut 0, &mut Notes::default()).is_ok());
     assert_eq!(budget, 0);
 
     let lossy = msg(1, &tlv(0x61, &result(0, b"\xff", b"")));
     let mut budget = 2 * super::PER_STRING + 3;
-    assert!(super::decode_within(&lossy, &mut budget, &mut 0).is_ok());
+    assert!(super::decode_within(&lossy, &mut budget, &mut 0, &mut Notes::default()).is_ok());
     assert_eq!(budget, 0);
 }
 
@@ -586,9 +572,9 @@ fn a_hostile_attribute_name_is_escaped_in_the_logged_warnings() {
             &[tlv(0x04, b"uid=alice,dc=x"), tlv(0x30, &attrs)].concat(),
         ),
     );
-    let text = crate::tests::logged_text(|| {
-        assert!(decode(&m).is_ok());
-    });
+    let (got, notes) = decode_noted(&m);
+    assert!(got.is_ok());
+    let text: String = notes.lines().iter().map(|n| n.text.as_str()).collect();
     assert!(text.contains("not-utf8-values"), "{text:?}");
     assert!(
         !text.contains('\u{1b}') && !text.contains("evil\n"),
@@ -603,12 +589,11 @@ fn a_hostile_attribute_name_is_escaped_in_the_logged_warnings() {
 fn values_past_the_cap_are_counted_and_warned() {
     let n = crate::MAX_GROUP_VALUES + 100;
     let m = big_entry(2, n, b"x");
-    let cap = crate::diagnostics::Diagnostics::default();
-    let got = tracing::subscriber::with_default(cap.subscriber(), || decode(&m));
+    let (got, notes) = decode_noted(&m);
     assert!(got.is_ok());
-    assert!(cap.contains("over-cap"), "{:?}", cap.messages());
-    assert!(cap.contains("attribute=memberOf"), "{:?}", cap.messages());
-    assert!(cap.contains("skipped=99"), "{:?}", cap.messages());
+    assert!(notes.contains("over-cap"), "{:?}", notes.lines());
+    assert!(notes.contains("attribute memberOf"), "{:?}", notes.lines());
+    assert!(notes.contains("99 values past"), "{:?}", notes.lines());
 }
 
 /// A result code is ENUMERATED `0..maxInt` (RFC 4511 §4.1.9): one below zero or past `u32::MAX`
@@ -650,26 +635,19 @@ fn warnings_about_dropped_values_are_bounded_per_operation() {
         );
         ber::element(0x30, &[ber::element(0x02, &[1]), entry].concat())
     };
-    let cap = crate::diagnostics::Diagnostics::default();
-    let got = tracing::subscriber::with_default(cap.subscriber(), || decode(&entry(200)));
+    let (got, notes) = decode_noted(&entry(200));
     assert!(
         matches!(&got, Ok(Message { reply: Reply::Entry(e), .. }) if e.attrs["a"].is_empty()),
         "{got:?}"
     );
-    assert_eq!(cap.count("not-utf8-values"), 64);
+    assert_eq!(notes.count("not UTF-8"), 64);
 
-    let cap = crate::diagnostics::Diagnostics::default();
+    let mut notes = Notes::default();
     let (mut budget, mut warned) = (DECODE_BUDGET, 0);
-    tracing::subscriber::with_default(cap.subscriber(), || {
-        for _ in 0..3 {
-            assert!(decode_within(&entry(40), &mut budget, &mut warned).is_ok());
-        }
-    });
-    assert_eq!(
-        cap.count("not-utf8-values"),
-        64,
-        "the cap spans the operation"
-    );
+    for _ in 0..3 {
+        assert!(decode_within(&entry(40), &mut budget, &mut warned, &mut notes).is_ok());
+    }
+    assert_eq!(notes.count("not UTF-8"), 64, "the cap spans the operation");
     assert_eq!(warned, super::MAX_VALUE_WARNS);
 }
 
@@ -757,7 +735,7 @@ fn a_truncated_character_is_charged_as_one_replacement() {
     let Ok(Message {
         reply: Reply::Bind(r),
         ..
-    }) = super::decode_within(&cut, &mut budget, &mut 0)
+    }) = super::decode_within(&cut, &mut budget, &mut 0, &mut Notes::default())
     else {
         panic!("a bind response");
     };

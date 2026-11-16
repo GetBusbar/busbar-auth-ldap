@@ -7,17 +7,16 @@
 //!
 //! Requests carry the encoding ldap3 writes: a SEARCH (never dereferencing aliases, no size or time
 //! limit, types and values), an UNBIND, and the StartTLS extended request. The simple BIND, which
-//! carries a password, combines public BER framing with an opaque credential through the chip.
+//! carries a password, is built into a block that is wiped when it drops ([`crate::secret::Secret`]).
 //! Replies decode fail-closed ([`crate::ber`]): a malformed message,
 //! an overrunning nested length or a message past the 16 MiB cap is an error, never a panic.
 
 use std::borrow::Cow;
 
-use busbar_contract::abi::sdk::chip::{CredentialPart, SealedValue};
-use busbar_contract::abi::sdk::cred::{Cred, Seal};
-
 use crate::ber::{self, BerError, Tlv};
 use crate::filter;
+use crate::notes::Notes;
+use crate::secret::Secret;
 pub(crate) use crate::Entry;
 
 /// The StartTLS extended operation's name (RFC 4511 §4.14.1).
@@ -83,36 +82,26 @@ fn begin_message(out: &mut Vec<u8>, id: i32) -> usize {
     at
 }
 
-/// An LDAPv3 simple BIND, with its password held only in sealed custody.
-/// The owner builds the public BER prefix; the chip appends the opaque credential
-/// and carries its secure-connection requirement into the completed message.
-pub(crate) fn simple_bind_into(out: &mut Vec<u8>, id: i32, dn: &str, password: &Cred) -> Seal {
-    // Every length is known before a byte is written, the password's included: the public prefix is
-    // written once, front to back, into the caller's buffer.
+/// An LDAPv3 simple BIND, built into a block that is wiped when it drops: the message carries the
+/// password, so it is held like one. Every length is known before a byte is written, so the block is
+/// reserved to exactly the message's size and written once, front to back (a regrowth would leave a
+/// copy of the password behind, unwiped).
+pub(crate) fn simple_bind(id: i32, dn: &str, password: &Secret) -> Secret {
     let head = |n: usize| ber::tlv_len(n) - n;
     let bind_public = ber::int_len(3) + ber::tlv_len(dn.len()) + head(password.len());
     let op_len = bind_public + password.len();
     let content_len = ber::int_len(i64::from(id)) + head(op_len) + op_len;
-    out.clear();
+    let mut message = Secret::empty();
+    let out = message.buffer();
+    out.reserve_exact(ber::tlv_len(content_len));
     ber::push_header(out, ber::SEQUENCE, content_len);
     ber::int(out, ber::INTEGER, i64::from(id));
     ber::push_header(out, 0x60, op_len); // BindRequest
     ber::int(out, ber::INTEGER, 3);
     ber::tlv(out, ber::OCTET_STRING, dn.as_bytes());
     ber::push_header(out, 0x80, password.len()); // authentication: simple [0]
-    let sealed = SealedValue::compose(&[
-        CredentialPart::Public(out),
-        CredentialPart::Credential(password),
-    ])
-    .field();
-    out.clear();
-    sealed
-}
-
-/// [`simple_bind_into`] into a buffer of its own (the tests' form).
-#[cfg(test)]
-pub(crate) fn simple_bind(id: i32, dn: &str, password: &Cred) -> Seal {
-    simple_bind_into(&mut Vec::new(), id, dn, password)
+    out.extend_from_slice(password.as_bytes());
+    message
 }
 
 /// A SEARCH under `base` at `scope` (`SCOPE_*`) for `filter`, asking for `attrs`, written into the
@@ -472,6 +461,7 @@ fn entry(
     content: &[u8],
     budget: &mut usize,
     warned: &mut u32,
+    notes: &mut Notes,
     wanted: &dyn Fn(&str) -> bool,
 ) -> Result<Entry, BerError> {
     let (dn, rest) = ber::expect(content, ber::OCTET_STRING, "an entry without its DN")?;
@@ -541,23 +531,21 @@ fn entry(
             }
         }
         if dropped > 0 && may_warn(warned) {
-            tracing::warn!(
-                module = "ldap",
-                reason = "not-utf8-values",
-                attribute = %shown(name),
-                dropped,
-                kept = held,
-                "ldap attribute values that are not UTF-8 were dropped"
+            notes.warn(
+                "not-utf8-values",
+                format_args!(
+                    "attribute {}: {dropped} values that are not UTF-8 were dropped (kept {held})",
+                    shown(name)
+                ),
             );
         }
         if skipped > 0 && may_warn(warned) {
-            tracing::warn!(
-                module = "ldap",
-                reason = "over-cap",
-                attribute = %shown(name),
-                kept = held,
-                skipped,
-                "ldap attribute values past the per-attribute cap were skipped"
+            notes.warn(
+                "over-cap",
+                format_args!(
+                    "attribute {}: {skipped} values past the per-attribute cap were skipped (kept {held})",
+                    shown(name)
+                ),
             );
         }
     }
@@ -590,6 +578,7 @@ pub fn decode_filtered(
     bytes: &[u8],
     budget: &mut usize,
     warned: &mut u32,
+    notes: &mut Notes,
     wanted: &dyn Fn(&str) -> bool,
 ) -> Result<Message, BerError> {
     let (content, rest) = ber::expect(bytes, ber::SEQUENCE, "a message that is not a SEQUENCE")?;
@@ -609,7 +598,7 @@ pub fn decode_filtered(
     let (op, _) = ber::read(rest)?;
     let reply = match op.tag {
         BIND_RESPONSE => Reply::Bind(ldap_result(op.content, budget)?),
-        SEARCH_RESULT_ENTRY => Reply::Entry(entry(op.content, budget, warned, wanted)?),
+        SEARCH_RESULT_ENTRY => Reply::Entry(entry(op.content, budget, warned, notes, wanted)?),
         SEARCH_RESULT_REFERENCE => Reply::Reference,
         SEARCH_RESULT_DONE => Reply::Done(ldap_result(op.content, budget)?),
         EXTENDED_RESPONSE => Reply::Extended(ldap_result(op.content, budget)?),
@@ -627,8 +616,9 @@ pub fn decode_within(
     bytes: &[u8],
     budget: &mut usize,
     warned: &mut u32,
+    notes: &mut Notes,
 ) -> Result<Message, BerError> {
-    decode_filtered(bytes, budget, warned, &|_| true)
+    decode_filtered(bytes, budget, warned, notes, &|_| true)
 }
 
 #[cfg(test)]

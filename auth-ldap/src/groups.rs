@@ -8,8 +8,8 @@
 //!
 //! ## Group DN → role normalization
 //!
-//! LDAP/AD groups are DNs: `CN=engineers,OU=Groups,DC=corp,DC=example`. A [`crate::Principal`]'s `roles`
-//! (wire `Identity.groups`) is a `Vec<String>` and `auth.role_bindings.<provider>` keys policy on those
+//! LDAP/AD groups are DNs: `CN=engineers,OU=Groups,DC=corp,DC=example`. An identity's `roles`
+//! (its ID_GROUP records) is a `Vec<String>` and `auth.role_bindings.<provider>` keys policy on those
 //! strings — so a DN "works" as a role verbatim. But it is a HOSTILE binding key: it has commas and
 //! `=` (awkward YAML keys), it is case-insensitive in LDAP but case-SENSITIVE as a `role_bindings`
 //! map key, and its OU path is deployment-specific. The engine offers no DN normalization, so the
@@ -25,14 +25,20 @@ use crate::RoleFrom;
 #[cfg(test)]
 pub fn roles_from_group_dns(group_dns: &[String], mode: RoleFrom) -> Vec<String> {
     let mut out = Vec::new();
-    roles_of(group_dns, mode, &mut out, &mut String::new());
+    roles_of(
+        group_dns,
+        mode,
+        &mut out,
+        &mut String::new(),
+        &mut crate::notes::Notes::default(),
+    );
     out
 }
 
 /// The most roles one call maps: one past the group cap, so the module still sees a truncation.
 const MAX_ROLES: usize = crate::MAX_GROUP_VALUES + 1;
 
-/// Map the raw group-membership DN values off the directory to [`crate::Principal`] role strings,
+/// Map the raw group-membership DN values off the directory to role strings,
 /// honoring [`RoleFrom`], de-duplicated and order-preserving, appended to the caller's `out` (the
 /// list the identity carries) with `scratch` the caller's text buffer for an unescaped CN. Generic
 /// over the string form: the module hands it the values borrowed from the directory's entry, so a
@@ -42,6 +48,7 @@ pub(crate) fn roles_of<S: AsRef<str>>(
     mode: RoleFrom,
     out: &mut Vec<String>,
     scratch: &mut String,
+    notes: &mut crate::notes::Notes,
 ) {
     out.reserve(group_dns.len().min(MAX_ROLES));
 
@@ -68,11 +75,9 @@ pub(crate) fn roles_of<S: AsRef<str>>(
     }
     dedup_keeping_first(out);
     if omitted > 0 {
-        tracing::warn!(
-            module = "ldap",
-            reason = "empty-group-role",
-            omitted,
-            "ldap group values map to an empty role and were omitted"
+        notes.warn(
+            "empty-group-role",
+            format_args!("{omitted} group values map to an empty role and were omitted"),
         );
     }
 }

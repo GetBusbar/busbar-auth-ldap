@@ -22,14 +22,12 @@ credential check, a group read off the bound user, and a group-DN → role
 mapping that hands busbar a `Principal` it can bind to virtual keys and
 roles.
 
-It is a `cdylib` exporting one busbar 1.6.0 plugin door
-(`busbar_plugin_door`, a `plugin_door!` over the auth kind's table,
-`abi::auth` v3, from
-[`busbar-contract`](https://github.com/GetBusbar/busbar/tree/main/crates/busbar-contract)),
-loaded in-process by busbar — `dlopen`'d, not spawned as a separate
-process — or linked into a busbar build as a compiled-in row through the
-same door. Its declares file
-(`auth-ldap/declares.json`) states only its network need (`tcp`).
+It is a `cdylib` exporting the one `busbar_plugin` symbol of a busbar 1.6.0 plugin (`export!`, over the
+auth kind's `Auth` trait and the `Open` trait of
+[`busbar-plugin-abi`](https://github.com/GetBusbar/busbar/tree/main/crates/busbar-plugin-abi)),
+loaded in-process by busbar, or linked into a busbar build as a compiled-in row through the same
+header. It declares `login` alone, with the credential form (`FB_LOGIN_CREDENTIAL`), and states its
+one endpoint through `check` (TRANSPORT-SECURITY-POLICY).
 
 It is a **separate plugin from `busbar-auth-oidc`**, and takes a
 different shape: OIDC uses a redirect and token exchange, while LDAP is
@@ -80,11 +78,11 @@ auth:
 | `role_from` | no | `cn` | How a group DN becomes a role string: `cn` takes the value of the first `CN=` RDN in the directory's own case (a value with no `CN=` RDN, an empty one, or one whose `\XX` escapes do not decode as UTF-8 is used whole, trimmed); `dn` uses the full DN, trimmed and lowercased. `role_bindings` keys must match that spelling exactly. |
 | `user_search_filter` | no | — | Enables search-then-bind. Must contain `{username}` in an assertion value and parse as a parenthesised RFC 4515 filter nested at most 32 levels deep (checked at boot); requires `bind_service_dn`. For example, use `(uid={username})`. |
 | `bind_service_dn` | no | — | Service-account DN used for the search-then-bind lookup. |
-| `bind_service_password` | no | — | Service-account password, a secret reference. Held by the SDK chip; see [Limitations](#limitations). |
-| `ca_cert_pem` | no | — | PEM of a private CA (an AD enterprise CA) the directory's certificate chains to. Trusted on top of the public roots for `ldaps://` and STARTTLS. A value that holds no certificate is refused at boot. |
+| `bind_service_password` | no | — | Service-account password, a secret reference (`{ env: LDAP_BIND_PASSWORD }`). Resolved through the secret Need per search-then-bind login and wiped when the login ends; see [Limitations](#limitations). |
+| `ca_cert_pem` | no | — | **Retired.** A value is refused (BUSBAR-3415): list the directory's CA in busbar's trust store (`advanced.tls.destinations`), which verifies every LDAPS and STARTTLS connection. |
 | `start_tls` | no | `false` | Use STARTTLS over an `ldap://` connection instead of implicit LDAPS. |
-| `allow_insecure_transport` | no | `false` | Override the plaintext-transport guard. See below. |
-| `timeout_secs` | no | `10` | Connect and operation timeout, in seconds. Must be at least 1 and at most 120. It bounds the dial and every directory operation; the TLS handshake of `ldaps://` and STARTTLS is bounded by the host connector's own limit. |
+| `allow_insecure_transport` | no | — | **1.5.5 only.** Dropped when the plugin opens (BUSBAR-3417): busbar decides transport security for every plugin. |
+| `timeout_secs` | no | — | **1.5.5 only.** Moved when the plugin opens to the instance's `limits.timeout_ms`: a deadline is core's. Must be at least 1 and at most 120 when present. |
 
 Unknown config fields are rejected (`deny_unknown_fields`) — a typo'd or
 stray key fails loudly at boot instead of being silently ignored.
@@ -97,13 +95,9 @@ that names no host is refused here rather than failing every login. A
 missing or non-UTF-8 resolved service password reads
 ``secrets: `bind_service_password` is not set`` / `is not UTF-8`.
 
-A plaintext `ldap://` URL pointing at a **non-loopback** host with no
-STARTTLS is rejected at config time: it would put the service-account
-password and every end-user password on the wire in the clear.
-`allow_insecure_transport: true` knowingly overrides that guard for a
-trusted, isolated segment. It is a no-op for `ldaps://`, for STARTTLS,
-and for a loopback host (`localhost`, `127.0.0.1` or `::1`; any other
-address counts as remote).
+Transport security is core's. `check` states the one endpoint the settings name: `ldaps://` is TLS_REQUIRED,
+`ldap://` with `start_tls: true` is TLS_INBAND, and plain `ldap://` is TLS_NONE, which core refuses unless the
+operator accepts it on the instance (the plugin has no loopback rule and no override of its own).
 
 ### Verdicts
 
@@ -135,14 +129,6 @@ dropped the same way, unlogged, and the login is unchanged.
 
 ### Limitations
 
-- **A private CA rides its own need.** The Statement declares two `tcp`
-  needs: one on the connector's own trust, and one whose `trust_from` is
-  `settings.ca_cert_pem`, which the connector adds to the public roots for
-  that need's connections. An instance with `ca_cert_pem` dials the
-  second; one without dials the first. The connector treats a
-  `trust_from` naming a `settings.` key as optional, so an instance
-  without `ca_cert_pem` declares its anchored need with no operator CA,
-  and never dials it.
 - **The service-account password is a secret reference.** The Statement
   names `bind_service_password` in its `secret_refs`, so the kernel
   resolves it into `OpenIn.secrets`. It must be a reference (for example
@@ -151,16 +137,11 @@ dropped the same way, unlogged, and the login is unchanged.
   `settings.bind_service_password` and never the value. busbar lifts the
   resolved key out of the settings before `open`, so the plugin refuses
   any `bind_service_password` it still finds in its settings the same way,
-  at `validate` and at boot. The plugin holds it, and
-  the submitted end-user password, as the SDK chip's credential
-  (`abi::sdk::cred::Cred`: no getter, no `Debug`, no `Display`, wiped on
-  drop). Every BIND combines this plugin's public BER framing with the
-  opaque password using the chip's generic sealed composition, and is
-  written to the host's stream without the plugin reading it; for an `ldaps://` URL or `start_tls` it goes out
-  only on a stream the host connector reports secured. Because the password is resolved
-  only at `open`, `validate` runs the settings-only checks: a
-  search-then-bind config with no literal password validates, and `open`
-  refuses it if no password resolves. A settings value of the wrong type is refused without
+  at `validate` and at boot. The plugin resolves it through the secret Need per search-then-bind login, and holds it, and
+  the submitted end-user password, in a block that is zeroed on drop (never printed, never cloned). Whether a
+  BIND may go out in clear is core's judgement of the connection the plugin asked for, never the plugin's
+  (TRANSPORT-SECURITY-POLICY). `check` runs the settings-only checks; `open` refuses a search-then-bind
+  config with no password setting. A settings value of the wrong type is refused without
   quoting it (it may be a secret in the wrong key); a missing or unknown
   key is named.
 - **Fail-closed differences from 1.5.5 (owner-signed, 2026-09-28).** A
@@ -218,21 +199,18 @@ dropped the same way, unlogged, and the login is unchanged.
 
 ## Differences from 1.5.5
 
-Search filters require their outer parentheses. A bare filter such as
-`uid={username}` is converted to `(uid={username})` by this plugin's migration
-door when `busbar --migrate-config` migrates a 1.5.5 configuration. It converts
-only valid historical bare items and leaves already-parenthesised filters
-unchanged. The runtime parser accepts the RFC 4515 form only.
+The plugin converts its own settings when it opens, on every load path (boot, reload, admin install), and
+hands the canonical settings and the core config its older settings held back through `Open::settled`:
 
-Existing service-password references are preserved. For a literal service
-password, the plugin asks the migration host to write the exact bytes to a
-private secret file and replace the setting with a file reference before
-printing or writing the migrated configuration. No inline-password reference
-or runtime fallback is added. Unrecognized filter or secret shapes remain
-unchanged with an actionable `TODO`; empty or control-containing passwords
-also require a directory credential update before boot. Migration report
-lines never include setting values or passwords, and migration opens no
-directory connection.
+- a bare filter such as `uid={username}` becomes `(uid={username})` (the runtime requires RFC 4515);
+- `timeout_secs` becomes the instance's `limits.timeout_ms`;
+- `allow_insecure_transport`, true or false, is dropped (BUSBAR-3417) and maps to nothing;
+- a literal `bind_service_password` stays in the answered settings and is named for lifting (CORE_CFG LIFT):
+  core writes it to a private secret file and the reference in its place.
+
+Unrecognized shapes are refused (R_CONFIG) with a line naming the field; empty or control-containing
+passwords are reported with a `TODO` and require a directory credential update. Report lines never include
+setting values or passwords, and conversion opens no directory connection.
 
 The credential form rejects passwords containing Unicode control characters
 (including NUL, tab, CR/LF and DEL) before capturing them or opening a directory
@@ -298,7 +276,7 @@ BUSBAR_SIGN_KEY=<signing key> busbar-plugin-pack pack \
 ```
 
 `--version` is the crates' version (`version` in `auth-ldap/Cargo.toml`,
-which the door's Statement states as `CARGO_PKG_VERSION`): pack with the
+which the plugin's header states as its version): pack with the
 same one.
 
 For local development without a signing key, `busbar-plugin-pack pack
@@ -308,63 +286,37 @@ busbar's configured `plugins.dir`.
 
 ## Tests
 
-`cargo test` runs the library crate's unit tests (`auth-ldap/src/tests/`)
-and the plugin crate's. Coverage includes config parsing and
-`deny_unknown_fields` (including `client_secret` being rejected),
-bind-DN templating and LDAP-injection rejection, RFC 4515 filter
-escaping, group-DN → role mapping (CN and DN forms, dedup, escaped
-commas), and the login guards for a missing or empty field. The door
-(`auth-ldap/src/door.rs`) is driven through busbar's real loader, linked
-and dropped in, by `auth-ldap-plugin/tests/conformance.rs`: `verify`
-refused (an undeclared op), the `begin_login` form, the `complete_login` verdicts, and the
-lifecycle's refusal texts.
-
-The live-bind happy path is integration-only: `auth-ldap-plugin/tests/e2e.rs`
-packs the real cdylib with the `busbar-plugin-pack` binary, drives a
-spawned busbar binary over real HTTP, and seeds a real OpenLDAP instance
-over plaintext LDAP with a dev-only `ldap3` client. A second live test
-drives the library module's codec (over the test's own stream) straight
-against that directory in both
-direct-bind and search-then-bind mode and checks the mapped role. A third
-puts the test kit's TLS front, whose CA no public store holds, in front of
-that directory as an `ldaps://` endpoint: busbar with `ca_cert_pem`
-naming that CA mints a key over it, and without it does not. Point
-`BUSBAR_TEST_LDAP_URL` at that directory to run them; with the variable
-unset they skip loudly, and under CI (`CI` set) they fail instead.
+`cargo test` runs the library crate's unit tests (`auth-ldap/src/tests/`) and the plugin crate's. The
+library tests cover config parsing and `deny_unknown_fields` (including `client_secret` being rejected),
+bind-DN templating and LDAP-injection rejection, RFC 4515 filter escaping, group-DN to role mapping, the
+bind logic over a fake directory, the conversation over a scripted stream (BIND, search, StartTLS, the
+fail-closed outage cases and the pooled bind identity of IF §6.1), and the settings conversion. The plugin
+crate runs the SDK's auth and `migrate` suites on the safe test host (`auth-ldap-plugin/tests/suite.rs`) and
+the R131 scan (`tests/abi_scan.rs`); no test holds `unsafe`.
 
 ## Design
 
 ### The login flow
 
 1. A user types a username and password on busbar's hosted login page.
-   The door's Statement declares a credential login kind, so the method
-   chooser renders a form rather than a redirect button, without having
-   to call `begin_login` first.
-2. `begin_login` answers the form, declaring two fields — `username`
-   (text) and `password` (password) — which the core renders and POSTs
-   back to `/auth/token`.
-3. `complete_login` reads those values back out of the submitted fields,
-   keyed by the field names the plugin declared; the password is held by the
-   credential chip, which seals the BIND message and wipes it after the write.
-4. The plugin asks the host connector for a stream on its selected declared
-   need (outbound, a raw `tcp` stream, egress class
-   `operator-infrastructure`), secured by the connector for `ldaps://` or
-   after the StartTLS extended operation for `start_tls`, and BINDs with
+   The plugin declares `FB_LOGIN_CREDENTIAL`, so the method chooser renders a form rather than a redirect
+   button; core owns the page.
+2. Core calls `login` (`LOGIN_CREDENTIAL`, step 3) with `L_USERNAME` and `L_PASSWORD`; the password is held in
+   a block that is zeroed on drop and wiped when the login ends.
+3. The plugin OPENs a connection to the directory (egress class `operator-infrastructure`), secured by the
+   host for `ldaps://` or after the StartTLS extended operation for `start_tls`, and BINDs with
    the user's DN and password over it. That bind *is* the credential
-   check — no token, no redirect. While the stream pends, `complete_login`
-   answers PENDING and resumes on the wake; nothing is sent twice.
-5. On a successful bind it reads the user's group memberships
+   check, no token, no redirect. A step the host answers later parks the chain and
+   resumes it where it stopped; nothing is sent twice.
+4. On a successful bind it reads the user's group memberships
    (`memberOf` by default) and answers the identity, subject
    `ldap:<the user entry's DN>` and groups set from the mapped
    group names. The DN is the one the directory returns for the bound
    entry (falling back to the DN bound as when the group read returns no
    entry), lowercased with every run of spaces collapsed to one, so two
-   spellings of one login (`John  Smith`, `john smith`) are one principal. A wrong credential answers a bad-credential verdict; a
-   directory that cannot answer (connect, TLS, timeout) answers an
-   outage. Every directory operation is bounded by `timeout_secs` on the
-   host's clock; a login the host lends no clock answers an outage
-   ("no host clock: refusing an untimed directory call") rather than
-   bind with no deadline.
+   spellings of one login (`John  Smith`, `john smith`) are one principal. A wrong credential is REFUSED BAD_CREDENTIAL; a
+   directory that cannot answer (connect, TLS, timeout) is FAILED, which core renders as an outage and may
+   retry. Every deadline is core's (`limits.timeout_ms`); the plugin has no timer.
 
 Because LDAP is a login method rather than a data-plane bearer verifier,
 its tail states the login family alone (`CAP_LOGIN`, as
@@ -378,18 +330,16 @@ OAuth client, so `LdapConfig` has no such field and
 ### Crates and codec
 
 This repo is a same-repo, 2-crate Cargo workspace, mirroring `auth-oidc`:
-`auth-ldap/` (the `busbar-auth-ldap` library — the real LDAP BIND,
-group-read and role-mapping logic, and its door, `compiled_in::door`) and
-`auth-ldap-plugin/` (the `busbar-auth-ldap-plugin` cdylib, which only
-exports that door with `export_door!`). A custom build links the
-library crate and registers `compiled_in::door` as a compiled-in row.
+`auth-ldap/` (the `busbar-auth-ldap` library: the real LDAP BIND, group-read and role-mapping logic, and its
+`PLUGIN` header) and `auth-ldap-plugin/` (the `busbar-auth-ldap-plugin` cdylib, which only exports that header
+with `export!`). A custom build links the library crate and registers `busbar_auth_ldap::PLUGIN` as a
+compiled-in row.
 
 LDAP work is done by the plugin's own sans-IO codec (`ber.rs`,
 `filter.rs`, `codec.rs`: the requests 1.5.5's `ldap3` client wrote, byte
 for byte, and the replies read fail-closed; the BIND, which carries a
-password, is the SDK chip's sealed message, held to the same bytes), driven over the host's stream
-by `conversation.rs`. No call blocks, so the Statement states no `blocks`
-mark, and the plugin carries no LDAP client, socket or TLS crate.
+password, is built into a zeroed-on-drop block, held to the same bytes), driven over the host's connection
+Steps by `conversation.rs`. The plugin carries no LDAP client, socket or TLS crate.
 
 Two directory shapes are supported:
 
