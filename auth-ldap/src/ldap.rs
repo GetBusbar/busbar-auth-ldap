@@ -10,7 +10,7 @@
 //! the session and the login state. What the plugin owns: the LDAP bytes ([`crate::codec`]), the bind and the
 //! group read ([`crate::LdapModule`]) and the bind identity of each pooled connection (IF §6.1, round 19).
 
-use std::collections::VecDeque;
+use std::collections::BTreeMap;
 use std::sync::{Mutex, PoisonError};
 
 use busbar_plugin_abi::auth::{self, tag as auth_tag};
@@ -39,28 +39,71 @@ const POOL_ENTRIES: usize = 64;
 /// rules (a)-(e)). A pooled connection is held by one chain at a time, so a login takes its entry out on OPEN and
 /// puts it back just before CLOSE(REUSABLE).
 #[derive(Default)]
-struct Pool(VecDeque<(u64, String)>);
+struct Pool {
+    entries: BTreeMap<u64, PoolEntry>,
+    oldest: Option<u64>,
+    newest: Option<u64>,
+}
+
+struct PoolEntry {
+    dn: String,
+    previous: Option<u64>,
+    next: Option<u64>,
+}
 
 impl Pool {
     /// Takes the identity kept for connection `id`, if the plugin holds one.
     fn take(&mut self, id: u64) -> Option<String> {
-        let at = self.0.iter().position(|(held, _)| *held == id)?;
-        self.0.remove(at).map(|(_, dn)| dn)
+        let entry = self.entries.remove(&id)?;
+        if let Some(previous) = entry.previous {
+            if let Some(held) = self.entries.get_mut(&previous) {
+                held.next = entry.next;
+            }
+        } else {
+            self.oldest = entry.next;
+        }
+        if let Some(next) = entry.next {
+            if let Some(held) = self.entries.get_mut(&next) {
+                held.previous = entry.previous;
+            }
+        } else {
+            self.newest = entry.previous;
+        }
+        Some(entry.dn)
     }
 
     /// Keeps `dn` as connection `id`'s bind identity, dropping the oldest entry at the bound.
     fn put(&mut self, id: u64, dn: String) {
         self.take(id);
-        if self.0.len() >= POOL_ENTRIES {
-            self.0.pop_front();
+        if self.entries.len() >= POOL_ENTRIES {
+            if let Some(oldest) = self.oldest {
+                self.take(oldest);
+            }
         }
-        self.0.push_back((id, dn));
+        if let Some(newest) = self.newest {
+            if let Some(held) = self.entries.get_mut(&newest) {
+                held.next = Some(id);
+            }
+        } else {
+            self.oldest = Some(id);
+        }
+        self.entries.insert(
+            id,
+            PoolEntry {
+                dn,
+                previous: self.newest,
+                next: None,
+            },
+        );
+        self.newest = Some(id);
     }
 }
 
 /// One LDAP directory as an auth instance.
 pub struct Ldap {
     module: LdapModule,
+    /// Immutable directory dial target, encoded once when the instance opens.
+    target: String,
     /// What `Open::settled` answers when the settings handed in were an older shape.
     settled: migrate::Settled,
     pool: Mutex<Pool>,
@@ -184,8 +227,6 @@ impl Ldap {
         let cfg = self.module.config();
         let url = conversation::read_url(&cfg.url, cfg.start_tls)
             .map_err(|why| Fail::failed_because(failed::F_INTERNAL, why))?;
-        let mut target = String::new();
-        url.write_target(&mut target);
         let search = cfg.user_search_filter.is_some();
         let service = if search && submitted.password.is_some() {
             self.service_secret().await?
@@ -208,7 +249,7 @@ impl Ldap {
                 cert: None,
             },
         };
-        let opened = need::open(&target, tls, egress::OPERATOR_INFRASTRUCTURE).await;
+        let opened = need::open(&self.target, tls, egress::OPERATOR_INFRASTRUCTURE).await;
         let opened = match opened {
             Ok(opened) => opened,
             Err(e) => {
@@ -290,8 +331,15 @@ impl Open for Ldap {
             h.log(level::WARN, line);
         }
         let module = LdapModule::new(cfg).map_err(config_refusal)?;
+        let cfg = module.config();
+        let url = conversation::read_url(&cfg.url, cfg.start_tls).map_err(|why| {
+            config_refusal(crate::error_text(&format_args!("settings.url: {why}")))
+        })?;
+        let mut target = String::new();
+        url.write_target(&mut target);
         Ok(Self {
             module,
+            target,
             settled,
             pool: Mutex::default(),
         })
