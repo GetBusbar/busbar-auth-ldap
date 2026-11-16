@@ -58,8 +58,8 @@ stable_sort_primitive = "deny"
 cloned_instead_of_copied = "deny"
 
 [workspace.dependencies]
-busbar-plugin-abi = { git = "https://github.com/GetBusbar/busbar", rev = "6cfc67635513b6eac44c92e254b53a5ef3f3b91f" }
-busbar-plugin-test = { git = "https://github.com/GetBusbar/busbar", rev = "6cfc67635513b6eac44c92e254b53a5ef3f3b91f" }
+busbar-plugin-abi = { git = "https://github.com/GetBusbar/busbar", rev = "5781ab52ba6f35e913944d202cd23adb81cb3b6a" }
+busbar-plugin-test = { git = "https://github.com/GetBusbar/busbar", rev = "5781ab52ba6f35e913944d202cd23adb81cb3b6a" }
 # busbar's root [workspace.dependencies], third-party rows, at 767e236d8b98e04805366b11dac31446d7723dba
 arc-swap = "1"
 async-trait = "0.1"
