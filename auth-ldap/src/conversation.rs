@@ -1,50 +1,42 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! One login's conversation with the directory, resumable: the codec's bytes ([`crate::codec`])
-//! over a byte stream someone else owns ([`Wire`]: in the plugin, the host connector's raw stream
-//! on the declared need; the plugin opens no socket, dials, binds or does TLS).
+//! One login's conversation with the directory: the codec's bytes ([`crate::codec`]) over a byte
+//! stream someone else owns ([`Stream`]: in the plugin, one host connection on the Need steps; the plugin
+//! opens no socket, dials, binds or does TLS). The logic is plain async code: each directory operation writes
+//! its request, then reads messages until its answer, awaiting the host's steps as it goes. There is no replay
+//! machinery: a step the host answers later parks the chain and resumes it where it stopped (IF §6.4).
 //!
-//! A wire service may answer PENDING. The module's bind/search logic ([`crate::LdapModule`]) then
-//! stops, the op answers PENDING, and on the wake the logic runs again from the top. The
-//! [`Conversation`] makes that replay cheap and exact: every directory operation that completed
-//! answers its kept result without touching the wire, and the one in progress resumes where it
-//! stopped (the request half sent, the reply half read). Nothing is ever sent twice.
+//! The connection: `ldap://` is a plain stream; `ldaps://` is secured by the host from the first byte;
+//! `ldap://` with `start_tls` is opened for an in-band upgrade (TLS_INBAND), the StartTLS extended request is
+//! sent in the clear, its answer read, then the host is asked to secure the stream (the one STARTTLS step).
+//! Deadlines are core's (`limits.timeout_ms`, the chain deadline): the plugin has no timer.
 //!
-//! The connection: `ldap://` is a plain stream; `ldaps://` asks the connector for connection
-//! security before the first byte; `ldap://` with `start_tls` sends the StartTLS extended request
-//! in the clear, reads its answer, then asks the connector to secure the stream
-//! (`upgrade_secure`, the connector's ONE generic mid-stream service).
+//! Pooled connections (IF §6.1, round 19): `Over` remembers whom the session is bound as. A reused
+//! connection the plugin holds the entry for, left bound as the service account, skips the service
+//! bind; a connection left bound as a user is never handed back (it is closed non-reusable).
 
 use std::fmt::{self, Write as _};
-use std::task::Poll;
-
-use busbar_contract::abi::sdk::cred::{Cred, SealedWrite};
+use std::future::Future;
 
 use crate::ber;
 use crate::codec::{self, Message, Reply};
-use crate::{DirEntry, Found, Io, LdapBackend, LoginPlan, SearchScope};
+use crate::notes::Notes;
+use crate::secret::Secret;
+use crate::{DirEntry, Found, Io, LdapBackend, SearchScope};
 
-/// THE BYTE STREAM a conversation runs over. Every call answers [`Poll::Pending`] when it cannot
-/// finish yet (the caller answers PENDING and is called again on its wake, making the same call
-/// with the same buffer), or its result; an error is the stream's own text.
-pub trait Wire {
-    /// Open the stream to `target` (`host:port`).
-    fn establish(&mut self, target: &str) -> Poll<Result<(), String>>;
-    /// Secure the open stream (TLS, owned by whoever owns the stream).
-    fn secure(&mut self) -> Poll<Result<(), String>>;
-    /// Write `bytes`: how many were taken.
-    fn write(&mut self, bytes: &[u8]) -> Poll<Result<usize, String>>;
-    /// Read into `buf`: how many bytes arrived; `0` = the far end closed.
-    fn read(&mut self, buf: &mut [u8]) -> Poll<Result<usize, String>>;
-    /// Write the chip's whole message `w` (a BIND, its password sealed): `Ready(Ok(()))` once all
-    /// of it is taken.
-    fn write_sealed(&mut self, w: &mut SealedWrite) -> Poll<Result<(), String>>;
-    /// The stream owner's monotonic clock now, when it offers one: read between the messages of
-    /// one entry of the op, so a directory that answers Ready without end meets its deadline.
-    fn now_ns(&mut self) -> Option<u64> {
-        None
-    }
+/// THE BYTE STREAM a conversation runs over: one host connection (or, in the tests, a script).
+pub(crate) trait Stream: Send {
+    /// Writes all of `bytes`.
+    fn write(&mut self, bytes: &[u8]) -> impl Future<Output = Result<(), Io>> + Send;
+    /// Appends what arrives (at most `max` bytes) to `buf`. `Ok(true)` = the far end closed.
+    fn read(
+        &mut self,
+        buf: &mut Vec<u8>,
+        max: u32,
+    ) -> impl Future<Output = Result<bool, Io>> + Send;
+    /// Secures the open stream (the host upgrades it to verified TLS).
+    fn secure(&mut self) -> impl Future<Output = Result<(), Io>> + Send;
 }
 
 /// How the connection is secured.
@@ -73,7 +65,7 @@ pub(crate) struct Url<'a> {
 impl Url<'_> {
     /// Write the stream's target into `out` (cleared first): `host:port`, `[v6]:port` for an IPv6
     /// literal.
-    fn write_target(&self, out: &mut String) {
+    pub(crate) fn write_target(&self, out: &mut String) {
         out.clear();
         // Writing into a String cannot fail.
         let _ = if self.host.contains(':') {
@@ -175,108 +167,13 @@ impl Endpoint {
 
 pub(crate) use crate::error_text;
 
-/// A directory operation that completed: what it answered.
-#[derive(Debug, Clone)]
-enum Kept {
-    Connected,
-    Bound(u32),
-    /// A search's entries, shared with the answer handed to the module: a replay hands out the
-    /// same entries again without copying them.
-    Found(Found),
-    /// A search the directory answered with a non-zero result: its code and text.
-    Refused(u32, String),
-    Unbound,
-}
-
-/// Where the operation in progress stands.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Stage {
-    /// Opening the stream.
-    Establish,
-    /// Sending the StartTLS request.
-    SendStartTls,
-    /// Reading its answer.
-    ReadStartTls,
-    /// Securing the stream.
-    Secure,
-    /// Sending the request.
-    Send,
-    /// Reading the reply.
-    Read,
-}
-
-/// The operation in progress: its stage, its request bytes and how many went, its message id,
-/// and the entries a search has read so far. A BIND's request is the chip's sealed message, which
-/// the plugin never reads; every other request's bytes are public.
-struct Doing {
-    stage: Stage,
-    out: Vec<u8>,
-    sealed: Option<SealedWrite>,
-    sent: usize,
-    id: i32,
-    entries: Vec<DirEntry>,
-    /// How many messages this operation has read ([`MAX_MESSAGES`]).
-    received: u32,
-    /// How many search references this operation skipped.
-    references: u32,
-    /// How many bytes this operation's messages took ([`OP_BYTES_CAP`]).
-    read_bytes: usize,
-    /// What remains of this operation's decode budget ([`codec::DECODE_BUDGET`]).
-    budget: usize,
-    /// How many value warn lines this operation's replies logged ([`codec::MAX_VALUE_WARNS`]).
-    warned: u32,
-}
-
-impl Doing {
-    /// An operation beginning at `stage` with message id `id`: nothing sent or read yet, its whole
-    /// decode budget left.
-    fn new(stage: Stage, id: i32) -> Self {
-        Self {
-            stage,
-            out: Vec::new(),
-            sealed: None,
-            sent: 0,
-            id,
-            entries: Vec::new(),
-            received: 0,
-            references: 0,
-            read_bytes: 0,
-            budget: codec::DECODE_BUDGET,
-            warned: 0,
-        }
-    }
-}
-
-impl fmt::Debug for Doing {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Doing")
-            .field("stage", &self.stage)
-            .field("out_len", &self.out.len())
-            .field("sealed_len", &self.sealed.as_ref().map(SealedWrite::len))
-            .field("sent", &self.sent)
-            .field("id", &self.id)
-            .field("entries", &self.entries)
-            .field("received", &self.received)
-            .field("references", &self.references)
-            .field("read_bytes", &self.read_bytes)
-            .field("budget", &self.budget)
-            .field("warned", &self.warned)
-            .finish()
-    }
-}
-
-/// What an operation that passed its deadline answers, after its operation's prefix (`bind: `,
-/// ...): the words for an operation timeout, as ldap3's `LdapError::Timeout` (whose `Elapsed`
-/// reads "deadline has elapsed").
-pub const TIMEOUT: &str = "timeout: deadline has elapsed";
-
 /// How many entries of one search are kept: the module reads the first entry and needs to know
 /// only whether a second exists. Later entries are read and dropped.
 const MAX_ENTRIES_KEPT: usize = 2;
 
-/// The most messages one operation reads. Its deadline is checked between entries of the op, so a
-/// directory that answers Ready forever (entries, or messages for another id) is cut off here. A
-/// group read answers one entry and a user search is refused past one; 1024 is far above any.
+/// The most messages one operation reads. A directory that answers without end (entries, or messages for
+/// another id) is cut off here. A group read answers one entry and a user search is refused past one; 1024 is
+/// far above any.
 const MAX_MESSAGES: u32 = 1024;
 
 /// The most bytes one operation reads from the directory in all, however many messages carry them:
@@ -284,51 +181,117 @@ const MAX_MESSAGES: u32 = 1024;
 const OP_BYTES_CAP: usize = 16 * 1024 * 1024;
 
 /// How much one read asks for.
-const READ_CHUNK: usize = 16 * 1024;
+const READ_CHUNK: u32 = 16 * 1024;
 
-/// ONE LOGIN'S CONVERSATION, kept across its op's PENDING answers (parked on the op's ticket): the
-/// results of the operations that completed, the one in progress, the bytes read and not yet
-/// consumed, and the read buffer (a pending read fills it, so it stays put).
-#[derive(Debug)]
-pub struct Conversation {
-    kept: Vec<Kept>,
-    /// The login's prologue, built at its first wake ([`LoginPlan`]).
-    plan: Option<LoginPlan>,
-    doing: Option<Doing>,
-    inbound: Vec<u8>,
-    buf: Vec<u8>,
-    /// The `host:port` the stream dials, written here by each connect that runs.
-    target: String,
-    next_id: i32,
-    deadline_ns: Option<u64>,
+/// Whom the directory session on this connection is bound as, as far as this plugin knows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Bound {
+    /// Not known (a fresh connection, or one reused whose entry the plugin no longer holds), or bound as a
+    /// user, or a bind failed: the next bind must be made and the connection is never handed back.
+    Unknown,
+    /// Bound as the service account whose DN this is.
+    Service(String),
 }
 
-impl Default for Conversation {
-    fn default() -> Self {
-        Self::new()
+/// What one operation in progress has used.
+#[derive(Debug, Default)]
+struct Op {
+    id: i32,
+    budget: usize,
+    warned: u32,
+    received: u32,
+    read_bytes: usize,
+    entries: Vec<DirEntry>,
+    references: u64,
+}
+
+impl Op {
+    fn new(id: i32) -> Self {
+        Self {
+            id,
+            budget: codec::DECODE_BUDGET,
+            ..Self::default()
+        }
     }
 }
 
-impl Conversation {
-    /// A conversation that has not begun.
-    #[must_use]
-    pub fn new() -> Self {
+/// The module's [`LdapBackend`] over a [`Stream`]: one login, one connection.
+pub(crate) struct Over<S: Stream> {
+    stream: S,
+    security: Security,
+    /// The connection is already upgraded (a pooled in-band connection that kept its TLS).
+    secured: bool,
+    inbound: Vec<u8>,
+    next_id: i32,
+    bound: Bound,
+    notes: Notes,
+    /// A step of the stream failed: the connection is never handed back.
+    broken: bool,
+}
+
+impl<S: Stream> Over<S> {
+    /// The backend over `stream`, opened as `security` says. `secured`: the open already answered TLS_DONE (no
+    /// StartTLS to run). `bound` is what the plugin held for this pooled connection.
+    pub(crate) fn new(stream: S, security: Security, secured: bool, bound: Bound) -> Self {
         Self {
-            kept: Vec::new(),
-            plan: None,
-            doing: None,
+            stream,
+            security,
+            secured,
             inbound: Vec::new(),
-            buf: vec![0; READ_CHUNK],
-            target: String::new(),
             next_id: 0,
-            deadline_ns: None,
+            bound,
+            notes: Notes::default(),
+            broken: false,
         }
     }
 
-    /// The instant (the caller's monotonic clock) the operation in progress gives up, once set.
-    #[must_use]
-    pub const fn deadline_ns(&self) -> Option<u64> {
-        self.deadline_ns
+    /// Whom the session is bound as now.
+    pub(crate) fn bound(&self) -> &Bound {
+        &self.bound
+    }
+
+    /// The connection ended bound as the service account, healthy: it may be handed back (CLOSE reusable).
+    pub(crate) fn reusable(&self) -> bool {
+        !self.broken && matches!(self.bound, Bound::Service(_))
+    }
+
+    /// The lines the login produced.
+    pub(crate) fn notes_mut(&mut self) -> &mut Notes {
+        &mut self.notes
+    }
+
+    /// The lines the login produced, taken.
+    pub(crate) fn take_notes(&mut self) -> Notes {
+        std::mem::take(&mut self.notes)
+    }
+
+    /// Gives the stream back (the caller closes it).
+    pub(crate) fn into_stream(self) -> S {
+        self.stream
+    }
+
+    /// Writes `bytes`; a failure breaks the connection.
+    async fn put(&mut self, bytes: &[u8]) -> Result<(), Io> {
+        self.stream
+            .write(bytes)
+            .await
+            .inspect_err(|_| self.broken = true)
+    }
+
+    /// Reads what arrives into the inbound buffer; a failure breaks the connection.
+    async fn pull(&mut self) -> Result<bool, Io> {
+        self.stream
+            .read(&mut self.inbound, READ_CHUNK)
+            .await
+            .inspect_err(|_| self.broken = true)
+    }
+
+    /// A reply of the wrong kind: the stream is out of step, so the connection is never handed back.
+    fn malformed<T>(&mut self, what: &str) -> Result<T, Io> {
+        self.broken = true;
+        Err(Io::Failed(error_text(&format_args!(
+            "malformed reply: {what}"
+        ))))
     }
 
     fn next_id(&mut self) -> i32 {
@@ -339,250 +302,75 @@ impl Conversation {
         };
         self.next_id
     }
-}
 
-/// The module's [`LdapBackend`] over a [`Wire`], for one entry of the op: operations the
-/// conversation kept answer at once; the one in progress drives the wire.
-pub(crate) struct Over<'a, W: Wire> {
-    conv: &'a mut Conversation,
-    wire: &'a mut W,
-    /// The directory URL, read ([`read_url`]) only by a connect that runs (a replayed entry
-    /// whose connect is kept never parses it).
-    url: &'a str,
-    start_tls: bool,
-    op: usize,
-    now_ns: Option<u64>,
-    timeout_secs: u64,
-}
-
-impl<'a, W: Wire> Over<'a, W> {
-    /// The backend for one entry: `url`/`start_tls` name the directory; `now_ns` is the caller's
-    /// clock (`None` = none) and each operation may wait `timeout_secs` from its own start.
-    pub(crate) fn new(
-        conv: &'a mut Conversation,
-        wire: &'a mut W,
-        url: &'a str,
-        start_tls: bool,
-        now_ns: Option<u64>,
-        timeout_secs: u64,
-    ) -> Self {
-        Self {
-            conv,
-            wire,
-            url,
-            start_tls,
-            op: 0,
-            now_ns,
-            timeout_secs,
-        }
-    }
-
-    /// The kept answer of the next operation, or `None` when it is the one to run.
-    fn kept(&mut self) -> Option<Kept> {
-        let k = self.conv.kept.get(self.op).cloned();
-        self.op += 1;
-        k
-    }
-
-    fn keep(&mut self, k: Kept) {
-        self.conv.kept.push(k);
-        self.conv.doing = None;
-    }
-
-    /// End the operation in progress with `e`.
-    fn fail<T>(&mut self, e: &(impl fmt::Display + ?Sized)) -> Result<T, Io> {
-        self.conv.doing = None;
-        Err(Io::Failed(error_text(e)))
-    }
-
-    /// The operation in progress, begun as `start` when none is, its deadline then set
-    /// `timeout_secs` from now. A resumed operation already past its deadline ends here with
-    /// [`TIMEOUT`] (the operation is dropped).
-    fn doing(&mut self, start: impl FnOnce(&mut Conversation) -> Doing) -> Result<(), Io> {
-        let wait = self.timeout_secs.saturating_mul(crate::NS_PER_SEC);
-        if self.conv.doing.is_none() {
-            let mut d = start(&mut *self.conv);
-            d.read_bytes = self.conv.inbound.len();
-            self.conv.doing = Some(d);
-            // The operation's own start: the stream owner's clock now, else the entry's reading.
-            let began = self.wire.now_ns().or(self.now_ns);
-            self.conv.deadline_ns = began.map(|n| n.saturating_add(wait));
-        } else if let Some(now) = self.now_ns {
-            let deadline = *self
-                .conv
-                .deadline_ns
-                .get_or_insert_with(|| now.saturating_add(wait));
-            if now >= deadline {
-                return self.fail(TIMEOUT);
-            }
-        }
-        Ok(())
-    }
-
-    fn stage(&self) -> Stage {
-        self.conv.doing.as_ref().map_or(Stage::Send, |d| d.stage)
-    }
-
-    fn set_stage(&mut self, s: Stage) {
-        if let Some(d) = self.conv.doing.as_mut() {
-            d.stage = s;
-            if matches!(s, Stage::Read | Stage::ReadStartTls) {
-                d.sealed = None;
-            }
-        }
-    }
-
-    /// Send what is left of the request.
-    fn send(&mut self) -> Result<(), Io> {
+    /// The next whole message off the stream. One operation reads at most [`OP_BYTES_CAP`] and decodes
+    /// within its budget. An entry keeps only the attributes `wanted` names.
+    async fn receive_wanted(
+        &mut self,
+        op: &mut Op,
+        wanted: &(dyn Fn(&str) -> bool + Sync),
+    ) -> Result<Message, Io> {
         loop {
-            let Some(d) = self.conv.doing.as_mut() else {
-                return Ok(());
-            };
-            if let Some(w) = d.sealed.as_mut() {
-                return match self.wire.write_sealed(w) {
-                    Poll::Pending => Err(Io::Pending),
-                    Poll::Ready(Err(e)) => self.fail(&e),
-                    Poll::Ready(Ok(())) => Ok(()),
-                };
-            }
-            if d.sent >= d.out.len() {
-                return Ok(());
-            }
-            let n = match self.wire.write(&d.out[d.sent..]) {
-                Poll::Pending => return Err(Io::Pending),
-                Poll::Ready(Err(e)) => return self.fail(&e),
-                Poll::Ready(Ok(0)) => return self.fail("the directory took no bytes"),
-                Poll::Ready(Ok(n)) => n,
-            };
-            if let Some(d) = self.conv.doing.as_mut() {
-                d.sent += n;
-            }
-        }
-    }
-
-    /// Whether the operation in progress is past its deadline, on the stream owner's clock now
-    /// ([`Wire::now_ns`]) or, with none, the clock this entry began on.
-    fn expired(&mut self) -> bool {
-        let Some(deadline) = self.conv.deadline_ns else {
-            return false;
-        };
-        self.wire
-            .now_ns()
-            .or(self.now_ns)
-            .is_some_and(|now| now >= deadline)
-    }
-
-    /// The next whole message off the stream. The deadline is checked before every read and every
-    /// message, so a directory that answers Ready without end still meets it; one operation reads
-    /// at most [`OP_BYTES_CAP`] and decodes within its budget. An entry keeps only the attributes
-    /// `wanted` names.
-    fn receive_wanted(&mut self, wanted: &dyn Fn(&str) -> bool) -> Result<Message, Io> {
-        loop {
-            if self.expired() {
-                return self.fail(TIMEOUT);
-            }
-            match ber::frame(&self.conv.inbound) {
-                Err(e) => return self.fail(&e),
+            match ber::frame(&self.inbound) {
+                Err(e) => return Err(Io::Failed(error_text(&e))),
                 Ok(Some(n)) => {
-                    let (mut budget, mut warned) = self
-                        .conv
-                        .doing
-                        .as_ref()
-                        .map_or((codec::DECODE_BUDGET, 0), |d| (d.budget, d.warned));
                     let msg = codec::decode_filtered(
-                        &self.conv.inbound[..n],
-                        &mut budget,
-                        &mut warned,
+                        &self.inbound[..n],
+                        &mut op.budget,
+                        &mut op.warned,
+                        &mut self.notes,
                         wanted,
                     );
-                    if let Some(d) = self.conv.doing.as_mut() {
-                        d.budget = budget;
-                        d.warned = warned;
-                    }
-                    self.conv.inbound.drain(..n);
-                    return match msg {
-                        Ok(m) => Ok(m),
-                        Err(e) => self.fail(&e),
-                    };
+                    self.inbound.drain(..n);
+                    return msg.map_err(|e| Io::Failed(error_text(&e)));
                 }
                 Ok(None) => {}
             }
-            match self.wire.read(&mut self.conv.buf) {
-                Poll::Pending => return Err(Io::Pending),
-                Poll::Ready(Err(e)) => return self.fail(&e),
-                Poll::Ready(Ok(0)) => return self.fail("the directory closed the connection"),
-                Poll::Ready(Ok(n)) => {
-                    let n = n.min(self.conv.buf.len());
-                    let over = self.conv.doing.as_mut().is_some_and(|d| {
-                        d.read_bytes = d.read_bytes.saturating_add(n);
-                        d.read_bytes > OP_BYTES_CAP
-                    });
-                    if over {
-                        return self.fail(&format_args!(
-                            "the directory sent more than {} MiB for one operation",
-                            OP_BYTES_CAP / (1024 * 1024)
-                        ));
-                    }
-                    let (inbound, buf) = (&mut self.conv.inbound, &self.conv.buf);
-                    inbound.extend_from_slice(&buf[..n]);
-                }
+            let before = self.inbound.len();
+            let eof = self.pull().await?;
+            let got = self.inbound.len().saturating_sub(before);
+            if eof && got == 0 {
+                return Err(Io::Failed("the directory closed the connection".into()));
+            }
+            op.read_bytes = op.read_bytes.saturating_add(got);
+            if op.read_bytes > OP_BYTES_CAP {
+                return Err(Io::Failed(error_text(&format_args!(
+                    "the directory sent more than {} MiB for one operation",
+                    OP_BYTES_CAP / (1024 * 1024)
+                ))));
             }
         }
     }
 
-    /// [`Self::receive_wanted`] keeping every attribute.
-    #[cfg(test)]
-    fn receive(&mut self) -> Result<Message, Io> {
-        self.receive_wanted(&any_attribute)
-    }
-
-    /// The next message for the operation in progress: an unsolicited notice (id 0) ends it, a
-    /// message for another id is skipped. An entry keeps only the attributes `wanted` names.
-    fn reply(&mut self, wanted: &dyn Fn(&str) -> bool) -> Result<Reply, Io> {
-        let want = self.conv.doing.as_ref().map_or(0, |d| d.id);
+    /// The next message for the operation in progress: an unsolicited notice (id 0) ends it, a message for
+    /// another id is skipped. An entry keeps only the attributes `wanted` names.
+    async fn reply(
+        &mut self,
+        op: &mut Op,
+        wanted: &(dyn Fn(&str) -> bool + Sync),
+    ) -> Result<Reply, Io> {
         loop {
-            let m = self.receive_wanted(wanted)?;
-            let read = self.conv.doing.as_mut().map_or(0, |d| {
-                d.received += 1;
-                d.received
-            });
-            if read > MAX_MESSAGES {
-                return self.fail(&format_args!(
+            let m = self
+                .receive_wanted(op, wanted)
+                .await
+                .inspect_err(|_| self.broken = true)?;
+            op.received += 1;
+            if op.received > MAX_MESSAGES {
+                return Err(Io::Failed(error_text(&format_args!(
                     "the directory sent more than {MAX_MESSAGES} messages for one operation"
-                ));
+                ))));
             }
-            if m.id == want {
+            if m.id == op.id {
                 return Ok(m.reply);
             }
             if m.id == 0 {
-                return match m.reply {
+                return Err(Io::Failed(match m.reply {
                     Reply::Extended(r) => {
-                        self.fail(&format_args!("the directory ended the session: {r}"))
+                        error_text(&format_args!("the directory ended the session: {r}"))
                     }
-                    _ => self.fail("the directory ended the session: an unsolicited notification"),
-                };
+                    _ => "the directory ended the session: an unsolicited notification".into(),
+                }));
             }
-        }
-    }
-
-    /// Begin a request operation whose bytes `build` makes from its message id; a refusal from
-    /// `build` (a filter that does not encode) fails the operation with its words.
-    fn request(
-        &mut self,
-        build: impl FnOnce(i32, &mut Vec<u8>) -> Result<(), String>,
-    ) -> Result<(), Io> {
-        let mut refused = None;
-        self.doing(|c| {
-            let id = c.next_id();
-            let mut d = Doing::new(Stage::Send, id);
-            if let Err(e) = build(id, &mut d.out) {
-                refused = Some(e);
-            }
-            d
-        })?;
-        match refused {
-            Some(e) => self.fail(&e),
-            None => Ok(()),
         }
     }
 }
@@ -602,197 +390,146 @@ fn any_attribute(_: &str) -> bool {
     true
 }
 
-fn wired<T>(p: Poll<Result<T, String>>) -> Result<T, Option<String>> {
-    match p {
-        Poll::Pending => Err(None),
-        Poll::Ready(Ok(v)) => Ok(v),
-        Poll::Ready(Err(e)) => Err(Some(e)),
-    }
-}
-
-impl<W: Wire> LdapBackend for Over<'_, W> {
-    fn connect(&mut self) -> Result<(), Io> {
-        if self.kept().is_some() {
+impl<S: Stream> LdapBackend for Over<S> {
+    async fn connect(&mut self) -> Result<(), Io> {
+        if self.security != Security::StartTls || self.secured {
             return Ok(());
         }
-        let url = read_url(self.url, self.start_tls).map_err(|e| Io::Failed(error_text(e)))?;
-        self.doing(|_| Doing::new(Stage::Establish, 0))?;
-        url.write_target(&mut self.conv.target);
-        loop {
-            match self.stage() {
-                Stage::Establish => match wired(self.wire.establish(&self.conv.target)) {
-                    Err(None) => return Err(Io::Pending),
-                    Err(Some(e)) => return self.fail(&e),
-                    Ok(()) => match url.security {
-                        Security::Plain => break,
-                        Security::Implicit => self.set_stage(Stage::Secure),
-                        Security::StartTls => {
-                            let id = self.conv.next_id();
-                            if let Some(d) = self.conv.doing.as_mut() {
-                                d.id = id;
-                                codec::start_tls_into(&mut d.out, id);
-                                d.stage = Stage::SendStartTls;
-                            }
-                        }
-                    },
-                },
-                Stage::SendStartTls => {
-                    self.send()?;
-                    self.set_stage(Stage::ReadStartTls);
-                }
-                Stage::ReadStartTls => match self.reply(&any_attribute)? {
-                    Reply::Extended(r) if r.rc == 0 => {
-                        if !self.conv.inbound.is_empty() {
-                            return self.fail(
-                                "the directory sent data after the StartTLS response, before TLS",
-                            );
-                        }
-                        self.set_stage(Stage::Secure);
-                    }
-                    Reply::Extended(r) => return self.fail(&r),
-                    _ => return self.fail("malformed reply: not an extended response"),
-                },
-                Stage::Secure => match wired(self.wire.secure()) {
-                    Err(None) => return Err(Io::Pending),
-                    Err(Some(e)) => return self.fail(&e),
-                    Ok(()) => break,
-                },
-
-                Stage::Send | Stage::Read => {
-                    return self.fail("internal: a connect in a request stage");
+        let id = self.next_id();
+        let mut op = Op::new(id);
+        let mut request = Vec::new();
+        codec::start_tls_into(&mut request, id);
+        self.put(&request).await?;
+        match self.reply(&mut op, &any_attribute).await? {
+            Reply::Extended(r) if r.rc == 0 => {
+                if !self.inbound.is_empty() {
+                    return Err(Io::Failed(
+                        "the directory sent data after the StartTLS response, before TLS".into(),
+                    ));
                 }
             }
+            Reply::Extended(r) => return Err(Io::Failed(error_text(&r))),
+            _ => return self.malformed("not an extended response"),
         }
-        self.keep(Kept::Connected);
+        self.stream
+            .secure()
+            .await
+            .inspect_err(|_| self.broken = true)?;
+        self.secured = true;
         Ok(())
     }
 
-    fn simple_bind(&mut self, dn: &str, password: &Cred) -> Result<u32, Io> {
-        if let Some(Kept::Bound(rc)) = self.kept() {
-            return Ok(rc);
-        }
-        self.doing(|c| {
-            let id = c.next_id();
-            let mut d = Doing::new(Stage::Send, id);
-            d.sealed = Some(SealedWrite::message(codec::simple_bind_into(
-                &mut d.out, id, dn, password,
-            )));
-            d
-        })?;
-        if self.stage() == Stage::Send {
-            self.send()?;
-            self.set_stage(Stage::Read);
-        }
-        match self.reply(&any_attribute)? {
+    async fn simple_bind(&mut self, dn: &str, password: &Secret) -> Result<u32, Io> {
+        // A bind of any kind leaves the session's identity unknown until it is known to have succeeded as the
+        // service account (`LdapBackend::serving`).
+        self.bound = Bound::Unknown;
+        let id = self.next_id();
+        let mut op = Op::new(id);
+        let message = codec::simple_bind(id, dn, password);
+        self.put(message.as_bytes()).await?;
+        drop(message);
+        match self.reply(&mut op, &any_attribute).await? {
             Reply::Bind(r) => {
                 if r.ad_account_locked() {
-                    tracing::info!(
-                        module = "ldap",
-                        reason = "bind-account-locked",
-                        rc = r.rc,
-                        ad_data = "775",
-                        directory_result = "account-locked",
-                        "ldap bind refused: directory reports an account lockout"
+                    self.notes.info(
+                        "bind-account-locked",
+                        format_args!(
+                            "rc={} ad_data=775 the directory reports an account lockout",
+                            r.rc
+                        ),
                     );
                 }
-                // Keep only the result code: neither the diagnostic nor matched DN survives
-                // into the login replay, and its static diagnostic event is emitted only once.
-                self.keep(Kept::Bound(r.rc));
+                // Only the result code survives: neither the diagnostic nor the matched DN is kept.
                 Ok(r.rc)
             }
-            _ => self.fail("malformed reply: not a bind response"),
+            _ => self.malformed("not a bind response"),
         }
     }
 
-    fn search(
+    async fn search(
         &mut self,
         base: &str,
         scope: SearchScope,
         filter: &str,
         attrs: &[&str],
     ) -> Result<Found, Io> {
-        match self.kept() {
-            Some(Kept::Found(entries)) => return Ok(entries),
-            Some(Kept::Refused(rc, text)) => return Err(Io::Refused { rc, text }),
-            _ => {}
-        }
         let scope = match scope {
             SearchScope::Base => codec::SCOPE_BASE,
             SearchScope::Subtree => codec::SCOPE_SUBTREE,
         };
-
-        self.request(|id, out| {
-            codec::search_into(out, id, base, scope, filter, attrs).map_err(error_text)
-        })?;
-        if self.stage() == Stage::Send {
-            self.send()?;
-            self.set_stage(Stage::Read);
-        }
+        let id = self.next_id();
+        let mut op = Op::new(id);
+        let mut request = Vec::new();
+        codec::search_into(&mut request, id, base, scope, filter, attrs)
+            .map_err(|e| Io::Failed(error_text(e)))?;
+        self.put(&request).await?;
         loop {
-            // Only what the search asked for is kept (and replayed on every later wake): a
-            // directory may answer `1.1` or one attribute with more. The others are never copied.
-            match self.reply(&|description: &str| asked(attrs, description))? {
+            // Only what the search asked for is kept: a directory may answer `1.1` or one attribute with
+            // more. The others are never copied.
+            match self
+                .reply(&mut op, &|description: &str| asked(attrs, description))
+                .await?
+            {
                 Reply::Entry(e) => {
-                    if let Some(d) = self.conv.doing.as_mut() {
-                        if d.entries.len() < MAX_ENTRIES_KEPT {
-                            d.entries.push(e);
-                        }
+                    if op.entries.len() < MAX_ENTRIES_KEPT {
+                        op.entries.push(e);
                     }
                 }
-                Reply::Done(r) if r.rc == 0 => {
-                    let entries: Found = self
-                        .conv
-                        .doing
-                        .as_mut()
-                        .map(|d| std::mem::take(&mut d.entries))
-                        .unwrap_or_default()
-                        .into();
-                    self.keep(Kept::Found(Found::clone(&entries)));
-                    return Ok(entries);
-                }
-
+                Reply::Done(r) if r.rc == 0 => return Ok(std::mem::take(&mut op.entries).into()),
                 Reply::Done(r) => {
-                    let text = error_text(&r);
-                    self.keep(Kept::Refused(r.rc, text.clone()));
-                    return Err(Io::Refused { rc: r.rc, text });
+                    return Err(Io::Refused {
+                        rc: r.rc,
+                        text: error_text(&r),
+                    })
                 }
-
                 Reply::Reference => {
-                    let skipped = self.conv.doing.as_mut().map_or(0, |d| {
-                        d.references += 1;
-                        d.references
-                    });
-                    tracing::debug!(
-                        module = "ldap",
-                        reason = "reference-skipped",
-                        skipped,
-                        "ldap search reference skipped (referrals are not chased)"
+                    op.references += 1;
+                    self.notes.debug(
+                        "reference-skipped",
+                        format_args!(
+                            "{} search references skipped (referrals are not chased)",
+                            op.references
+                        ),
                     );
                 }
-                _ => return self.fail("malformed reply: not a search result"),
+                _ => return self.malformed("not a search result"),
             }
         }
     }
 
-    fn unbind(&mut self) -> Result<(), Io> {
-        if self.kept().is_some() {
-            return Ok(());
+    async fn unbind(&mut self) -> Result<(), Io> {
+        let id = self.next_id();
+        let mut request = Vec::new();
+        codec::unbind_into(&mut request, id);
+        self.put(&request).await
+    }
+
+    fn serving(&mut self, dn: &str) {
+        self.bound = Bound::Service(crate::owned(dn));
+    }
+
+    fn bound_as_service(&self) -> Option<&str> {
+        match &self.bound {
+            Bound::Service(dn) => Some(dn),
+            Bound::Unknown => None,
         }
-        self.request(|id, out| {
-            codec::unbind_into(out, id);
-            Ok(())
-        })?;
-        self.send()?;
-        self.keep(Kept::Unbound);
-        Ok(())
     }
 
-    fn take_plan(&mut self) -> Option<LoginPlan> {
-        self.conv.plan.take()
+    async fn conclude(&mut self, service: Option<(&str, &Secret)>) -> Result<(), Io> {
+        // Search-then-bind: re-bind as the service account so the connection goes back to the pool in the
+        // state the plugin records (IF §6.1 rule (d)); a failed re-bind closes it instead.
+        if let Some((dn, password)) = service {
+            if matches!(self.simple_bind(dn, password).await, Ok(0)) {
+                self.serving(dn);
+                return Ok(());
+            }
+        }
+        // Direct bind (or a failed re-bind): the session stays bound as a user, so it is never handed back.
+        self.unbind().await
     }
 
-    fn keep_plan(&mut self, plan: LoginPlan) {
-        self.conv.plan = Some(plan);
+    fn note(&mut self) -> &mut Notes {
+        &mut self.notes
     }
 }
 

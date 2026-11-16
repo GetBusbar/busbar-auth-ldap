@@ -1,42 +1,51 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! The signed schema and the real lifecycle validator agree on representative settings.
+//! The describe-time schema and the settings reader agree on representative settings: every bag the schema
+//! accepts the reader takes, and every one it refuses the reader refuses (the one named exception, a retired
+//! `ca_cert_pem` value, is the schema's way of letting the reader name BUSBAR-3415).
 
-#[path = "../../testing/settings/integer_token.rs"]
-mod settings_profile;
-
-use super::*;
+use crate::{ldap, LdapConfig, LdapModule};
 use serde_json::{json, Value};
 
-fn check(cases: &[(Value, bool)]) {
-    let schema: Value = serde_json::from_slice(SETTINGS_SCHEMA).expect("schema JSON");
-    let validator = settings_profile::validator(&schema).expect("valid settings schema");
-    assert_eq!(STATEMENT.settings_schema.ptr, SETTINGS_SCHEMA.as_ptr());
-    assert_eq!(STATEMENT.settings_schema.len, SETTINGS_SCHEMA.len());
-    assert_eq!(
-        STATEMENT.settings_schema.fmt,
-        busbar_contract::abi::mechanism::call::BLOB_JSON
-    );
+const SCHEMA: &str = include_str!("../settings.schema.json");
+
+fn validator() -> jsonschema::Validator {
+    let schema: Value = serde_json::from_str(SCHEMA).expect("schema JSON");
+    jsonschema::validator_for(&schema).expect("valid settings schema")
+}
+
+/// What `check` and `open` do with a bag: convert it, then build the logic.
+fn reader_accepts(settings: &Value) -> bool {
+    let bytes = serde_json::to_vec(settings).expect("settings JSON");
+    crate::migrate::convert(&bytes)
+        .and_then(|c| LdapModule::new(c.cfg))
+        .is_ok()
+}
+
+fn agree(cases: &[(Value, bool)]) {
+    let validator = validator();
     for (settings, accepted) in cases {
-        let bytes = serde_json::to_vec(settings).expect("settings JSON");
         assert_eq!(
             validator.is_valid(settings),
             *accepted,
             "schema: {settings}"
         );
-        assert_eq!(
-            <Ldap as Life>::validate(&bytes).is_ok(),
-            *accepted,
-            "lifecycle: {settings}"
-        );
+        assert_eq!(reader_accepts(settings), *accepted, "reader: {settings}");
     }
 }
 
 #[test]
-fn settings_schema_matches_ldap_lifecycle() {
+fn the_schema_is_the_one_describe_hands_core() {
+    let schema: Value = serde_json::from_str(SCHEMA).expect("schema JSON");
+    assert_eq!(schema["type"], "object");
+    assert_eq!(ldap::SETTINGS_SCHEMA, SCHEMA);
+}
+
+#[test]
+fn settings_schema_matches_the_settings_reader() {
     let minimal = json!({"url":"ldaps://directory.example","bind_dn_template":"uid={username},dc=example","base_dn":"dc=example"});
-    check(&[
+    agree(&[
         (minimal.clone(), true),
         (json!({}), false),
         (json!([]), false),
@@ -54,17 +63,17 @@ fn settings_schema_matches_ldap_lifecycle() {
         ("timeout_secs", json!(121), false),
         ("start_tls", Value::Null, false),
         ("bind_service_password", Value::Null, true),
-        ("bind_service_password", json!("secret"), false),
+        ("bind_service_password", json!("secret"), true),
+        ("bind_service_password", json!({"$secret": 1}), true),
         ("unknown", Value::Null, false),
         ("url", json!(" "), false),
         ("url", json!(1), false),
         ("group_attr", json!(1), false),
         ("user_search_filter", json!("(uid=fixed)"), false),
         ("ca_cert_pem", json!(1), false),
-        ("ca_cert_pem", json!("-----BEGIN CERTIFICATE-----"), false),
         ("ca_cert_pem", Value::Null, true),
         ("allow_insecure_transport", json!("yes"), false),
-        ("allow_insecure_transport", json!(true), false),
+        ("allow_insecure_transport", json!(true), true),
         ("allow_insecure_transport", json!(false), true),
         // An explicit null is absent: direct bind, with no service DN needed.
         ("user_search_filter", Value::Null, true),
@@ -72,97 +81,64 @@ fn settings_schema_matches_ldap_lifecycle() {
     ] {
         let mut settings = minimal.clone();
         settings[key] = value;
-        check(&[(settings, accepted)]);
+        agree(&[(settings, accepted)]);
     }
     // Each required key, missing alone, is refused by both.
     for key in ["url", "bind_dn_template", "base_dn"] {
         let mut settings = minimal.clone();
         settings.as_object_mut().unwrap().remove(key);
-        check(&[(settings, false)]);
+        agree(&[(settings, false)]);
     }
-    let mut search = minimal.clone();
-    search["user_search_filter"] = json!("(uid={username})");
-    check(&[(search.clone(), false)]);
-    search["bind_service_dn"] = json!("cn=service,dc=example");
-    search["bind_dn_template"] = json!("{username}@example");
-    // Validate deliberately needs no resolved secret; open obtains it from the host.
-    check(&[(search.clone(), true)]);
-    // The placeholder alone refuses, the service DN present.
-    let mut fixed = search.clone();
-    fixed["user_search_filter"] = json!("(uid=fixed)");
-    check(&[(fixed, false)]);
-    search["bind_service_dn"] = Value::Null;
-    check(&[(search.clone(), false)]);
-    search["bind_service_dn"] = json!(" ");
-    check(&[(search, false)]);
-    let cfg: crate::LdapConfig = serde_json::from_value(minimal).unwrap();
-    let schema: Value = serde_json::from_slice(SETTINGS_SCHEMA).unwrap();
-    let props = &schema["properties"];
-    assert_eq!(props["group_attr"]["default"], cfg.group_attr);
-    assert_eq!(props["timeout_secs"]["default"], cfg.timeout_secs);
-    assert_eq!(props["start_tls"]["default"], cfg.start_tls);
-    assert_eq!(
-        props["allow_insecure_transport"]["default"],
-        cfg.allow_insecure_transport
-    );
-    assert_eq!(props["role_from"]["default"], "cn");
-    assert_eq!(cfg.role_from, crate::RoleFrom::Cn);
-    assert_eq!(props["bind_service_password"]["writeOnly"], true);
 }
 
 #[test]
-fn settings_schema_integer_tokens_match_native_parser() {
-    let schema: serde_json::Value = serde_json::from_slice(SETTINGS_SCHEMA).unwrap();
-    let profile = settings_profile::validator(&schema).unwrap();
-    let standard = jsonschema::validator_for(&schema).unwrap();
-    assert_eq!(schema["x-busbar-settings-profile"], "integer-token-v1");
-    for (pointer, template, integer, kind) in [(
-        r#"/properties/timeout_secs"#,
-        r#"{"url":"ldaps://directory.example","bind_dn_template":"uid={username},dc=example","base_dn":"dc=example","timeout_secs":TOKEN}"#,
-        "1",
-        "unsigned",
-    )] {
-        assert_eq!(
-            schema.pointer(pointer).unwrap()["x-busbar-integer-token"],
-            kind
-        );
-        for (token, accepted) in [
-            (integer.to_string(), true),
-            (format!("{integer}.0"), false),
-            (format!("{integer}e0"), false),
-            (format!("{integer}E+0"), false),
-        ] {
-            let text = template.replace("TOKEN", &token);
-            let value: serde_json::Value = serde_json::from_str(&text).unwrap();
-            assert!(
-                standard.is_valid(&value),
-                "standard mathematical integer: {text}"
-            );
-            assert_eq!(profile.is_valid(&value), accepted, "profile: {text}");
-            assert_eq!(
-                <Ldap as Life>::validate(text.as_bytes()).is_ok(),
-                accepted,
-                "native: {text}"
-            );
-        }
-        // Do not infer signed negative-zero behavior from a regular expression:
-        // the profile must agree with the actual lifecycle parser.
-        for token in [
-            "null",
-            "0",
-            "-0",
-            "-0.0",
-            "0e0",
-            "-1",
-            "18446744073709551616",
-        ] {
-            let text = template.replace("TOKEN", token);
-            let value: serde_json::Value = serde_json::from_str(&text).unwrap();
-            assert_eq!(
-                profile.is_valid(&value),
-                <Ldap as Life>::validate(text.as_bytes()).is_ok(),
-                "native sign/range: {text}"
-            );
-        }
-    }
+fn search_then_bind_needs_its_service_account() {
+    let mut search = json!({
+        "url": "ldaps://directory.example",
+        "bind_dn_template": "uid={username},dc=example",
+        "base_dn": "dc=example",
+        "user_search_filter": "(uid={username})"
+    });
+    agree(&[(search.clone(), false)]);
+    search["bind_service_dn"] = json!("cn=service,dc=example");
+    agree(&[(search.clone(), false)]);
+    search["bind_service_password"] = json!({"$secret": 2});
+    search["bind_dn_template"] = json!("{username}@example");
+    agree(&[(search.clone(), true)]);
+    // The placeholder alone refuses, the service account present.
+    let mut fixed = search.clone();
+    fixed["user_search_filter"] = json!("(uid=fixed)");
+    agree(&[(fixed, false)]);
+    search["bind_service_dn"] = Value::Null;
+    agree(&[(search.clone(), false)]);
+    search["bind_service_dn"] = json!(" ");
+    agree(&[(search, false)]);
+}
+
+/// A retired `ca_cert_pem` value is admitted by the schema so the reader can refuse it by name and code.
+#[test]
+fn a_retired_ca_is_admitted_by_the_schema_and_refused_by_the_reader() {
+    let settings = json!({
+        "url": "ldaps://directory.example",
+        "bind_dn_template": "uid={username},dc=example",
+        "base_dn": "dc=example",
+        "ca_cert_pem": "-----BEGIN CERTIFICATE-----"
+    });
+    assert!(validator().is_valid(&settings));
+    assert!(!reader_accepts(&settings));
+}
+
+#[test]
+fn the_schema_defaults_are_the_readers() {
+    let cfg: LdapConfig = serde_json::from_value(
+        json!({"url":"ldaps://directory.example","bind_dn_template":"uid={username},dc=example","base_dn":"dc=example"}),
+    )
+    .unwrap();
+    let schema: Value = serde_json::from_str(SCHEMA).unwrap();
+    let props = &schema["properties"];
+    assert_eq!(props["group_attr"]["default"], cfg.group_attr);
+    assert_eq!(props["start_tls"]["default"], cfg.start_tls);
+    assert_eq!(props["role_from"]["default"], "cn");
+    assert_eq!(cfg.role_from, crate::RoleFrom::Cn);
+    assert_eq!(props["bind_service_password"]["writeOnly"], true);
 }

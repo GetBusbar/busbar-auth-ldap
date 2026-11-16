@@ -1,81 +1,45 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! Unit tests for the PURE surface of the LDAP module: config parsing, bind-DN templating +
-//! injection defense, LDAP filter escaping, the group-DN → role normalization, and the bind logic
-//! over a fake directory. The codec and the conversation over a stream have their own files
-//! (`tests/codec_tests.rs`, `tests/conversation_tests.rs`); the live BIND is the plugin's e2e.
+//! Unit tests for the PURE surface of the LDAP plugin: settings parsing and checks, bind-DN templating +
+//! injection defense, LDAP filter escaping, the group-DN to role normalization, and the bind logic over a fake
+//! directory (async, driven by `futures::executor::block_on`). The codec and the conversation over a stream have
+//! their own files (`tests/codec_tests.rs`, `tests/conversation_tests.rs`); the plugin through the host's
+//! suites is `auth-ldap-plugin/tests/suite.rs`.
 
 use crate::groups::{escape_filter, first_cn, roles_from_group_dns, validate_username};
+use crate::notes::Notes;
+use crate::secret::Secret;
 use crate::{
-    principal_id, BindError, DirEntry, Io, LdapBackend, LdapConfig, LdapModule, Login, RoleFrom,
-    SearchScope,
+    principal_id, BindError, DirEntry, Identity, Io, LdapBackend, LdapConfig, LdapModule, Login,
+    RoleFrom, SearchScope,
 };
-use busbar_contract::abi::sdk::cred::{Cred, SealedWrite};
+use futures::executor::block_on;
 use std::collections::HashMap;
 
 impl LdapModule {
-    /// The module from a settings blob with no lent secret.
-    pub(crate) fn from_settings(settings: &[u8]) -> Result<Self, String> {
-        Self::from_settings_with(settings, &[])
-    }
-
-    /// The bind logic over a fake directory (whose `connect` is the trait's no-op).
+    /// The bind logic over a fake directory (whose `connect` is the trait's no-op), the service password
+    /// resolved from the settings as the plugin resolves a literal.
     pub(crate) fn bind_and_identify_on<B: LdapBackend>(
         &self,
         ldap: &mut B,
         username: &str,
         password: &str,
-    ) -> Result<busbar_contract::auth::Principal, BindError> {
-        self.bind_and_identify(ldap, username, &cred(password))
-    }
-
-    /// [`LdapModule::login_over`] with the submitted password as text, held as the door holds it.
-    pub(crate) fn login_text<W: crate::conversation::Wire>(
-        &self,
-        conv: &mut crate::conversation::Conversation,
-        wire: &mut W,
-        username: Option<&str>,
-        password: Option<&str>,
-        now_ns: Option<u64>,
-    ) -> std::task::Poll<Login> {
-        let password = password.map(cred);
-        self.login_over(conv, wire, username, password.as_ref(), now_ns)
+    ) -> Result<Identity, BindError> {
+        let service = match &self.config().bind_service_password {
+            Some(crate::ServicePassword::Literal(text)) => Secret::copied(text.as_bytes()),
+            _ => Secret::empty(),
+        };
+        block_on(self.bind_and_identify(
+            ldap,
+            username,
+            &Secret::copied(password.as_bytes()),
+            &service,
+        ))
     }
 }
 
-/// A credential holding `text`, as the door holds a submitted password.
-pub(crate) fn cred(text: &str) -> Cred {
-    busbar_contract::abi::sdk::test_support::chip::cred(text)
-}
-
-/// The text a credential carries, read back off the chip's BIND message as the wire takes it.
-pub(crate) fn cred_text(c: &Cred) -> String {
-    let mut w = SealedWrite::message(crate::codec::simple_bind(1, "", c));
-    let mut bytes = Vec::new();
-    let sent: std::task::Poll<Result<(), ()>> =
-        busbar_contract::abi::sdk::test_support::chip::drive_sealed(&mut w, |b| {
-            bytes.extend_from_slice(b);
-            std::task::Poll::Ready(Ok(b.len()))
-        });
-    assert!(sent.is_ready(), "the BIND is written whole");
-
-    let at = bytes
-        .windows(3)
-        .position(|w| w == [0x04, 0x00, 0x80])
-        .expect("a simple BIND")
-        + 3;
-    let (len, from) = match bytes[at] {
-        n if n < 0x80 => (usize::from(n), at + 1),
-        0x81 => (usize::from(bytes[at + 1]), at + 2),
-        _ => (
-            usize::from(bytes[at + 1]) << 8 | usize::from(bytes[at + 2]),
-            at + 3,
-        ),
-    };
-    String::from_utf8(bytes[from..from + len].to_vec()).expect("a test password is text")
-}
-
+/// The settings every test starts from, as `check` and `open` read them.
 fn base_cfg() -> LdapConfig {
     serde_json::from_value(serde_json::json!({
         "url": "ldaps://ad.corp.example:636",
@@ -90,7 +54,7 @@ fn config_defaults_apply() {
     let cfg = base_cfg();
     assert_eq!(cfg.group_attr, "memberOf");
     assert_eq!(cfg.role_from, RoleFrom::Cn);
-    assert_eq!(cfg.timeout_secs, 10);
+    assert_eq!(cfg.timeout_secs, None);
     assert!(!cfg.start_tls);
 }
 
@@ -134,7 +98,7 @@ fn new_refuses_a_direct_bind_template_that_is_not_a_dn() {
 #[test]
 fn new_refuses_a_zero_timeout() {
     let mut cfg = base_cfg();
-    cfg.timeout_secs = 0;
+    cfg.timeout_secs = Some(0);
     assert!(LdapModule::new(cfg).is_err());
 }
 
@@ -143,10 +107,10 @@ fn new_refuses_a_zero_timeout() {
 #[test]
 fn new_refuses_a_timeout_past_120_seconds() {
     let mut cfg = base_cfg();
-    cfg.timeout_secs = 120;
+    cfg.timeout_secs = Some(120);
     assert!(LdapModule::new(cfg).is_ok(), "120 is the cap");
     let mut cfg = base_cfg();
-    cfg.timeout_secs = 121;
+    cfg.timeout_secs = Some(121);
     let e = LdapModule::new(cfg).err().expect("121 is refused");
     assert!(e.starts_with("settings.timeout_secs: "), "{e}");
 }
@@ -256,173 +220,17 @@ fn search_then_bind_requires_service_password() {
     );
 }
 
-/// A service DN with an EMPTY-STRING password still yields `simple_bind(dn, "")`, which is an
-/// unauthenticated bind. Checking `is_none()` alone is not enough: `new()` must also reject a
-/// present-but-empty service password.
+/// A service DN with an EMPTY-STRING password would be an unauthenticated bind: the login refuses it as a directory
+/// failure before any bind (the settings conversion names it for the operator, `migrate_tests`).
 #[test]
-fn search_then_bind_rejects_empty_service_password() {
-    let mut cfg = base_cfg();
-    cfg.user_search_filter = Some("(sAMAccountName={username})".to_string());
-    cfg.bind_service_dn = Some("cn=svc,dc=corp,dc=example".to_string());
-    cfg.bind_service_password = Some(serde_json::from_value(serde_json::json!("")).unwrap());
-    assert!(
-        LdapModule::new(cfg).is_err(),
-        "an empty-string service password is an unauthenticated bind and must be rejected"
-    );
-}
-
-/// A plaintext `ldap://` URL to a NON-loopback host with no STARTTLS sends the
-/// service and end-user credentials in cleartext. `new()` must reject it by default...
-#[test]
-fn insecure_ldap_nonloopback_rejected() {
-    let mut cfg = base_cfg();
-    cfg.url = "ldap://ad.corp.example:389".to_string();
-    assert!(
-        LdapModule::new(cfg).is_err(),
-        "plaintext ldap:// to a non-loopback host must be rejected by default"
-    );
-}
-
-/// RED before the trust store: `allow_insecure_transport: true` let every bind password cross in
-/// clear. It is retired: refused with its code, whatever the URL (BUSBAR-3146).
-#[test]
-fn insecure_transport_is_refused_whatever_the_url() {
-    for url in ["ldap://ad.corp.example:389", "ldaps://ad.corp.example:636"] {
-        let mut cfg = base_cfg();
-        cfg.url = url.to_string();
-        cfg.allow_insecure_transport = true;
-        let e = LdapModule::new(cfg).err().expect("refused");
-        assert!(
-            e.contains("settings.allow_insecure_transport: BUSBAR-3146"),
-            "{url}: {e}"
-        );
-    }
-}
-
-/// STARTTLS over `ldap://` is encrypted, so the plaintext guard must not fire.
-#[test]
-fn ldap_with_starttls_allowed() {
-    let mut cfg = base_cfg();
-    cfg.url = "ldap://ad.corp.example:389".to_string();
-    cfg.start_tls = true;
-    assert!(LdapModule::new(cfg).is_ok(), "STARTTLS must not be blocked");
-}
-
-/// Implicit LDAPS is encrypted — never blocked.
-#[test]
-fn ldaps_is_allowed() {
-    let mut cfg = base_cfg();
-    cfg.url = "ldaps://ad.corp.example:636".to_string();
-    assert!(LdapModule::new(cfg).is_ok(), "ldaps:// must not be blocked");
-}
-
-/// A loopback host stays on the box — plaintext to it is not exposed on the network.
-#[test]
-fn loopback_ldap_allowed() {
-    for host in ["127.0.0.1", "localhost", "[::1]"] {
-        let mut cfg = base_cfg();
-        cfg.url = format!("ldap://{host}:389");
-        assert!(
-            LdapModule::new(cfg).is_ok(),
-            "plaintext ldap:// to loopback host {host} must be allowed"
-        );
-    }
-}
-
-/// Hosts that only LOOK like loopback are remote: the guard is an exact match, not a prefix match.
-/// Matching is case-insensitive, as documented.
-#[test]
-fn loopback_lookalike_hosts_are_treated_as_remote() {
-    for host in [
-        "localhost.evil.example",
-        "127.0.0.1.evil.example",
-        "127.0.0.2",
-        "0.0.0.0",
-        "localhost6",
-    ] {
-        let mut cfg = base_cfg();
-        cfg.url = format!("ldap://{host}:389");
-        assert!(
-            LdapModule::new(cfg).is_err(),
-            "plaintext ldap:// to {host} must be refused"
-        );
-    }
-    let mut cfg = base_cfg();
-    cfg.url = "ldap://LOCALHOST/".to_string();
-    assert!(
-        LdapModule::new(cfg).is_ok(),
-        "loopback matches case-insensitively"
-    );
-}
-
-/// A userinfo component must not let a loopback-looking prefix bypass the plaintext guard.
-/// `ldap://127.0.0.1:389@evil.com` dials `evil.com` in cleartext (the userinfo is `127.0.0.1:389`),
-/// so the host is `evil.com` and the config must be REJECTED — not read as loopback.
-#[test]
-fn userinfo_loopback_prefix_is_treated_as_remote() {
-    let mut cfg = base_cfg();
-    cfg.url = "ldap://127.0.0.1:389@evil.com".to_string();
-    assert!(
-        LdapModule::new(cfg).is_err(),
-        "a loopback-looking userinfo prefix must not bypass the plaintext-transport guard"
-    );
-}
-
-/// The guard must end the authority where the dialer does ('/', '?' or '#'): otherwise
-/// `ldap://evil.example?x@127.0.0.1` reads as loopback while the dial lands on `evil.example`.
-#[test]
-fn query_or_fragment_cannot_hide_a_remote_host_behind_a_loopback_userinfo() {
-    for url in [
-        "ldap://evil.example?x@127.0.0.1",
-        "ldap://evil.example#@localhost",
-        "ldap://evil.example/p?x@127.0.0.1",
-        "ldap://evil.example:389?@[::1]",
-    ] {
-        assert!(crate::is_insecure_transport(url, false), "{url}");
-        let mut cfg = base_cfg();
-        cfg.url = url.to_string();
-        assert!(LdapModule::new(cfg).is_err(), "{url} must be refused");
-    }
-}
-
-/// The guard's host is the host the dialer dials, for every URL shape.
-#[test]
-fn the_guards_host_is_the_dialers_host() {
-    for url in [
-        "ldap://evil.example?x@127.0.0.1",
-        "ldap://evil.example#@localhost",
-        "ldap://127.0.0.1:389@evil.com",
-        "ldap://user:pw@dir.example:1389/dc=x?sub",
-        "ldap://[::1]:389/",
-        "ldap://[::1]?a@b",
-        "ldaps://ad.corp.example",
-        "ldap://localhost/",
-        "ldap://a@b@c.example#f",
-    ] {
-        let dialed = crate::conversation::Endpoint::parse(url, false)
-            .unwrap_or_else(|e| panic!("{url}: {e}"))
-            .host;
-        let loopback = ["127.0.0.1", "::1", "localhost"].contains(&dialed.as_str());
-        let ldaps = url.starts_with("ldaps://");
-        assert_eq!(
-            crate::is_insecure_transport(url, false),
-            !ldaps && !loopback,
-            "{url} dials {dialed}"
-        );
-    }
-}
-
-/// The `ldaps://` scheme check must not panic on a URL whose multi-byte UTF-8 char straddles
-/// byte index 8 (a byte-boundary slice would panic; a plugin must never crash the host on any config).
-#[test]
-fn insecure_transport_check_does_not_panic_on_multibyte_url() {
-    let mut cfg = base_cfg();
-    cfg.url = "ldap://é.example:389".to_string();
-
-    assert!(
-        LdapModule::new(cfg).is_err(),
-        "a plaintext ldap:// to a non-loopback multibyte host must reject without panicking"
-    );
+fn search_then_bind_never_binds_with_an_empty_service_password() {
+    let mut cfg = search_cfg();
+    cfg.bind_service_password = Some(crate::ServicePassword::Literal(String::new()));
+    let m = LdapModule::new(cfg).unwrap();
+    let mut fake = FakeLdap::default();
+    let r = m.bind_and_identify_on(&mut fake, "alice", "pw");
+    assert!(matches!(r, Err(BindError::Directory(_))), "{r:?}");
+    assert!(fake.binds.is_empty(), "no bind went out: {:?}", fake.binds);
 }
 
 /// The service-account password must never appear in a `Debug` dump of the config: `LdapConfig`'s
@@ -519,42 +327,6 @@ fn a_lone_backslash_username_is_refused() {
 }
 
 #[test]
-fn bind_passwords_are_secure_required_and_plaintext_never_binds() {
-    let pw = cred("pw");
-    let ldaps = LdapModule::new(search_cfg()).unwrap();
-    assert!(ldaps.guarded(&pw).secure_required(), "ldaps://");
-    let svc = ldaps.cfg.bind_service_password.as_ref().expect("set");
-    assert!(ldaps.guarded(svc).secure_required(), "the service password");
-
-    let mut cfg = base_cfg();
-    cfg.url = "ldap://ad.corp.example:389".to_string();
-    cfg.start_tls = true;
-    assert!(
-        LdapModule::new(cfg).unwrap().guarded(&pw).secure_required(),
-        "start_tls"
-    );
-
-    let mut plain = base_cfg();
-    plain.url = "ldap://ad.corp.example:389".to_string();
-    let e = LdapModule::new(plain.clone())
-        .err()
-        .expect("plaintext to a remote host never opens");
-    assert!(e.starts_with("settings.url: "), "{e}");
-    let blob = serde_json::json!({
-        "url": plain.url,
-        "bind_dn_template": plain.bind_dn_template,
-        "base_dn": plain.base_dn,
-    })
-    .to_string();
-    assert!(LdapModule::validate_settings(blob.as_bytes()).is_err());
-
-    plain.allow_insecure_transport = true;
-    assert!(
-        LdapModule::new(plain).is_err(),
-        "no opt-out sends a password unsecured"
-    );
-}
-
 #[test]
 fn username_validation_allows_normal_names() {
     for ok in ["alice", "alice.smith", "a_b-c", "user@corp.example"] {
@@ -720,42 +492,6 @@ fn roles_empty_when_no_groups() {
     assert!(roles_from_group_dns(&[], RoleFrom::Cn).is_empty());
 }
 
-/// A wire the test never expects to be touched.
-struct Untouched;
-
-impl crate::conversation::Wire for Untouched {
-    fn establish(&mut self, _: &str) -> std::task::Poll<Result<(), String>> {
-        panic!("a refused credential never reaches the wire")
-    }
-    fn secure(&mut self) -> std::task::Poll<Result<(), String>> {
-        panic!("a refused credential never reaches the wire")
-    }
-    fn write(&mut self, _: &[u8]) -> std::task::Poll<Result<usize, String>> {
-        panic!("a refused credential never reaches the wire")
-    }
-    fn read(&mut self, _: &mut [u8]) -> std::task::Poll<Result<usize, String>> {
-        panic!("a refused credential never reaches the wire")
-    }
-    fn write_sealed(&mut self, _: &mut SealedWrite) -> std::task::Poll<Result<(), String>> {
-        panic!("a refused credential never reaches the wire")
-    }
-}
-
-/// `login_over` refuses absent credentials and an empty (anonymous-bind) password without ever
-/// reaching the wire. The happy path (real bind -> Identity) is the conversation's tests and e2e.
-#[test]
-fn login_refuses_missing_or_empty_credentials() {
-    let m = LdapModule::new(base_cfg()).unwrap();
-    let login = |u: Option<&str>, p: Option<&str>| {
-        let mut conv = crate::conversation::Conversation::new();
-        m.login_text(&mut conv, &mut Untouched, u, p, None)
-    };
-    use std::task::Poll::Ready;
-    assert_eq!(login(None, None), Ready(Login::BadCredential));
-    assert_eq!(login(Some("alice"), None), Ready(Login::BadCredential));
-    assert_eq!(login(Some("alice"), Some("")), Ready(Login::BadCredential));
-}
-
 /// LDAP is a `Credential` method: it has no confidential-client `client_secret`. The config type has
 /// no such field, and `deny_unknown_fields` rejects one if an operator configures it — the
 /// structural "client_secret must be absent" guarantee for a Credential method.
@@ -825,15 +561,18 @@ struct FakeLdap {
     /// The DN the Base (group read) search answers its entry under, as the directory spells it;
     /// unset, the DN the user bound as.
     entry_dn: Option<String>,
+    /// The diagnostic lines the logic noted.
+    notes: Notes,
 }
 
 impl LdapBackend for FakeLdap {
-    fn connect(&mut self) -> Result<(), Io> {
+    async fn connect(&mut self) -> Result<(), Io> {
         self.connects += 1;
         Ok(())
     }
-    fn simple_bind(&mut self, dn: &str, password: &Cred) -> Result<u32, Io> {
-        let password = cred_text(password);
+    async fn simple_bind(&mut self, dn: &str, password: &Secret) -> Result<u32, Io> {
+        let password =
+            String::from_utf8(password.as_bytes().to_vec()).expect("a test password is text");
         let password = password.as_str();
         self.binds.push(dn.to_string());
         self.bind_pairs.push((dn.to_string(), password.to_string()));
@@ -848,7 +587,7 @@ impl LdapBackend for FakeLdap {
         Ok(rc)
     }
 
-    fn search(
+    async fn search(
         &mut self,
         base: &str,
         scope: SearchScope,
@@ -899,7 +638,7 @@ impl LdapBackend for FakeLdap {
         }
     }
 
-    fn unbind(&mut self) -> Result<(), Io> {
+    async fn unbind(&mut self) -> Result<(), Io> {
         self.unbound = true;
         if self.unbind_err {
             return Err(Io::Failed(
@@ -907,6 +646,10 @@ impl LdapBackend for FakeLdap {
             ));
         }
         Ok(())
+    }
+
+    fn note(&mut self) -> &mut Notes {
+        &mut self.notes
     }
 }
 
@@ -1058,7 +801,7 @@ fn successful_bind_identifies_with_roles_and_normalized_id() {
     let p = m
         .bind_and_identify_on(&mut fake, "Alice", "right-pw")
         .expect("bind should succeed");
-    assert_eq!(p.id, "ldap:cn=alice,ou=people,dc=corp,dc=example");
+    assert_eq!(p.subject, "ldap:cn=alice,ou=people,dc=corp,dc=example");
     assert_eq!(p.roles, vec!["engineers".to_string(), "sre".to_string()]);
     assert!(fake.unbound, "connection should be unbound on success");
 
@@ -1121,7 +864,6 @@ fn the_group_attr_is_matched_case_insensitively() {
 
 #[test]
 fn a_ranged_group_attribute_is_read_and_its_truncation_warned() {
-    use crate::diagnostics::Diagnostics;
     let m = LdapModule::new(base_cfg()).unwrap();
     let read = |attr: &str| {
         let mut fake = FakeLdap {
@@ -1129,21 +871,19 @@ fn a_ranged_group_attribute_is_read_and_its_truncation_warned() {
             group_attr: attr.to_string(),
             ..Default::default()
         };
-        let cap = Diagnostics::default();
-        let p = tracing::subscriber::with_default(cap.subscriber(), || {
-            m.bind_and_identify_on(&mut fake, "alice", "pw")
-        })
-        .expect("binds");
-        (p.roles, cap)
+        let p = m
+            .bind_and_identify_on(&mut fake, "alice", "pw")
+            .expect("binds");
+        (p.roles, fake.notes)
     };
     let (roles, cap) = read("memberOf;range=0-1499");
     assert_eq!(roles, vec!["engineers".to_string()]);
-    assert!(cap.contains(" range=0-1499"), "{:?}", cap.messages());
-    assert!(!cap.contains("range=range="), "{:?}", cap.messages());
-    assert!(cap.contains("truncated"), "{:?}", cap.messages());
+    assert!(cap.contains(" range=0-1499"), "{:?}", cap.lines());
+    assert!(!cap.contains("range=range="), "{:?}", cap.lines());
+    assert!(cap.contains("truncated"), "{:?}", cap.lines());
     let (roles, cap) = read("memberOf;range=0-*");
     assert_eq!(roles, vec!["engineers".to_string()]);
-    assert!(!cap.contains("truncated"), "{:?}", cap.messages());
+    assert!(!cap.contains("truncated"), "{:?}", cap.lines());
 }
 
 /// An entry may carry several descriptions of the group attribute's type (`memberOf` and
@@ -1151,7 +891,6 @@ fn a_ranged_group_attribute_is_read_and_its_truncation_warned() {
 /// from one login to the next, and each ranged description is warned.
 #[test]
 fn every_description_of_the_group_attribute_is_read_deterministically() {
-    use crate::diagnostics::Diagnostics;
     let m = LdapModule::new(base_cfg()).unwrap();
     for _ in 0..40 {
         let mut fake = FakeLdap {
@@ -1166,22 +905,17 @@ fn every_description_of_the_group_attribute_is_read_deterministically() {
             ],
             ..Default::default()
         };
-        let cap = Diagnostics::default();
-        let p = tracing::subscriber::with_default(cap.subscriber(), || {
-            m.bind_and_identify_on(&mut fake, "alice", "pw")
-        })
-        .expect("binds");
+        let p = m
+            .bind_and_identify_on(&mut fake, "alice", "pw")
+            .expect("binds");
+        let cap = &fake.notes;
         assert_eq!(
             p.roles,
             vec!["c".to_string(), "a".to_string(), "b".to_string()],
             "all matching descriptions are read, in description order"
         );
-        assert!(cap.contains("truncated"), "{:?}", cap.messages());
-        assert!(
-            !cap.contains("group attribute is absent"),
-            "{:?}",
-            cap.messages()
-        );
+        assert!(cap.contains("truncated"), "{:?}", cap.lines());
+        assert!(!cap.contains("no-group-attribute"), "{:?}", cap.lines());
     }
 }
 
@@ -1195,10 +929,9 @@ fn a_hostile_group_description_is_escaped_in_the_range_warning() {
         group_attr: "memberOf;range=0-1\n<forged line>\u{1b}[2J".to_string(),
         ..Default::default()
     };
-    let text = logged_text(|| {
-        m.bind_and_identify_on(&mut fake, "alice", "pw")
-            .expect("binds");
-    });
+    m.bind_and_identify_on(&mut fake, "alice", "pw")
+        .expect("binds");
+    let text: String = fake.notes.lines().iter().map(|n| n.text.as_str()).collect();
     assert!(text.contains("range-truncated"), "{text:?}");
     assert!(
         !text.contains('\u{1b}') && !text.contains("0-1\n"),
@@ -1210,26 +943,16 @@ fn a_hostile_group_description_is_escaped_in_the_range_warning() {
 /// warn (a misnamed `group_attr` is otherwise a silent no-roles login for everyone).
 #[test]
 fn an_absent_group_attribute_is_warned() {
-    use crate::diagnostics::Diagnostics;
     let m = LdapModule::new(base_cfg()).unwrap();
     let mut fake = FakeLdap::default();
-    let cap = Diagnostics::default();
-    let p = tracing::subscriber::with_default(cap.subscriber(), || {
-        m.bind_and_identify_on(&mut fake, "alice", "pw")
-    })
-    .expect("binds");
+    let p = m
+        .bind_and_identify_on(&mut fake, "alice", "pw")
+        .expect("binds");
+    let cap = &fake.notes;
     assert!(p.roles.is_empty());
-    assert!(
-        cap.contains("group attribute is absent"),
-        "{:?}",
-        cap.messages()
-    );
-    assert!(cap.contains("group_attr=memberOf"), "{:?}", cap.messages());
-    assert!(
-        !cap.contains("alice"),
-        "the DN leaked: {:?}",
-        cap.messages()
-    );
+    assert!(cap.contains("no-group-attribute"), "{:?}", cap.lines());
+    assert!(cap.contains("group_attr=memberOf"), "{:?}", cap.lines());
+    assert!(!cap.contains("alice"), "the DN leaked: {:?}", cap.lines());
 }
 
 /// A search matching >1 entry is AMBIGUOUS and must be rejected, not silently bound to
@@ -1267,7 +990,7 @@ fn username_casing_yields_same_principal_id() {
             group_attr: "memberOf".to_string(),
             ..Default::default()
         };
-        m.bind_and_identify_on(&mut fake, u, "pw").unwrap().id
+        m.bind_and_identify_on(&mut fake, u, "pw").unwrap().subject
     };
     assert_eq!(id_for("Alice"), id_for("alice"));
     assert_eq!(
@@ -1289,7 +1012,7 @@ fn the_principal_is_the_dn_the_directory_returns() {
             entry_dn: Some("UID=John Smith,OU=Staff,DC=corp,DC=example".to_string()),
             ..Default::default()
         };
-        m.bind_and_identify_on(&mut fake, u, "pw").unwrap().id
+        m.bind_and_identify_on(&mut fake, u, "pw").unwrap().subject
     };
     // The returned DN names another OU than the template (`ou=people`), so an id built from the
     // typed spelling cannot pass for it.
@@ -1310,7 +1033,7 @@ fn with_no_entry_the_principal_is_the_bound_dn_normalised() {
             base_empty: true,
             ..Default::default()
         };
-        m.bind_and_identify_on(&mut fake, u, "pw").unwrap().id
+        m.bind_and_identify_on(&mut fake, u, "pw").unwrap().subject
     };
     assert_eq!(id_for("John  Smith"), id_for("John Smith"));
     assert_eq!(
@@ -1328,7 +1051,7 @@ fn with_no_entry_the_principal_is_the_bound_dn_normalised() {
         ..Default::default()
     };
     let p = m.bind_and_identify_on(&mut fake, "jsmith", "pw").unwrap();
-    assert_eq!(p.id, "ldap:cn=john smith,ou=people,dc=corp,dc=example");
+    assert_eq!(p.subject, "ldap:cn=john smith,ou=people,dc=corp,dc=example");
 }
 
 /// An oversized `memberOf` is capped so a hostile directory cannot exhaust memory.
@@ -1344,19 +1067,12 @@ fn group_values_are_capped() {
         group_attr: "memberOf".to_string(),
         ..Default::default()
     };
-    let cap = crate::diagnostics::Diagnostics::default();
-    let p = tracing::subscriber::with_default(cap.subscriber(), || {
-        m.bind_and_identify_on(&mut fake, "alice", "pw")
-    })
-    .unwrap();
+    let p = m.bind_and_identify_on(&mut fake, "alice", "pw").unwrap();
+    let cap = &fake.notes;
     assert_eq!(p.roles.len(), 4096, "group values must be capped at 4096");
-    assert!(
-        cap.contains("reason=\"groups-capped\""),
-        "{:?}",
-        cap.messages()
-    );
-    assert!(cap.contains("cap=4096"), "{:?}", cap.messages());
-    assert!(cap.contains("group_attr=memberOf"), "{:?}", cap.messages());
+    assert!(cap.contains("groups-capped"), "{:?}", cap.lines());
+    assert!(cap.contains("over the cap 4096"), "{:?}", cap.lines());
+    assert!(cap.contains("group_attr=memberOf"), "{:?}", cap.lines());
 }
 
 /// The cap is on the user's groups in all, across every description of the group attribute: two
@@ -1378,23 +1094,16 @@ fn the_group_cap_spans_every_description_of_the_attribute() {
         extra_attrs: vec![("isMemberOf;x-opt".to_string(), values("b"))],
         ..Default::default()
     };
-    let cap = crate::diagnostics::Diagnostics::default();
-    let p = tracing::subscriber::with_default(cap.subscriber(), || {
-        m.bind_and_identify_on(&mut fake, "alice", "pw")
-    })
-    .unwrap();
+    let p = m.bind_and_identify_on(&mut fake, "alice", "pw").unwrap();
+    let cap = &fake.notes;
     assert_eq!(p.roles.len(), 4096, "the cap spans both descriptions");
-    assert!(cap.contains("count_at_least=6000"), "{:?}", cap.messages());
-    assert!(
-        cap.contains("group_attr=isMemberOf"),
-        "{:?}",
-        cap.messages()
-    );
+    assert!(cap.contains("at least 6000 values"), "{:?}", cap.lines());
+    assert!(cap.contains("group_attr=isMemberOf"), "{:?}", cap.lines());
     assert_eq!(
         cap.count("groups-capped"),
         1,
         "one cap line spans both descriptions: {:?}",
-        cap.messages()
+        cap.lines()
     );
 }
 
@@ -1615,314 +1324,220 @@ fn the_user_search_filter_is_escaped_as_applied_not_just_in_isolation() {
     }
 }
 
-const CANARY: &str = "CANARYa6d215";
-
-/// A config whose URL carries a userinfo password.
-fn userinfo_cfg(url: &str, allow_insecure: bool) -> LdapConfig {
-    serde_json::from_value(serde_json::json!({
-        "url": url,
-        "bind_dn_template": "uid={username},ou=people,dc=corp,dc=example",
-        "base_dn": "dc=corp,dc=example",
-        "allow_insecure_transport": allow_insecure
-    }))
-    .expect("valid config parses")
-}
-
-/// Every message and field logged while `f` runs.
-pub(crate) fn logged_text(f: impl FnOnce()) -> String {
-    use std::sync::{Arc, Mutex};
-    use tracing::field::{Field, Visit};
-    use tracing::span::{Attributes, Id, Record};
-    use tracing::{Event, Metadata, Subscriber};
-    struct Capture(Arc<Mutex<String>>);
-    struct Text(String);
-    impl Visit for Text {
-        fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
-            self.0.push_str(&format!(" {}={value:?}", field.name()));
-        }
-    }
-    impl Subscriber for Capture {
-        fn enabled(&self, _: &Metadata<'_>) -> bool {
-            true
-        }
-        fn new_span(&self, _: &Attributes<'_>) -> Id {
-            Id::from_u64(1)
-        }
-        fn record(&self, _: &Id, _: &Record<'_>) {}
-        fn record_follows_from(&self, _: &Id, _: &Id) {}
-        fn event(&self, event: &Event<'_>) {
-            let mut t = Text(String::new());
-            event.record(&mut t);
-            self.0.lock().unwrap().push_str(&format!("{}\n", t.0));
-        }
-        fn enter(&self, _: &Id) {}
-        fn exit(&self, _: &Id) {}
-    }
-    let text = Arc::new(Mutex::new(String::new()));
-    crate::diagnostics::arm();
-    tracing::subscriber::with_default(Capture(Arc::clone(&text)), f);
-    let t = text.lock().unwrap().clone();
-    t
-}
-
-/// A directory that cannot be reached: `connect` fails, nothing else is ever asked.
-struct Unreachable;
-
-impl LdapBackend for Unreachable {
-    fn connect(&mut self) -> Result<(), Io> {
-        Err(Io::Failed("connection refused".to_string()))
-    }
-    fn simple_bind(&mut self, _: &str, _: &Cred) -> Result<u32, Io> {
-        unreachable!("no bind without a connection")
-    }
-    fn search(&mut self, _: &str, _: SearchScope, _: &str, _: &[&str]) -> Result<crate::Found, Io> {
-        unreachable!("no search without a connection")
-    }
-    fn unbind(&mut self) -> Result<(), Io> {
-        Ok(())
-    }
-}
-
-/// The plaintext-transport refusal never carries the URL's userinfo.
+/// `login_over` refuses absent credentials and an empty (anonymous-bind) password without ever reaching the
+/// directory: no connection step, no bind. Each refusal leaves its line in the notes.
 #[test]
-fn the_plaintext_refusal_never_quotes_the_url_password() {
-    let url = format!("ldap://svc:{CANARY}@ad.corp.example:389");
-    let Err(e) = LdapModule::new(userinfo_cfg(&url, false)) else {
-        panic!("plaintext is refused");
-    };
-    assert!(!e.contains(CANARY), "the refusal carried the password: {e}");
-    assert!(e.starts_with("settings.url: "), "the key is named: {e}");
-}
-
-/// The retired `allow_insecure_transport` refusal never carries the URL's userinfo.
-#[test]
-fn the_insecure_transport_refusal_never_carries_the_url_password() {
-    let url = format!("ldap://svc:{CANARY}@ad.corp.example:389");
-    let e = LdapModule::new(userinfo_cfg(&url, true))
-        .err()
-        .expect("refused");
-    assert!(e.contains("allow_insecure_transport"), "{e}");
-    assert!(!e.contains(CANARY), "the refusal carried the password: {e}");
-}
-
-/// A failed connect's logged directory failure never carries the URL's userinfo.
-#[test]
-fn a_connect_failure_never_carries_the_url_password() {
-    let url = format!("ldaps://svc:{CANARY}@ad.corp.example:636");
-    let Ok(m) = LdapModule::new(userinfo_cfg(&url, false)) else {
-        panic!("ldaps opens");
-    };
-    match m.bind_and_identify_on(&mut Unreachable, "alice", "pw") {
-        Err(BindError::Directory(e)) => {
-            assert!(!e.contains(CANARY), "the failure carried the password: {e}");
-            assert!(e.starts_with("connect "), "1.5.5's prefix is kept: {e}");
-        }
-        r => panic!("a failed connect is a directory failure, got {r:?}"),
-    }
-}
-
-/// A.3: `LdapConfig` derives `Debug`, and printed the URL with its userinfo.
-#[test]
-fn debug_of_the_config_never_prints_the_url_password() {
-    let url = format!("ldaps://svc:{CANARY}@ad.corp.example:636");
-    let cfg = userinfo_cfg(&url, false);
-    for text in [format!("{cfg:?}"), format!("{cfg:#?}")] {
-        assert!(!text.contains(CANARY), "Debug carried the password: {text}");
-        assert!(text.contains("ad.corp.example"), "{text}");
-    }
-}
-
-mod logging {
-    use super::*;
-    use crate::diagnostics::Diagnostics;
-
-    /// Run `f` under a DEBUG-and-above capture: what it answered, and the capture.
-    fn captured<T>(f: impl FnOnce() -> T) -> (T, Diagnostics) {
-        let cap = Diagnostics::capturing_debug();
-        let got = tracing::subscriber::with_default(cap.subscriber(), f);
-        (got, cap)
-    }
-
-    fn entry(dn: &str) -> DirEntry {
-        DirEntry {
-            dn: dn.to_string(),
-            attrs: HashMap::new(),
-        }
-    }
-
-    #[test]
-    fn an_empty_search_base_is_logged_at_open() {
-        let mut cfg = search_cfg();
-        cfg.base_dn = "  ".to_string();
-        let (m, cap) = captured(|| LdapModule::new(cfg));
-        assert!(m.is_ok());
-        assert!(cap.contains("root DSE"), "{:?}", cap.messages());
-        assert!(cap.contains("module=\"ldap\""), "{:?}", cap.messages());
-        let (_, cap) = captured(|| LdapModule::new(search_cfg()));
-        assert!(!cap.contains("root DSE"), "{:?}", cap.messages());
-        let mut cfg = base_cfg();
-        cfg.base_dn = String::new();
-        let (_, cap) = captured(|| LdapModule::new(cfg));
-        assert!(!cap.contains("root DSE"), "{:?}", cap.messages());
-    }
-
-    /// A search that matches nothing is a refused credential, and says so (never the password).
-    #[test]
-    fn no_search_match_is_logged() {
-        let m = LdapModule::new(search_cfg()).unwrap();
+fn login_refuses_missing_or_empty_credentials_before_the_directory() {
+    let m = LdapModule::new(base_cfg()).unwrap();
+    let login = |u: Option<&str>, p: Option<&str>| {
         let mut fake = FakeLdap::default();
-        let (r, cap) = captured(|| m.bind_and_identify_on(&mut fake, "ghost", "pw-s3cret"));
-        assert!(matches!(r, Err(BindError::InvalidCredentials)), "{r:?}");
-        assert!(cap.contains("no search match"), "{:?}", cap.messages());
-        assert!(cap.contains("module=\"ldap\""), "{:?}", cap.messages());
-        assert!(!cap.contains("pw-s3cret"), "{:?}", cap.messages());
-        assert!(!cap.contains("ghost"), "{:?}", cap.messages());
-    }
+        let password = p.map(|p| Secret::copied(p.as_bytes()));
+        let got = block_on(m.login_over(&mut fake, u, password.as_ref(), &Secret::empty()));
+        (got, fake)
+    };
+    let (got, fake) = login(None, None);
+    assert_eq!(got, Login::BadCredential);
+    assert!(
+        fake.notes.contains("missing-field"),
+        "{:?}",
+        fake.notes.lines()
+    );
+    let (got, fake) = login(Some("alice"), None);
+    assert_eq!(got, Login::BadCredential);
+    assert!(
+        fake.notes.contains("missing-field"),
+        "{:?}",
+        fake.notes.lines()
+    );
+    let (got, fake) = login(Some("alice"), Some(""));
+    assert_eq!(got, Login::BadCredential);
+    assert!(
+        fake.notes.contains("empty-password"),
+        "{:?}",
+        fake.notes.lines()
+    );
+    assert_eq!(fake.connects, 0, "the directory was never opened");
+    assert!(fake.binds.is_empty(), "no bind went out");
+}
 
-    #[test]
-    fn a_group_read_with_no_entry_is_logged_at_warn() {
-        let m = LdapModule::new(base_cfg()).unwrap();
-        let mut fake = FakeLdap {
-            group_attr: "memberOf".to_string(),
-            base_empty: true,
-            ..Default::default()
-        };
-        let cap = Diagnostics::default();
-        let r = tracing::subscriber::with_default(cap.subscriber(), || {
-            m.bind_and_identify_on(&mut fake, "alice", "pw-s3cret")
-        });
-        let p = r.expect("the bind identifies");
-        assert!(p.roles.is_empty());
-        assert!(
-            cap.contains("group read returned no entry"),
-            "{:?}",
-            cap.messages()
-        );
-        assert!(cap.contains("module=\"ldap\""), "{:?}", cap.messages());
-        assert!(
-            !cap.contains("alice"),
-            "the DN leaked: {:?}",
-            cap.messages()
-        );
-    }
+/// A bind the directory answers with a server condition is an outage (the entry point answers FAILED), a
+/// refused credential is a bad credential, and the refusal names its reason in the notes.
+#[test]
+fn login_over_maps_what_the_directory_said() {
+    let m = LdapModule::new(base_cfg()).unwrap();
+    let run = |fake: &mut FakeLdap| {
+        block_on(m.login_over(
+            fake,
+            Some("alice"),
+            Some(&Secret::copied(b"pw")),
+            &Secret::empty(),
+        ))
+    };
+    let mut wrong = FakeLdap {
+        reject_password: Some("pw".to_string()),
+        group_attr: "memberOf".to_string(),
+        ..Default::default()
+    };
+    assert_eq!(run(&mut wrong), Login::BadCredential);
+    assert!(
+        wrong.notes.contains("invalid-credentials"),
+        "{:?}",
+        wrong.notes.lines()
+    );
 
-    /// An ambiguous user search is a refusal: logged once at info, nothing at warn.
-    #[test]
-    fn an_ambiguous_search_is_logged_at_info() {
-        let m = LdapModule::new(search_cfg()).unwrap();
-        let fake = || FakeLdap {
-            search_entries: vec![entry("uid=a,dc=x"), entry("uid=b,dc=x")],
-            ..Default::default()
-        };
-        let (r, cap) = captured(|| m.bind_and_identify_on(&mut fake(), "alice", "pw-s3cret"));
-        assert!(matches!(r, Err(BindError::InvalidCredentials)), "{r:?}");
-        assert_eq!(cap.count("ambiguous"), 1, "{:?}", cap.messages());
-        let warn = Diagnostics::default();
-        tracing::subscriber::with_default(warn.subscriber(), || {
-            m.bind_and_identify_on(&mut fake(), "alice", "pw-s3cret")
+    let mut busy = FakeLdap {
+        reject_password: Some("pw".to_string()),
+        reject_rc: Some(51),
+        group_attr: "memberOf".to_string(),
+        ..Default::default()
+    };
+    assert!(matches!(run(&mut busy), Login::Outage(text) if text.contains("rc=51")));
+    assert!(
+        busy.notes.contains("directory-error"),
+        "{:?}",
+        busy.notes.lines()
+    );
+
+    let mut odd = FakeLdap {
+        reject_password: Some("pw".to_string()),
+        reject_rc: Some(53),
+        group_attr: "memberOf".to_string(),
+        ..Default::default()
+    };
+    assert_eq!(run(&mut odd), Login::BadCredential);
+    assert!(
+        odd.notes.contains("bind-refused"),
+        "{:?}",
+        odd.notes.lines()
+    );
+
+    let mut fine = FakeLdap {
+        group_values: vec!["CN=engineers,OU=Groups,DC=corp,DC=example".to_string()],
+        group_attr: "memberOf".to_string(),
+        ..Default::default()
+    };
+    assert_eq!(
+        run(&mut fine),
+        Login::Identity(Identity {
+            subject: "ldap:uid=alice,ou=people,dc=corp,dc=example".to_string(),
+            roles: vec!["engineers".to_string()],
         })
-        .ok();
-        assert!(warn.messages().is_empty(), "{:?}", warn.messages());
-    }
-
-    /// A search that resolves to an empty DN is refused before any bind, and says so.
-    #[test]
-    fn an_empty_dn_is_logged() {
-        let m = LdapModule::new(search_cfg()).unwrap();
-        let mut fake = FakeLdap {
-            search_entries: vec![entry("")],
-            ..Default::default()
-        };
-        let (r, cap) = captured(|| m.bind_and_identify_on(&mut fake, "alice", "pw-s3cret"));
-        assert!(matches!(r, Err(BindError::InvalidCredentials)), "{r:?}");
-        assert!(cap.contains("empty DN"), "{:?}", cap.messages());
-        assert!(!cap.contains("pw-s3cret"), "{:?}", cap.messages());
-    }
-
-    /// An empty username on the search path, and a username the DN template refuses, are each
-    /// explained (and the username itself is not logged).
-    #[test]
-    fn a_refused_username_is_logged() {
-        let m = LdapModule::new(search_cfg()).unwrap();
-        let (r, cap) = captured(|| m.bind_and_identify_on(&mut FakeLdap::default(), "", "pw"));
-        assert!(matches!(r, Err(BindError::InvalidCredentials)), "{r:?}");
-        assert!(cap.contains("empty username"), "{:?}", cap.messages());
-
-        let m = LdapModule::new(base_cfg()).unwrap();
-        let (r, cap) =
-            captured(|| m.bind_and_identify_on(&mut FakeLdap::default(), "admin,dc=evil", "pw"));
-        assert!(matches!(r, Err(BindError::InvalidCredentials)), "{r:?}");
-        assert!(
-            cap.contains("not allowed in a bind DN"),
-            "{:?}",
-            cap.messages()
-        );
-        assert!(!cap.contains("admin,dc=evil"), "{:?}", cap.messages());
-    }
-
-    /// A missing field and an empty password are refused before the wire, each explained.
-    #[test]
-    fn a_missing_or_empty_credential_is_logged() {
-        let m = LdapModule::new(base_cfg()).unwrap();
-        let login = |u: Option<&str>, p: Option<&str>| {
-            let mut conv = crate::conversation::Conversation::new();
-            m.login_text(&mut conv, &mut Untouched, u, p, Some(0))
-        };
-        let (r, cap) = captured(|| login(Some("alice"), None));
-        assert_eq!(r, std::task::Poll::Ready(Login::BadCredential));
-        assert!(cap.contains("not submitted"), "{:?}", cap.messages());
-        let (r, cap) = captured(|| login(Some("alice"), Some("")));
-        assert_eq!(r, std::task::Poll::Ready(Login::BadCredential));
-        assert!(cap.contains("empty password"), "{:?}", cap.messages());
-    }
-
-    /// A wrong password (rc 49) is an end-user decline, explained at info.
-    #[test]
-    fn a_wrong_password_is_logged() {
-        let m = LdapModule::new(base_cfg()).unwrap();
-        let mut fake = FakeLdap {
-            reject_password: Some("wr0ng-pw".to_string()),
-            ..Default::default()
-        };
-        let (r, cap) = captured(|| m.bind_and_identify_on(&mut fake, "alice", "wr0ng-pw"));
-        assert!(matches!(r, Err(BindError::InvalidCredentials)), "{r:?}");
-        assert!(cap.contains("invalidCredentials"), "{:?}", cap.messages());
-        assert!(!cap.contains("wr0ng-pw"), "{:?}", cap.messages());
-    }
-
-    /// No host clock: the login refuses an untimed directory call (an outage, explained at warn)
-    /// rather than bind with no deadline; nothing reaches the wire.
-    #[test]
-    fn no_host_clock_is_an_outage() {
-        let m = LdapModule::new(base_cfg()).unwrap();
-        let cap = Diagnostics::default();
-        let got = tracing::subscriber::with_default(cap.subscriber(), || {
-            let mut conv = crate::conversation::Conversation::new();
-            m.login_text(&mut conv, &mut Untouched, Some("alice"), Some("pw"), None)
-        });
-        assert_eq!(got, std::task::Poll::Ready(Login::Outage));
-        assert!(
-            cap.contains("no host clock: refusing an untimed directory call"),
-            "{:?}",
-            cap.messages()
-        );
-    }
+    );
 }
 
-/// The service password is the chip's credential, holding exactly the configured text.
+/// The search-then-bind refusals each leave their line: no match, ambiguous, an empty DN.
 #[test]
-fn the_service_password_is_held_by_the_chip() {
+fn search_refusals_are_noted() {
     let m = LdapModule::new(search_cfg()).unwrap();
-    let pw = m.cfg.bind_service_password.as_ref().expect("set");
-    assert_eq!(cred_text(pw), "svc-secret");
+    let entry = |dn: &str| DirEntry {
+        dn: dn.to_string(),
+        attrs: HashMap::new(),
+    };
+    for (entries, line) in [
+        (vec![], "no-match"),
+        (vec![entry("CN=A,DC=x"), entry("CN=B,DC=x")], "ambiguous"),
+        (vec![entry("")], "empty-dn"),
+    ] {
+        let mut fake = FakeLdap {
+            search_entries: entries,
+            group_attr: "memberOf".to_string(),
+            ..Default::default()
+        };
+        let r = m.bind_and_identify_on(&mut fake, "alice", "pw");
+        assert!(
+            matches!(r, Err(BindError::InvalidCredentials)),
+            "{line}: {r:?}"
+        );
+        assert!(
+            fake.notes.contains(line),
+            "{line}: {:?}",
+            fake.notes.lines()
+        );
+    }
 }
 
+/// A group read the bound user's ACL hides answers no entry: the login stands with no roles and says so at warn.
 #[test]
-fn a_padded_ldaps_url_still_requires_a_secure_password_write() {
-    let mut cfg = base_cfg();
-    cfg.url = "  ldaps://ad.corp.example:636  ".into();
-    let module = LdapModule::new(cfg).unwrap();
-    assert!(module.guarded(&cred("pw")).secure_required());
+fn a_group_read_with_no_entry_is_noted() {
+    let m = LdapModule::new(base_cfg()).unwrap();
+    let mut fake = FakeLdap {
+        base_empty: true,
+        group_attr: "memberOf".to_string(),
+        ..Default::default()
+    };
+    let p = m
+        .bind_and_identify_on(&mut fake, "alice", "pw")
+        .expect("binds");
+    assert!(p.roles.is_empty());
+    assert!(fake.notes.contains("no-entry"), "{:?}", fake.notes.lines());
+}
+
+/// A search-then-bind connection a pool handed back already bound as the service account skips the service bind
+/// (IF §6.1 (b)); the fake says so through `bound_as_service`.
+#[test]
+fn a_pooled_connection_bound_as_the_service_skips_the_service_bind() {
+    struct Pooled(FakeLdap);
+    impl LdapBackend for Pooled {
+        async fn connect(&mut self) -> Result<(), Io> {
+            self.0.connect().await
+        }
+        async fn simple_bind(&mut self, dn: &str, password: &Secret) -> Result<u32, Io> {
+            self.0.simple_bind(dn, password).await
+        }
+        async fn search(
+            &mut self,
+            base: &str,
+            scope: SearchScope,
+            filter: &str,
+            attrs: &[&str],
+        ) -> Result<crate::Found, Io> {
+            self.0.search(base, scope, filter, attrs).await
+        }
+        async fn unbind(&mut self) -> Result<(), Io> {
+            self.0.unbind().await
+        }
+        fn bound_as_service(&self) -> Option<&str> {
+            Some("cn=svc,dc=corp,dc=example")
+        }
+        fn note(&mut self) -> &mut Notes {
+            self.0.note()
+        }
+    }
+    let m = LdapModule::new(search_cfg()).unwrap();
+    let mut pooled = Pooled(FakeLdap {
+        search_entries: vec![DirEntry {
+            dn: "CN=Alice,OU=People,DC=corp,DC=example".to_string(),
+            attrs: HashMap::new(),
+        }],
+        group_attr: "memberOf".to_string(),
+        ..Default::default()
+    });
+    m.bind_and_identify_on(&mut pooled, "Alice", "alices-pw")
+        .expect("binds");
+    assert_eq!(
+        pooled.0.bind_pairs,
+        vec![(
+            "CN=Alice,OU=People,DC=corp,DC=example".to_string(),
+            "alices-pw".to_string()
+        )],
+        "only the user bind went out"
+    );
+
+    let mut fresh = FakeLdap {
+        search_entries: vec![DirEntry {
+            dn: "CN=Alice,OU=People,DC=corp,DC=example".to_string(),
+            attrs: HashMap::new(),
+        }],
+        group_attr: "memberOf".to_string(),
+        ..Default::default()
+    };
+    m.bind_and_identify_on(&mut fresh, "Alice", "alices-pw")
+        .expect("binds");
+    assert_eq!(
+        fresh.bind_pairs.len(),
+        2,
+        "a fresh connection binds the service first"
+    );
 }
 
 #[test]
@@ -1943,14 +1558,38 @@ fn distinct_invalid_group_name_bytes_do_not_merge_into_one_role() {
     assert_eq!(roles, [r"CN=ops\FF,OU=Groups", r"CN=ops\FE,OU=Groups"]);
 }
 
+/// Group values that map to an empty role are said once per mapping, with how many were omitted,
+/// never one line per value (up to the 4096-value cap per login).
+#[test]
+fn many_empty_group_roles_warn_once() {
+    let mut notes = Notes::default();
+    let values: Vec<String> = vec![" ".into(); 50];
+    let mut roles = Vec::new();
+    crate::groups::roles_of(
+        &[values, vec!["CN=ops,OU=Groups".into()]].concat(),
+        RoleFrom::Cn,
+        &mut roles,
+        &mut String::new(),
+        &mut notes,
+    );
+    assert_eq!(roles, ["ops"]);
+    assert_eq!(notes.count("empty-group-role"), 1, "{:?}", notes.lines());
+    assert!(notes.contains("50 group values"), "{:?}", notes.lines());
+}
+
 #[test]
 fn a_group_value_mapping_to_an_empty_role_is_named() {
-    let cap = crate::diagnostics::Diagnostics::default();
-    let roles = tracing::subscriber::with_default(cap.subscriber(), || {
-        crate::groups::roles_from_group_dns(&["   ".into()], RoleFrom::Cn)
-    });
+    let mut notes = Notes::default();
+    let mut roles = Vec::new();
+    crate::groups::roles_of(
+        &["   ".to_string()],
+        RoleFrom::Cn,
+        &mut roles,
+        &mut String::new(),
+        &mut notes,
+    );
     assert!(roles.is_empty());
-    assert_eq!(cap.count("empty-group-role"), 1, "{:?}", cap.messages());
+    assert_eq!(notes.count("empty-group-role"), 1, "{:?}", notes.lines());
 }
 
 #[test]
@@ -1997,32 +1636,9 @@ fn hardening_service_bind_reason_is_safe_and_named() {
     }
 }
 
+/// A `url` the dialer cannot read earns its own refusal line only.
 #[test]
-fn hardening_resolved_service_password_controls_refused() {
-    let settings = br#"{"url":"ldaps://x","bind_dn_template":"uid={username},dc=x","base_dn":"dc=x","user_search_filter":"(uid={username})","bind_service_dn":"cn=svc"}"#;
-    for password in [
-        "secret\0tail",
-        "secret\ttail",
-        "secret\ntail",
-        "secret\u{7f}tail",
-        "secret\u{85}tail",
-    ] {
-        let error = LdapModule::from_settings_with(settings, &[password.as_bytes()])
-            .err()
-            .expect("refused");
-        assert_eq!(
-            error,
-            "secrets: `bind_service_password` contains a control character"
-        );
-        assert!(!error.contains(password));
-    }
-    assert!(LdapModule::from_settings_with(settings, &[" päss密碼 🔐 ".as_bytes()]).is_ok());
-}
-
-/// A `url` the dialer cannot read earns its own refusal line only: it names no plaintext
-/// connection, so the plaintext-transport line (which would claim one) is not added to it.
-#[test]
-fn an_unreadable_url_is_refused_once_not_as_plaintext() {
+fn an_unreadable_url_is_refused_once() {
     for url in [
         "https://ad.corp.example",
         "ldap://ad.corp.example:99999",
@@ -2040,23 +1656,6 @@ fn an_unreadable_url_is_refused_once_not_as_plaintext() {
     }
 }
 
-/// Group values that map to an empty role are said once per mapping, with how many were omitted,
-/// never one line per value (up to the 4096-value cap per login).
-#[test]
-fn many_empty_group_roles_warn_once() {
-    let cap = crate::diagnostics::Diagnostics::default();
-    let values: Vec<String> = vec![" ".into(); 50];
-    let roles = tracing::subscriber::with_default(cap.subscriber(), || {
-        crate::groups::roles_from_group_dns(
-            &[values, vec!["CN=ops,OU=Groups".into()]].concat(),
-            RoleFrom::Cn,
-        )
-    });
-    assert_eq!(roles, ["ops"]);
-    assert_eq!(cap.count("empty-group-role"), 1, "{:?}", cap.messages());
-    assert!(cap.contains("omitted=50"), "{:?}", cap.messages());
-}
-
 /// A URL's userinfo is cut at its LAST `@` within the authority (a password may hold an unencoded
 /// `@`), and an `@` past the authority is not userinfo.
 #[test]
@@ -2070,20 +1669,6 @@ fn shown_url_cuts_userinfo_at_its_last_at() {
         "ldaps://ad.corp.example/cn=a@b"
     );
     assert_eq!(crate::shown_url("svc:p@w@host"), "***@host");
-}
-
-/// The dial is handed `timeout_secs` in milliseconds.
-#[test]
-fn the_dial_timeout_is_timeout_secs_in_milliseconds() {
-    for (secs, ms) in [(1, 1_000), (10, 10_000), (120, 120_000)] {
-        let mut cfg = base_cfg();
-        cfg.timeout_secs = secs;
-        assert_eq!(
-            LdapModule::new(cfg).unwrap().dial_timeout_ms(),
-            ms,
-            "{secs}"
-        );
-    }
 }
 
 /// The principal id built without a folded copy is the one `to_lowercase` + collapse built, for

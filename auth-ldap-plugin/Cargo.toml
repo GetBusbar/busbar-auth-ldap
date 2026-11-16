@@ -6,55 +6,25 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "The AD/LDAP auth module as a droppable busbar plugin — a cdylib exporting the auth kind's door. Configure identity-providers.<name> with module: ldap, browser_login: {}, and directory settings. The hosted login issues keys for the data-plane auth chain."
+description = "The AD/LDAP auth plugin as a droppable busbar plugin: a cdylib exporting the one `busbar_plugin` symbol. Configure auth.<name> with module: ldap, browser_login: {}, and the directory settings."
 
 [lints]
 workspace = true
 
 [lib]
-# cdylib: the DROPPED-IN door, exporting `busbar_plugin_door`. rlib: what `cargo test` links, and
-# what makes the conformance test's cdylib get built.
+# cdylib: the DROPPED-IN artifact, exporting `busbar_plugin`. rlib: what `cargo test` links.
 crate-type = ["cdylib", "rlib"]
 
 [features]
-# THE DROPPED-IN DOOR: `export_door!` emits the one C symbol `busbar_plugin_door`, and ONLY the
-# dropped-in cdylib may export it (compiled in = dropped in, one table: a busbar build that links
-# this crate as a row, alone or beside others, must carry no door symbol, or two doors in one
-# binary multiply define it under `lto = "fat"`). OFF by default; the dropped-in artifact is built
-# `cargo build --release -p busbar-auth-ldap-plugin --features dropped-in`, and `cargo test` names this crate
-# below with it on so the cdylib the conformance test opens carries the door.
+# THE DROPPED-IN SYMBOL: `export!` emits the one C symbol `busbar_plugin`, and ONLY the dropped-in cdylib
+# may export it (a busbar build that links this crate as a row must carry no symbol, or two plugins in one
+# binary multiply define it). OFF by default; CI's release step builds the dropped-in artifact with this
+# feature on, in its own `--release --lib` step.
 dropped-in = []
 
 [dependencies]
-# The one busbar crate (#40): busbar-contract, whose `abi::sdk` carries the export macro — pinned by
-# git rev to `.busbar-ref` field 1.
-busbar-contract = { workspace = true }
+busbar-plugin-abi = { workspace = true }
 busbar-auth-ldap = { path = "../auth-ldap" }
 
 [dev-dependencies]
-# The SDK's test support (`abi::sdk::test_support`) and its sealed-credential piece: the dev-only
-# `test-support` and `test-seal` features, on this edge alone.
-busbar-contract = { workspace = true, features = ["test-support", "test-seal"] }
-# The conformance test opens this crate's own cdylib WITH its dropped-in door on (see `[features]`).
-busbar-auth-ldap-plugin = { path = ".", features = ["dropped-in"] }
-# Dev-only, same pinned busbar rev as busbar-contract (one busbar source resolves): the linked +
-# dropped-in conformance test (tests/conformance.rs) admits the linked door and the built cdylib
-# through the REAL loader and drives both through its dispatcher; and the live plugin-side e2e
-# (tests/e2e.rs) uses it to locate the built cdylib (plugin-loader's filename helper), pack it with
-# the real busbar-plugin-pack BINARY (spawned), drive real blocking HTTP against a spawned real busbar
-# binary + an OpenLDAP service container, and SEED that directory over plaintext LDAP (ldap3, a
-# dev-only client: `sync` and no TLS feature, so no rustls 0.21 / ring 0.16 enters the lock; the
-# plugin itself speaks its own sans-IO codec).
-busbar-plugin-loader = { workspace = true , features = ["test-support"] }
-base64 = { workspace = true }
-reqwest = { workspace = true, features = ["json", "blocking"] }
-ldap3 = { workspace = true }
-serde_json = { workspace = true }
-rustls = { workspace = true }
-sha2 = { workspace = true }
-# The LDAP tests use the actual connector's TLS engine with their own loopback directory host.
-# No transport framer is needed for the plugin's plain `tcp` need. Dev-only.
-busbar-core-connector = { workspace = true }
-
-[package.metadata.busbar.test-artifacts]
-cdylib = ["BUSBAR_TEST_LDAP_PLUGIN"]
+busbar-plugin-test = { workspace = true }

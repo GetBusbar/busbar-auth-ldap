@@ -6,42 +6,23 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "The AD/LDAP auth module for busbar: BIND a username/password against an LDAP/LDAPS directory and map the user's group memberships (memberOf DNs) to a Principal. Its door (door::door) is a plugin_door! over the auth kind's table (abi::auth v3). It speaks LDAP as a sans-IO codec over the host connector's stream; it opens no socket and does no TLS."
+description = "The AD/LDAP auth plugin for busbar: BIND a username/password against an LDAP/LDAPS directory and map the user's group memberships (memberOf DNs) to an identity. A MIN-3 auth plugin: `login` (credential form) over the host's connection Needs. It speaks LDAP as a sans-IO codec; it opens no socket and does no TLS."
 
 [lints]
 workspace = true
 
 [dependencies]
-# The ONE busbar crate a plugin names (#40: contract only). Pinned by git rev to the busbar commit in
-# `.busbar-ref`; a busbar build that links this crate `[patch]`es the busbar git source to its own
-# tree, so ONE copy of the contract links.
-busbar-contract = { workspace = true }
-# Reads a `ca_cert_pem` certificate block's body, to refuse one that holds no certificate.
-base64 = { workspace = true }
+# The ONE busbar crate a plugin names (IF §1, rule 1a): the MIN-3 plugin interface, at its default features.
+busbar-plugin-abi = { workspace = true }
 serde = { workspace = true }
-serde_json = { workspace = true }
-tracing = { workspace = true }
-# No LDAP client crate and no socket or TLS stack: the module speaks LDAP through its own sans-IO
-# codec (src/ber.rs, src/filter.rs, src/codec.rs) over the host connector's stream.
+sonic-rs = { workspace = true }
+# Wipes the user's and the service account's password when the login that held it ends.
+zeroize = { workspace = true }
 
 [dev-dependencies]
+# The ONE busbar dev-dependency (rule 1b): the plugin conformance harness.
+busbar-plugin-test = { workspace = true }
+# Dev-only: the tests drive the async logic with `block_on` and hold the embedded schema to the reader.
+futures = { workspace = true }
 jsonschema = { workspace = true }
-tracing-subscriber = { workspace = true }
-busbar-plugin-loader = { workspace = true , features = ["test-support"] }
-# The chip's dev-only test support (`abi::sdk::test_support::chip`): a test's own wire writes the
-# sealed BIND it is handed.
-busbar-contract = { workspace = true, features = ["test-seal", "test-support"] }
-
-base64 = { workspace = true }
-
-reqwest = { workspace = true, features = ["json", "blocking"] }
-
-ldap3 = { workspace = true }
-
 serde_json = { workspace = true }
-
-rustls = { workspace = true }
-
-sha2 = { workspace = true }
-
-busbar-core-connector = { workspace = true }

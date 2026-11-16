@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "LDAP login settings",
-  "description": "Lifecycle settings parsed as LdapConfig. The host removes and resolves the bind_service_password reference before validation and lends the secret separately at open. Lifecycle validation additionally parses the LDAP URL, enforces the plaintext transport policy, parses the RFC 4515 filter and checks certificate DER framing.",
+  "description": "The LDAP login settings, parsed as LdapConfig. Three 1.5.5 shapes are still read and converted when the plugin opens (timeout_secs becomes the instance limits.timeout_ms, allow_insecure_transport is dropped, a literal bind_service_password is lifted to a secret). The bind_service_password position holds a secret reference (core binds it to {\"$secret\": n}). Transport security is core's: ldaps:// and start_tls are verified, a plaintext directory needs the operator's explicit acceptance.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -13,7 +13,7 @@
     "url": {
       "type": "string",
       "pattern": "[^\\x09-\\x0D \\x85\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000]",
-      "description": "An ldap:// or ldaps:// endpoint accepted by the dialer. Plaintext to non-loopback requires start_tls or allow_insecure_transport."
+      "description": "An ldap:// or ldaps:// endpoint accepted by the dialer. ldaps:// and ldap:// with start_tls are verified TLS; plain ldap:// is judged by core (TRANSPORT-SECURITY-POLICY)."
     },
     "bind_dn_template": {
       "type": "string",
@@ -52,13 +52,22 @@
       "description": "Required and non-blank with a user_search_filter."
     },
     "bind_service_password": {
-      "type": "null",
+      "description": "The service account's password: a secret reference (core binds it to {\"$secret\": n}). A 1.5.5 literal string is still read; open converts it and core lifts it to a secret file.",
       "writeOnly": true,
-      "description": "Only absent or null reaches lifecycle settings. A literal password is refused; configure the Statement secret reference for host resolution. A non-empty resolved password is required at open in search-then-bind mode."
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["$secret"],
+          "properties": { "$secret": { "type": "integer", "minimum": 1, "maximum": 65535 } }
+        },
+        { "type": "string" },
+        { "type": "null" }
+      ]
     },
     "ca_cert_pem": {
-      "type": "null",
-      "description": "RETIRED (refused, BUSBAR-3415): list the directory's CA in busbar's trust store, advanced.tls.destinations. busbar --migrate-config moves it."
+      "type": ["string", "null"],
+      "description": "RETIRED (a value is refused, BUSBAR-3415): list the directory's CA in busbar's trust store, advanced.tls.destinations."
     },
     "start_tls": {
       "type": "boolean",
@@ -66,16 +75,13 @@
     },
     "allow_insecure_transport": {
       "type": "boolean",
-      "const": false,
-      "default": false,
-      "description": "RETIRED (true is refused, BUSBAR-3146): busbar never sends a bind password in clear to a host that is not loopback; use ldaps:// or start_tls."
+      "description": "1.5.5 only. Dropped on open (BUSBAR-3417): busbar decides transport security for every plugin."
     },
     "timeout_secs": {
       "type": "integer",
       "minimum": 1,
       "maximum": 120,
-      "default": 10,
-      "x-busbar-integer-token": "unsigned"
+      "description": "1.5.5 only. Moved on open to the instance limits.timeout_ms (a deadline is core's)."
     }
   },
   "allOf": [
@@ -92,12 +98,16 @@
       },
       "then": {
         "required": [
-          "bind_service_dn"
+          "bind_service_dn",
+          "bind_service_password"
         ],
         "properties": {
           "bind_service_dn": {
             "type": "string",
             "pattern": "[^\\x09-\\x0D \\x85\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000]"
+          },
+          "bind_service_password": {
+            "not": { "type": "null" }
           }
         }
       },
@@ -109,6 +119,5 @@
         }
       }
     }
-  ],
-  "x-busbar-settings-profile": "integer-token-v1"
+  ]
 }
