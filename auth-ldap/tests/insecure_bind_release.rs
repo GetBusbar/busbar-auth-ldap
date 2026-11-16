@@ -3,6 +3,10 @@
 
 //! An `ldaps://` BIND the chip refuses (the host reports the stream not secure) closes the stream
 //! exactly once: the chip's own close, never a second release of the same handle.
+//!
+//! TST-4: this test is the ORIGINAL raw-ABI form, kept unchanged. The busbar-plugin-test host cannot
+//! yet observe the CLOSE outcome (the original asserts CLOSE == Ready). Missing SDK row:
+//! "close-outcome observation" (tracked by the STH missing-rows work). Port once that row lands.
 
 use busbar_contract::abi::auth::{
     slot as auth_slot, CompleteLoginIn, IdentifyOut, NamedValue, Ops, LOGIN_OUTAGE,

@@ -32,6 +32,8 @@ busbar-contract = { workspace = true }
 busbar-auth-ldap = { path = "../auth-ldap" }
 
 [dev-dependencies]
+# The SDK safe test host (SDK-SAFE-TEST-HOST), the facade tests/abi_scan.rs (R131) holds every test to.
+busbar-plugin-test = { workspace = true }
 # The SDK's test support (`abi::sdk::test_support`) and its sealed-credential piece: the dev-only
 # `test-support` and `test-seal` features, on this edge alone.
 busbar-contract = { workspace = true, features = ["test-support", "test-seal"] }

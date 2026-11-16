@@ -31,6 +31,12 @@ license = "Apache-2.0"
 publish = false
 repository = "https://github.com/GetBusbar/busbar-auth-ldap"
 
+# ci/plugin-checks check 4: the member features that are test-only (named test*, or forwarding to
+# busbar-contract's test-support/abi-scan/test-seal or to busbar-plugin-loader/-test). This repository
+# has none: its one feature, `dropped-in`, is the shipped door.
+[workspace.metadata.busbar]
+test-only-features = []
+
 # The ONE fleet clippy allowance (coordinator ruling (a), 2026-10-19): every plugin-built ABI literal
 # spreads `..Type::ZERO` (the zero-spread guard, busbar #1207), which a literal naming every field
 # today trips as needless_update. Members take it with `[lints] workspace = true`.
@@ -52,9 +58,10 @@ stable_sort_primitive = "deny"
 cloned_instead_of_copied = "deny"
 
 [workspace.dependencies]
-busbar-contract = { git = "https://github.com/GetBusbar/busbar", rev = "28352ebe6215b0a96be51b85954502dc5b1db7af" }
-busbar-plugin-loader = { git = "https://github.com/GetBusbar/busbar", rev = "28352ebe6215b0a96be51b85954502dc5b1db7af" }
-"busbar-core-connector" = { "features" = ["test-support"], "git" = "https://github.com/GetBusbar/busbar", "rev" = "7d5dce5c900b9af025b2de1d26861ec993bac956" }
+busbar-contract = { git = "https://github.com/GetBusbar/busbar", rev = "dee8d92de9979c35756184bf5b430ebf5d9c3c16" }
+busbar-plugin-loader = { git = "https://github.com/GetBusbar/busbar", rev = "dee8d92de9979c35756184bf5b430ebf5d9c3c16" }
+busbar-plugin-test = { git = "https://github.com/GetBusbar/busbar", rev = "dee8d92de9979c35756184bf5b430ebf5d9c3c16" }
+"busbar-core-connector" = { "features" = ["test-support"], "git" = "https://github.com/GetBusbar/busbar", "rev" = "1ef1d27e6a0f3c835d6792db8a2cd17edc5e13d4" }
 # busbar's root [workspace.dependencies], third-party rows, at 767e236d8b98e04805366b11dac31446d7723dba
 arc-swap = "1"
 async-trait = "0.1"
