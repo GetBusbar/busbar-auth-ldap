@@ -56,7 +56,7 @@ fn the_submitted_credential_is_read_off_the_records() {
     let got = read_submitted(input.as_bytes());
     assert_eq!(got.username.as_deref(), Some("alice"));
     assert_eq!(
-        got.password.as_ref().map(|p| p.as_bytes()),
+        got.password.as_ref().map(|p| p.as_slice()),
         Some(&b"pw"[..])
     );
     assert!(got.unreadable.is_none());
