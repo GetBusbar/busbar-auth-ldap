@@ -856,3 +856,22 @@ fn the_sized_search_request_is_the_nested_one_byte_for_byte() {
         Err(crate::filter::PARSE_ERROR)
     );
 }
+
+/// BIND owns shared SDK custody even when a password crosses the growth threshold.
+#[test]
+fn a_long_bind_message_uses_shared_secure_custody() {
+    let password = "p".repeat(4097);
+    let message: busbar_plugin_abi::secure::SecureVec =
+        super::simple_bind(17, "cn=long,dc=x", &Secret::copied(password.as_bytes()));
+    let (outer, rest) = ber::expect(&message, ber::SEQUENCE, "message").expect("message");
+    assert!(rest.is_empty());
+    let (_, after_id) = ber::expect(outer, ber::INTEGER, "id").expect("id");
+    let (bind, rest) = ber::expect(after_id, 0x60, "bind").expect("bind");
+    assert!(rest.is_empty());
+    let (_, after_version) = ber::expect(bind, ber::INTEGER, "version").expect("version");
+    let (dn, after_dn) = ber::expect(after_version, ber::OCTET_STRING, "dn").expect("dn");
+    assert_eq!(dn, b"cn=long,dc=x");
+    let (encoded_password, rest) = ber::expect(after_dn, 0x80, "password").expect("password");
+    assert!(rest.is_empty());
+    assert_eq!(encoded_password, password.as_bytes());
+}
