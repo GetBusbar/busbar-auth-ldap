@@ -60,8 +60,8 @@ stable_sort_primitive = "deny"
 cloned_instead_of_copied = "deny"
 
 [workspace.dependencies]
-busbar-plugin-abi = { git = "https://github.com/GetBusbar/busbar.git", rev = "0f36542c0fe5945bea6bca9a505d22dd9307abb9" }
-busbar-plugin-test = { git = "https://github.com/GetBusbar/busbar.git", rev = "0f36542c0fe5945bea6bca9a505d22dd9307abb9" }
+busbar-plugin-abi = { git = "https://github.com/GetBusbar/busbar.git", rev = "d5c301149e3794aa0c5aec7004699ff1ff8050eb" }
+busbar-plugin-test = { git = "https://github.com/GetBusbar/busbar.git", rev = "d5c301149e3794aa0c5aec7004699ff1ff8050eb" }
 # busbar's root [workspace.dependencies], third-party rows, at 767e236d8b98e04805366b11dac31446d7723dba
 arc-swap = "1"
 async-trait = "0.1"
@@ -166,10 +166,10 @@ ulid = "1"
 # in serde-saphyr and granit-parser. A [patch] is effective only at the consuming workspace root, so
 # every workspace linking busbar-contract carries core's two YAML rows (busbar Cargo.toml [patch.crates-io]).
 [patch.'https://github.com/GetBusbar/busbar']
-busbar-crypto-backend = { git = "https://github.com/GetBusbar/busbar.git", rev = "0f36542c0fe5945bea6bca9a505d22dd9307abb9", version = "=1.6.0" }
+busbar-crypto-backend = { git = "https://github.com/GetBusbar/busbar.git", rev = "d5c301149e3794aa0c5aec7004699ff1ff8050eb", version = "=1.6.0" }
 
 [patch.crates-io]
-# BEGIN RENDERED by `busbar-release plugin heal` from GetBusbar/busbar dde67baae1753d8cf5a438273ccfc387bb430ffa Cargo.toml [patch.crates-io], the rows this Cargo.lock reaches; a hand edit inside is overwritten
+# BEGIN RENDERED by `busbar-release plugin heal` from GetBusbar/busbar f62314a691b50fcf5401a282bd331e15662fef49 Cargo.toml [patch.crates-io], the rows this Cargo.lock reaches; a hand edit inside is overwritten
 # Dependency patches are effective only at the consuming workspace root.
 aws-lc-sys = { git = "https://github.com/MattJackson/aws-lc-sys", rev = "3469edb189e0cc2fab40e88f551713a828a5d867" }
 jobserver = { git = "https://github.com/MattJackson/jobserver-rs", rev = "fbe3efc1acc11add04854cc093f97876e439e129" }

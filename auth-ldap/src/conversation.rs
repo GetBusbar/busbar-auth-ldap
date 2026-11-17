@@ -16,6 +16,7 @@
 //! connection the plugin holds the entry for, left bound as the service account, skips the service
 //! bind; a connection left bound as a user is never handed back (it is closed non-reusable).
 
+#[cfg(test)]
 use std::fmt::Write as _;
 use std::future::Future;
 
@@ -63,8 +64,33 @@ pub(crate) struct Url<'a> {
 }
 
 impl Url<'_> {
+    /// Decimal port text in its exact u16 protocol bound, without an owned target allocation.
+    pub(crate) fn port_text<'a>(&self, out: &'a mut [u8; 5]) -> &'a str {
+        let mut value = self.port;
+        let mut at = out.len();
+        loop {
+            at -= 1;
+            out[at] = b'0' + (value % 10) as u8;
+            value /= 10;
+            if value == 0 {
+                break;
+            }
+        }
+        std::str::from_utf8(&out[at..]).expect("decimal port bytes")
+    }
+
+    /// The unchanged host:port spelling, borrowed until the OPEN future completes.
+    pub(crate) fn target_parts<'a>(&'a self, port: &'a str) -> [&'a str; 4] {
+        if self.host.contains(':') {
+            ["[", self.host, "]:", port]
+        } else {
+            ["", self.host, ":", port]
+        }
+    }
+
     /// Write the stream's target into `out` (cleared first): `host:port`, `[v6]:port` for an IPv6
     /// literal.
+    #[cfg(test)]
     pub(crate) fn write_target(&self, out: &mut String) {
         out.clear();
         // Writing into a String cannot fail.

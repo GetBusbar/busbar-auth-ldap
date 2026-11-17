@@ -102,8 +102,6 @@ impl Pool {
 /// One LDAP directory as an auth instance.
 pub struct Ldap {
     module: LdapModule,
-    /// Immutable directory dial target, encoded once when the instance opens.
-    target: String,
     /// What `Open::settled` answers when the settings handed in were an older shape.
     settled: migrate::Settled,
     pool: Mutex<Pool>,
@@ -248,7 +246,11 @@ impl Ldap {
                 cert: None,
             },
         };
-        let opened = need::open(&self.target, tls, egress::OPERATOR_INFRASTRUCTURE).await;
+        let mut port_bytes = [0; 5];
+        let port = url.port_text(&mut port_bytes);
+        let target = url.target_parts(port);
+        let opened = need::open_parts(&target, tls, egress::OPERATOR_INFRASTRUCTURE).await;
+
         let opened = match opened {
             Ok(opened) => opened,
             Err(e) => {
@@ -328,14 +330,11 @@ impl Open for Ldap {
         }
         let module = LdapModule::new(cfg).map_err(config_refusal)?;
         let cfg = module.config();
-        let url = conversation::read_url(&cfg.url, cfg.start_tls).map_err(|why| {
+        conversation::read_url(&cfg.url, cfg.start_tls).map_err(|why| {
             config_refusal(crate::error_text(&format_args!("settings.url: {why}")))
         })?;
-        let mut target = String::new();
-        url.write_target(&mut target);
         Ok(Self {
             module,
-            target,
             settled,
             pool: Mutex::default(),
         })
@@ -347,15 +346,19 @@ impl Open for Ldap {
 
     fn check(_h: &Host, config: &[u8], ends: &mut Endpoints<'_>) -> Result<(), Fail> {
         let converted = migrate::convert(config).map_err(config_refusal)?;
-        let cfg = converted.cfg;
+        let module = LdapModule::new(converted.cfg).map_err(config_refusal)?;
+        let cfg = module.config();
         let url = conversation::read_url(&cfg.url, cfg.start_tls).map_err(|why| {
             config_refusal(crate::error_text(&format_args!("settings.url: {why}")))
         })?;
-        let mut target = String::new();
-        url.write_target(&mut target);
-        let flag = tls_flag(url.security);
-        LdapModule::new(cfg).map_err(config_refusal)?;
-        ends.open(&target, flag, egress::OPERATOR_INFRASTRUCTURE);
+        let mut port_bytes = [0; 5];
+        let port = url.port_text(&mut port_bytes);
+        let target = url.target_parts(port);
+        ends.open_parts(
+            &target,
+            tls_flag(url.security),
+            egress::OPERATOR_INFRASTRUCTURE,
+        );
         Ok(())
     }
 
