@@ -7,8 +7,8 @@
 #
 # One repo per plugin, every repo a twin: this workspace is exactly two crates, the logic (the rlib a
 # busbar build links) and the thin cdylib that packages it as a droppable `kind: auth` plugin
-# (crate `busbar-auth-ldap-plugin`). Its runtime busbar dependency is busbar-contract; busbar-plugin-loader
-# is dev-only for ordinary linked and dropped-in tests. All Git dependencies on
+# (crate `busbar-auth-ldap-plugin`). Its only runtime busbar dependency is busbar-plugin-abi (IF 15 rule 1a); busbar-plugin-test
+# is its one dev-only busbar dependency (rule 1b). All Git dependencies on
 # GetBusbar/busbar at the pin in `.busbar-ref`; no sibling-checkout path dependency ships in any manifest.
 #
 # THIRD-PARTY VERSIONS ARE THE FLEET'S, NOT THIS REPO'S. The table below is busbar's own root
@@ -35,7 +35,7 @@ repository = "https://github.com/GetBusbar/busbar-auth-ldap"
 
 # ci/plugin-checks check 4: the member features that are test-only (named test*, or forwarding to
 # busbar-contract's test-support/abi-scan/test-seal or to busbar-plugin-loader/-test). This repository
-# has none: its one feature, `dropped-in`, is the shipped door.
+# has none: its one feature, `dropped-in`, gates the shipped `busbar_plugin` export.
 [workspace.metadata.busbar]
 test-only-features = []
 
