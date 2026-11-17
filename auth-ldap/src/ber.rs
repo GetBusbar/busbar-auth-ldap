@@ -116,6 +116,43 @@ impl Sink for Vec<u8> {
     }
 }
 
+/// Secure BER output; the BIND encoder writes already-measured lengths front to back.
+impl Sink for busbar_plugin_abi::secure::SecureVec {
+    fn len(&self) -> usize {
+        Self::len(self)
+    }
+
+    fn push(&mut self, byte: u8) {
+        Self::push(self, byte).expect("BER byte allocation");
+    }
+
+    fn extend_from_slice(&mut self, bytes: &[u8]) {
+        Self::extend_from_slice(self, bytes);
+    }
+
+    fn truncate(&mut self, len: usize) {
+        Self::truncate(self, len);
+    }
+
+    fn close(&mut self, at: usize) {
+        let len = self.len() - at - 1;
+        if len < 0x80 {
+            self[at] = len as u8;
+            return;
+        }
+        let bytes = len.to_be_bytes();
+        let skip = bytes.iter().take_while(|b| **b == 0).count();
+        let used = bytes.len() - skip;
+        let old_len = self.len();
+        for _ in 0..used {
+            Self::push(self, 0).expect("BER length allocation");
+        }
+        self.copy_within(at + 1..old_len, at + 1 + used);
+        self[at] = 0x80 | used as u8;
+        self[at + 1..=at + used].copy_from_slice(&bytes[skip..]);
+    }
+}
+
 /// A [`Sink`] that writes nothing and counts what a buffer would hold.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Measure(usize);

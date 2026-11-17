@@ -22,8 +22,8 @@ use std::future::Future;
 use crate::ber;
 use crate::codec::{self, Message, Reply};
 use crate::notes::Notes;
-use crate::secret::Secret;
 use crate::{DirEntry, Found, Io, LdapBackend, SearchScope};
+use busbar_plugin_abi::secure::SecureVec;
 
 /// THE BYTE STREAM a conversation runs over: one host connection (or, in the tests, a script).
 pub(crate) trait Stream: Send {
@@ -32,7 +32,7 @@ pub(crate) trait Stream: Send {
     /// Appends what arrives (at most `max` bytes) to `buf`. `Ok(true)` = the far end closed.
     fn read(
         &mut self,
-        buf: &mut Vec<u8>,
+        buf: &mut SecureVec,
         max: u32,
     ) -> impl Future<Output = Result<bool, Io>> + Send;
     /// Secures the open stream (the host upgrades it to verified TLS).
@@ -221,7 +221,7 @@ pub(crate) struct Over<S: Stream> {
     security: Security,
     /// The connection is already upgraded (a pooled in-band connection that kept its TLS).
     secured: bool,
-    inbound: Vec<u8>,
+    inbound: SecureVec,
     /// Reused non-secret StartTLS, search and unbind request encoding.
     request: Vec<u8>,
     next_id: i32,
@@ -239,7 +239,7 @@ impl<S: Stream> Over<S> {
             stream,
             security,
             secured,
-            inbound: Vec::new(),
+            inbound: SecureVec::new(),
             request: Vec::new(),
             next_id: 0,
             bound,
@@ -327,7 +327,7 @@ impl<S: Stream> Over<S> {
                         &mut self.notes,
                         wanted,
                     );
-                    self.inbound.drain(..n);
+                    self.inbound.consume(n);
                     return msg.map_err(|e| Io::Failed(error_text(&e)));
                 }
                 Ok(None) => {}
@@ -425,14 +425,14 @@ impl<S: Stream> LdapBackend for Over<S> {
         Ok(())
     }
 
-    async fn simple_bind(&mut self, dn: &str, password: &Secret) -> Result<u32, Io> {
+    async fn simple_bind(&mut self, dn: &str, password: &SecureVec) -> Result<u32, Io> {
         // A bind of any kind leaves the session's identity unknown until it is known to have succeeded as the
         // service account (`LdapBackend::serving`).
         self.bound = Bound::Unknown;
         let id = self.next_id();
         let mut op = Op::new(id);
         let message = codec::simple_bind(id, dn, password);
-        self.put(message.as_bytes()).await?;
+        self.put(message.as_slice()).await?;
         drop(message);
         match self.reply(&mut op, &any_attribute).await? {
             Reply::Bind(r) => {
@@ -521,7 +521,7 @@ impl<S: Stream> LdapBackend for Over<S> {
         }
     }
 
-    async fn conclude(&mut self, service: Option<(&str, &Secret)>) -> Result<(), Io> {
+    async fn conclude(&mut self, service: Option<(&str, &SecureVec)>) -> Result<(), Io> {
         // Search-then-bind: re-bind as the service account so the connection goes back to the pool in the
         // state the plugin records (IF §6.1 rule (d)); a failed re-bind closes it instead.
         if let Some((dn, password)) = service {

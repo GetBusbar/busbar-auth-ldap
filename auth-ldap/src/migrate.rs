@@ -19,11 +19,11 @@
 
 use busbar_plugin_abi::records::{core_cfg, settled, Full, Out};
 
-use crate::secret::Secret;
 use crate::{
     check_settings, escape_filter_value, filter_parses, parse_settings, LdapConfig,
     ServicePassword, SAMPLE_USERNAME,
 };
+use busbar_plugin_abi::secure::SecureVec;
 
 /// The slot of `bind_service_password` in the answered CONFIG (RFC 6901), the D_SECRET_PATH this plugin declares.
 pub(crate) const PASSWORD_SLOT: &str = "/bind_service_password";
@@ -131,8 +131,10 @@ impl Converted {
     /// Splits the conversion into the settings the instance runs on, what `Open::settled` answers, and the report.
     pub(crate) fn into_parts(self) -> Result<(LdapConfig, Settled, Vec<String>), String> {
         let bag = if self.changed {
+            // sonic-rs requires its WriteExt sink; secure first-byte serialization remains a
+            // shared producer gap. Adopt the existing completed serialization for custody.
             let bytes = sonic_rs::to_vec(&self.cfg).map_err(|e| format!("settings: {e}"))?;
-            Some(Secret::new(bytes))
+            Some(SecureVec::from(bytes))
         } else {
             None
         };
@@ -148,7 +150,7 @@ impl Converted {
 /// What `Open::settled` answers: the canonical CONFIG (held wiped: it may carry a 1.5.5 literal password until
 /// core lifts it) and the core config the older settings held. Nothing when the bag was already canonical.
 pub(crate) struct Settled {
-    bag: Option<Secret>,
+    bag: Option<SecureVec>,
     timeout_ms: Option<u64>,
     lift: bool,
 }
@@ -159,7 +161,7 @@ impl Settled {
         let Some(bag) = &self.bag else {
             return Ok(());
         };
-        settled::config(w, bag.as_bytes())?;
+        settled::config(w, bag.as_slice())?;
         if let Some(ms) = self.timeout_ms {
             settled::core_cfg(
                 w,
