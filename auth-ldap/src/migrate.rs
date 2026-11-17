@@ -131,9 +131,10 @@ impl Converted {
     /// Splits the conversion into the settings the instance runs on, what `Open::settled` answers, and the report.
     pub(crate) fn into_parts(self) -> Result<(LdapConfig, Settled, Vec<String>), String> {
         let bag = if self.changed {
-            let mut bytes = SecureVec::new();
-            sonic_rs::to_writer(&mut bytes, &self.cfg).map_err(|e| format!("settings: {e}"))?;
-            Some(bytes)
+            // sonic-rs requires its WriteExt sink; secure first-byte serialization remains a
+            // shared producer gap. Adopt the existing completed serialization for custody.
+            let bytes = sonic_rs::to_vec(&self.cfg).map_err(|e| format!("settings: {e}"))?;
+            Some(SecureVec::from(bytes))
         } else {
             None
         };
