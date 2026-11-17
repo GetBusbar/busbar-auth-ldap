@@ -57,6 +57,7 @@ impl Notes {
     }
 
     /// The collected lines.
+    #[cfg(test)]
     pub(crate) fn lines(&self) -> &[Note] {
         &self.0
     }

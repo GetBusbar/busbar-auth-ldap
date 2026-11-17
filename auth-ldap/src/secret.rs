@@ -44,11 +44,6 @@ impl Secret {
         &self.0
     }
 
-    /// The held text, when it is UTF-8.
-    pub(crate) fn as_str(&self) -> Option<&str> {
-        std::str::from_utf8(&self.0).ok()
-    }
-
     /// The block a message is built into (reserve its whole size first: a regrowth would leave an unwiped copy).
     pub(crate) fn buffer(&mut self) -> &mut Vec<u8> {
         &mut self.0

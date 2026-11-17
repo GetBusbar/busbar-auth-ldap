@@ -16,7 +16,7 @@
 //! connection the plugin holds the entry for, left bound as the service account, skips the service
 //! bind; a connection left bound as a user is never handed back (it is closed non-reusable).
 
-use std::fmt::{self, Write as _};
+use std::fmt::Write as _;
 use std::future::Future;
 
 use crate::ber;
@@ -256,11 +256,6 @@ impl<S: Stream> Over<S> {
     /// The connection ended bound as the service account, healthy: it may be handed back (CLOSE reusable).
     pub(crate) fn reusable(&self) -> bool {
         !self.broken && matches!(self.bound, Bound::Service(_))
-    }
-
-    /// The lines the login produced.
-    pub(crate) fn notes_mut(&mut self) -> &mut Notes {
-        &mut self.notes
     }
 
     /// The lines the login produced, taken.
