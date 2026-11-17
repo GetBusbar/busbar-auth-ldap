@@ -219,7 +219,7 @@ fn settings_in_no_known_shape_are_refused() {
 fn retired_setting_refusals_do_not_name_the_removed_flag() {
     let mut ca = old_settings();
     ca["ca_cert_pem"] = json!("x");
-    let e = convert(&bag(&ca)).err().expect("refused");
+    let e = convert(&bag(&ca)).expect_err("refused");
     assert!(!e.contains("--migrate-config"), "{e}");
     assert!(!e.contains("allow_insecure_transport"), "{e}");
 }

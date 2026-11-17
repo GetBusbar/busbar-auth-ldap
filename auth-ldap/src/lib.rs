@@ -672,6 +672,7 @@ pub(crate) struct Identity {
 
 impl LdapModule {
     /// `validate`'s check of a settings blob: everything the blob earns on its own, with no secret in hand.
+    #[cfg(test)]
     pub fn validate_settings(settings: &[u8]) -> Result<(), String> {
         let cfg = parse_settings(settings)?;
         check_settings(&cfg)

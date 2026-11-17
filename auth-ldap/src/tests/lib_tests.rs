@@ -327,7 +327,6 @@ fn a_lone_backslash_username_is_refused() {
 }
 
 #[test]
-#[test]
 fn username_validation_allows_normal_names() {
     for ok in ["alice", "alice.smith", "a_b-c", "user@corp.example"] {
         assert!(validate_username(ok).is_ok(), "{ok} should be allowed");

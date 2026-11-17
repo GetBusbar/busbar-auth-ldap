@@ -855,8 +855,6 @@ fn entries(id: i64, dn: &str, attrs: &[(&str, &str)]) -> Vec<u8> {
 }
 
 /// Message ids run 1..=i32::MAX and then wrap to 1, never to 0 (an unsolicited notice) or below.
-
-/// Message ids run 1..=i32::MAX and then wrap to 1, never to 0 (an unsolicited notice) or below.
 #[test]
 fn message_ids_wrap_past_i32_max_to_one() {
     let mut over = Over::new(
