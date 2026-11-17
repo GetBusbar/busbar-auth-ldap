@@ -24,8 +24,8 @@ use busbar_plugin_abi::Auth;
 
 use crate::conversation::{self, Bound, Over, Security, Stream};
 use crate::notes::Notes;
-use crate::secret::Secret;
 use crate::{migrate, Io, LdapModule, Login, ServicePassword};
+use busbar_plugin_abi::secure::SecureVec;
 
 /// The settings schema `describe` hands core (IF §7.2: it covers every shape `check` accepts, the 1.5.5 ones
 /// included).
@@ -117,7 +117,7 @@ fn config_refusal(text: String) -> Fail {
 /// The credential a login submitted.
 struct Submitted {
     username: Option<String>,
-    password: Option<Secret>,
+    password: Option<SecureVec>,
     /// A field was present but not text.
     unreadable: Option<&'static str>,
 }
@@ -143,7 +143,7 @@ fn read_submitted(bytes: &[u8]) -> Submitted {
                 Ok(text) if text.chars().any(char::is_control) => {
                     submitted.unreadable = Some("the password field contains a control character");
                 }
-                Ok(text) => submitted.password = Some(Secret::copied(text.as_bytes())),
+                Ok(text) => submitted.password = Some(SecureVec::from(text.as_bytes())),
                 Err(_) => submitted.unreadable = Some("the password field is not UTF-8"),
             },
             _ => {}
@@ -171,7 +171,7 @@ impl Stream for HostStream {
         need::write(&self.conn, bytes).await.map_err(Io::Need)
     }
 
-    async fn read(&mut self, buf: &mut Vec<u8>, max: u32) -> Result<bool, Io> {
+    async fn read(&mut self, buf: &mut SecureVec, max: u32) -> Result<bool, Io> {
         need::read_into(&self.conn, max, buf)
             .await
             .map_err(Io::Need)
@@ -200,13 +200,12 @@ const fn tls_flag(security: Security) -> u32 {
 
 impl Ldap {
     /// The service account's password, resolved for one search-then-bind login.
-    async fn service_secret(&self) -> Result<Secret, Fail> {
+    async fn service_secret(&self) -> Result<SecureVec, Fail> {
         match &self.module.config().bind_service_password {
-            None => Ok(Secret::empty()),
-            Some(ServicePassword::Literal(text)) => Ok(Secret::copied(text.as_bytes())),
+            None => Ok(SecureVec::new()),
+            Some(ServicePassword::Literal(text)) => Ok(SecureVec::from(text.as_bytes())),
             Some(ServicePassword::Handle(slot)) => {
-                let value = need::secret(SecretHandle(slot.n)).await?;
-                Ok(Secret::copied(&value))
+                need::secret(SecretHandle(slot.n)).await.map_err(Fail::from)
             }
         }
     }
@@ -231,7 +230,7 @@ impl Ldap {
         let service = if search && submitted.password.is_some() {
             self.service_secret().await?
         } else {
-            Secret::empty()
+            SecureVec::new()
         };
 
         let sni = url.host;
@@ -321,12 +320,9 @@ impl Ldap {
 
 impl Open for Ldap {
     async fn open(h: &'static Host, config: ChainBytes) -> Result<Self, Fail> {
-        // The bag may hold a 1.5.5 literal password until core lifts it: held wiped.
-        let bag = Secret::new(config.to_vec());
-        let (cfg, settled, report) = migrate::convert(bag.as_bytes())
-            .and_then(migrate::Converted::into_parts)
+        let (cfg, settled, report) = config
+            .with(|bag| migrate::convert(bag).and_then(migrate::Converted::into_parts))
             .map_err(config_refusal)?;
-        drop(bag);
         for line in &report {
             h.log(level::WARN, line);
         }

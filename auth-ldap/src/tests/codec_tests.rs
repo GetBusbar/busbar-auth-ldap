@@ -13,7 +13,7 @@ use super::{
 };
 use crate::ber::{self, BerError};
 use crate::notes::Notes;
-use crate::secret::Secret;
+use busbar_plugin_abi::secure::SecureVec;
 
 /// Decode one whole message within a fresh [`DECODE_BUDGET`], as the first message of an operation.
 fn decode(bytes: &[u8]) -> Result<Message, BerError> {
@@ -365,8 +365,8 @@ fn an_overrunning_nested_length_fails_fast() {
 
 /// The BIND message as the wire carries it: the bytes above are 1.5.5's, so this BIND is held to them.
 fn bind(id: i32, dn: &str, password: &str) -> Vec<u8> {
-    super::simple_bind(id, dn, &Secret::copied(password.as_bytes()))
-        .as_bytes()
+    super::simple_bind(id, dn, &SecureVec::from(password.as_bytes()))
+        .as_slice()
         .to_vec()
 }
 
@@ -862,7 +862,7 @@ fn the_sized_search_request_is_the_nested_one_byte_for_byte() {
 fn a_long_bind_message_uses_shared_secure_custody() {
     let password = "p".repeat(4097);
     let message: busbar_plugin_abi::secure::SecureVec =
-        super::simple_bind(17, "cn=long,dc=x", &Secret::copied(password.as_bytes()));
+        super::simple_bind(17, "cn=long,dc=x", &SecureVec::from(password.as_bytes()));
     let (outer, rest) = ber::expect(&message, ber::SEQUENCE, "message").expect("message");
     assert!(rest.is_empty());
     let (_, after_id) = ber::expect(outer, ber::INTEGER, "id").expect("id");

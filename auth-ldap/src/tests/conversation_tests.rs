@@ -13,8 +13,8 @@ use futures::executor::block_on;
 
 use super::{Bound, Endpoint, Over, Security, Stream};
 use crate::notes::Notes;
-use crate::secret::Secret;
 use crate::{ber, codec, Io, LdapBackend, LdapConfig, LdapModule, Login, SearchScope};
+use busbar_plugin_abi::secure::SecureVec;
 
 /// THE DIRECTORY, as a stream: `replies` are handed out in order (one per read, `chunk` bytes at a time when
 /// set); once they run out the far end has closed.
@@ -46,7 +46,7 @@ impl Stream for Directory {
         Ok(())
     }
 
-    async fn read(&mut self, buf: &mut Vec<u8>, max: u32) -> Result<bool, Io> {
+    async fn read(&mut self, buf: &mut SecureVec, max: u32) -> Result<bool, Io> {
         let Some(mut next) = self.replies.pop_front() else {
             return Ok(true);
         };
@@ -116,8 +116,8 @@ const ALICE: &str = "uid=alice,ou=people,dc=corp,dc=example";
 
 /// The BIND message as the wire carries it.
 fn bind(id: i32, dn: &str, password: &str) -> Vec<u8> {
-    codec::simple_bind(id, dn, &Secret::copied(password.as_bytes()))
-        .as_bytes()
+    codec::simple_bind(id, dn, &SecureVec::from(password.as_bytes()))
+        .as_slice()
         .to_vec()
 }
 
@@ -159,14 +159,14 @@ struct Run {
 fn login_bound(m: &LdapModule, dir: Directory, password: &str, bound: Bound) -> Run {
     let url = super::read_url(&m.config().url, m.config().start_tls).expect("a readable URL");
     let service = match &m.config().bind_service_password {
-        Some(crate::ServicePassword::Literal(text)) => Secret::copied(text.as_bytes()),
-        _ => Secret::empty(),
+        Some(crate::ServicePassword::Literal(text)) => SecureVec::from(text.as_bytes()),
+        _ => SecureVec::new(),
     };
     let mut over = Over::new(dir, url.security, false, bound);
     let login = block_on(m.login_over(
         &mut over,
         Some("alice"),
-        Some(&Secret::copied(password.as_bytes())),
+        Some(&SecureVec::from(password.as_bytes())),
         &service,
     ));
     let (reusable, bound) = (over.reusable(), over.bound().clone());
@@ -352,8 +352,8 @@ fn an_already_secured_connection_skips_start_tls() {
     let got = block_on(m.login_over(
         &mut over,
         Some("alice"),
-        Some(&Secret::copied(b"pw")),
-        &Secret::empty(),
+        Some(&SecureVec::from(b"pw".as_slice())),
+        &SecureVec::new(),
     ));
     assert!(matches!(got, Login::Identity(_)), "{got:?}");
     let dir = over.into_stream();
@@ -558,7 +558,7 @@ fn a_search_keeps_at_most_two_entries() {
     );
     block_on(async {
         over.connect().await.expect("connects");
-        over.simple_bind("cn=svc,dc=x", &Secret::copied(b"pw"))
+        over.simple_bind("cn=svc,dc=x", &SecureVec::from(b"pw".as_slice()))
             .await
             .expect("binds");
         let got = over
@@ -760,7 +760,7 @@ fn an_operation_that_never_ends_its_messages_is_cut_off() {
         );
         block_on(async {
             over.connect().await.expect("connects");
-            over.simple_bind("cn=svc,dc=x", &Secret::copied(b"pw"))
+            over.simple_bind("cn=svc,dc=x", &SecureVec::from(b"pw".as_slice()))
                 .await
                 .expect("binds");
             match over
@@ -790,7 +790,7 @@ fn an_operation_reads_at_most_16_mib_in_all() {
     );
     block_on(async {
         over.connect().await.expect("connects");
-        over.simple_bind("cn=svc,dc=x", &Secret::copied(b"pw"))
+        over.simple_bind("cn=svc,dc=x", &SecureVec::from(b"pw".as_slice()))
             .await
             .expect("binds");
         match over

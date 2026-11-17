@@ -136,7 +136,7 @@ pub(crate) mod groups;
 pub(crate) mod ldap;
 pub(crate) mod migrate;
 pub(crate) mod notes;
-pub(crate) mod secret;
+use busbar_plugin_abi::secure::SecureVec;
 
 /// Test-only counters for the per-login work WASTE-AUTH-SECRETS W6 bounds: filter renders and
 /// directory entries cloned, on this thread.
@@ -687,8 +687,8 @@ impl LdapModule {
         &self,
         ldap: &mut B,
         username: Option<&str>,
-        password: Option<&secret::Secret>,
-        service: &secret::Secret,
+        password: Option<&SecureVec>,
+        service: &SecureVec,
     ) -> Login {
         let (Some(username), Some(password)) = (username, password) else {
             ldap.note().info(
@@ -950,7 +950,7 @@ pub(crate) trait LdapBackend: Send {
     fn simple_bind(
         &mut self,
         dn: &str,
-        password: &secret::Secret,
+        password: &SecureVec,
     ) -> impl Future<Output = Result<u32, Io>> + Send;
 
     /// Run a search and return the matched entries. `Err` is an operational failure (which includes a
@@ -980,7 +980,7 @@ pub(crate) trait LdapBackend: Send {
     /// as the service account so the connection goes back to the pool in a known state.
     fn conclude(
         &mut self,
-        service: Option<(&str, &secret::Secret)>,
+        service: Option<(&str, &SecureVec)>,
     ) -> impl Future<Output = Result<(), Io>> + Send {
         let _ = service;
         self.unbind()
@@ -1038,8 +1038,8 @@ impl LdapModule {
         &self,
         ldap: &mut B,
         username: &str,
-        password: &secret::Secret,
-        service: &secret::Secret,
+        password: &SecureVec,
+        service: &SecureVec,
     ) -> Result<Identity, BindError> {
         let plan = self.plan_login(ldap, username)?;
         self.identify_with(ldap, &plan, password, service).await
@@ -1088,8 +1088,8 @@ impl LdapModule {
         &self,
         ldap: &mut B,
         plan: &LoginPlan,
-        password: &secret::Secret,
-        service: &secret::Secret,
+        password: &SecureVec,
+        service: &SecureVec,
     ) -> Result<Identity, BindError> {
         ldap.connect()
             .await

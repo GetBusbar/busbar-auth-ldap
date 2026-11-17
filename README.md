@@ -271,7 +271,7 @@ BUSBAR_SIGN_KEY=<signing key> busbar-plugin-pack pack \
     --lib target/release/libbusbar_auth_ldap_plugin.so \
     --name busbar-auth-ldap --alias ldap --kind auth \
     --version 1.6.0 --publisher busbar \
-    --license Apache-2.0 \
+    \
     --out busbar-auth-ldap-1.6.0-x86_64-linux.tar.gz
 ```
 
@@ -281,7 +281,7 @@ same one.
 
 For local development without a signing key, `busbar-plugin-pack pack
 --allow-unsigned` produces a tarball busbar loads only under
-`plugins.trust.allow_unsigned: true`. Drop the resulting tarball into
+`plugins.trust.allow_untrusted: true`. Drop the resulting tarball into
 busbar's configured `plugins.dir`.
 
 ## Tests

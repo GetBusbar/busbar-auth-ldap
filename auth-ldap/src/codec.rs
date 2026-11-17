@@ -7,7 +7,7 @@
 //!
 //! Requests carry the encoding ldap3 writes: a SEARCH (never dereferencing aliases, no size or time
 //! limit, types and values), an UNBIND, and the StartTLS extended request. The simple BIND, which
-//! carries a password, is built into a block that is wiped when it drops ([`crate::secret::Secret`]).
+//! carries a password, is built into a block that is wiped when it drops ([`crate::SecureVec`]).
 //! Replies decode fail-closed ([`crate::ber`]): a malformed message,
 //! an overrunning nested length or a message past the 16 MiB cap is an error, never a panic.
 
@@ -16,8 +16,8 @@ use std::borrow::Cow;
 use crate::ber::{self, BerError, Tlv};
 use crate::filter;
 use crate::notes::Notes;
-use crate::secret::Secret;
 pub(crate) use crate::Entry;
+use busbar_plugin_abi::secure::SecureVec;
 
 /// The StartTLS extended operation's name (RFC 4511 §4.14.1).
 const START_TLS_OID: &str = "1.3.6.1.4.1.1466.20037";
@@ -86,21 +86,21 @@ fn begin_message(out: &mut Vec<u8>, id: i32) -> usize {
 /// password, so it is held like one. Every length is known before a byte is written, so the block is
 /// reserved to exactly the message's size and written once, front to back (a regrowth would leave a
 /// copy of the password behind, unwiped).
-pub(crate) fn simple_bind(id: i32, dn: &str, password: &Secret) -> Secret {
+pub(crate) fn simple_bind(id: i32, dn: &str, password: &SecureVec) -> SecureVec {
     let head = |n: usize| ber::tlv_len(n) - n;
     let bind_public = ber::int_len(3) + ber::tlv_len(dn.len()) + head(password.len());
     let op_len = bind_public + password.len();
     let content_len = ber::int_len(i64::from(id)) + head(op_len) + op_len;
-    let mut message = Secret::empty();
-    let out = message.buffer();
-    out.reserve_exact(ber::tlv_len(content_len));
+    let mut message =
+        SecureVec::with_capacity(ber::tlv_len(content_len)).expect("BIND message allocation");
+    let out = &mut message;
     ber::push_header(out, ber::SEQUENCE, content_len);
     ber::int(out, ber::INTEGER, i64::from(id));
     ber::push_header(out, 0x60, op_len); // BindRequest
     ber::int(out, ber::INTEGER, 3);
     ber::tlv(out, ber::OCTET_STRING, dn.as_bytes());
     ber::push_header(out, 0x80, password.len()); // authentication: simple [0]
-    out.extend_from_slice(password.as_bytes());
+    out.extend_from_slice(password.as_slice());
     message
 }
 

@@ -9,11 +9,11 @@
 
 use crate::groups::{escape_filter, first_cn, roles_from_group_dns, validate_username};
 use crate::notes::Notes;
-use crate::secret::Secret;
 use crate::{
     principal_id, BindError, DirEntry, Identity, Io, LdapBackend, LdapConfig, LdapModule, Login,
     RoleFrom, SearchScope,
 };
+use busbar_plugin_abi::secure::SecureVec;
 use futures::executor::block_on;
 use std::collections::HashMap;
 
@@ -27,13 +27,13 @@ impl LdapModule {
         password: &str,
     ) -> Result<Identity, BindError> {
         let service = match &self.config().bind_service_password {
-            Some(crate::ServicePassword::Literal(text)) => Secret::copied(text.as_bytes()),
-            _ => Secret::empty(),
+            Some(crate::ServicePassword::Literal(text)) => SecureVec::from(text.as_bytes()),
+            _ => SecureVec::new(),
         };
         block_on(self.bind_and_identify(
             ldap,
             username,
-            &Secret::copied(password.as_bytes()),
+            &SecureVec::from(password.as_bytes()),
             &service,
         ))
     }
@@ -569,9 +569,9 @@ impl LdapBackend for FakeLdap {
         self.connects += 1;
         Ok(())
     }
-    async fn simple_bind(&mut self, dn: &str, password: &Secret) -> Result<u32, Io> {
+    async fn simple_bind(&mut self, dn: &str, password: &SecureVec) -> Result<u32, Io> {
         let password =
-            String::from_utf8(password.as_bytes().to_vec()).expect("a test password is text");
+            String::from_utf8(password.as_slice().to_vec()).expect("a test password is text");
         let password = password.as_str();
         self.binds.push(dn.to_string());
         self.bind_pairs.push((dn.to_string(), password.to_string()));
@@ -1330,8 +1330,8 @@ fn login_refuses_missing_or_empty_credentials_before_the_directory() {
     let m = LdapModule::new(base_cfg()).unwrap();
     let login = |u: Option<&str>, p: Option<&str>| {
         let mut fake = FakeLdap::default();
-        let password = p.map(|p| Secret::copied(p.as_bytes()));
-        let got = block_on(m.login_over(&mut fake, u, password.as_ref(), &Secret::empty()));
+        let password = p.map(|p| SecureVec::from(p.as_bytes()));
+        let got = block_on(m.login_over(&mut fake, u, password.as_ref(), &SecureVec::new()));
         (got, fake)
     };
     let (got, fake) = login(None, None);
@@ -1368,8 +1368,8 @@ fn login_over_maps_what_the_directory_said() {
         block_on(m.login_over(
             fake,
             Some("alice"),
-            Some(&Secret::copied(b"pw")),
-            &Secret::empty(),
+            Some(&SecureVec::from(b"pw".as_slice())),
+            &SecureVec::new(),
         ))
     };
     let mut wrong = FakeLdap {
@@ -1480,7 +1480,7 @@ fn a_pooled_connection_bound_as_the_service_skips_the_service_bind() {
         async fn connect(&mut self) -> Result<(), Io> {
             self.0.connect().await
         }
-        async fn simple_bind(&mut self, dn: &str, password: &Secret) -> Result<u32, Io> {
+        async fn simple_bind(&mut self, dn: &str, password: &SecureVec) -> Result<u32, Io> {
             self.0.simple_bind(dn, password).await
         }
         async fn search(
