@@ -918,3 +918,22 @@ fn a_4096_value_group_read_clones_no_entry() {
         "no kept entry is cloned"
     );
 }
+
+#[test]
+fn borrowed_target_parts_match_directory_targets_at_port_boundaries() {
+    for host in ["directory.test", "127.0.0.1", "::1", "2001:db8::1"] {
+        for port in [0, 9, 10, 99, 100, 389, 636, 65535] {
+            let url = super::Url {
+                host,
+                port,
+                security: Security::Plain,
+            };
+            let mut expected = String::new();
+            url.write_target(&mut expected);
+            let mut port_bytes = [0; 5];
+            let port = url.port_text(&mut port_bytes);
+            let parts = url.target_parts(port);
+            assert_eq!(parts.concat(), expected);
+        }
+    }
+}
