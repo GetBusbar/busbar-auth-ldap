@@ -60,8 +60,8 @@ stable_sort_primitive = "deny"
 cloned_instead_of_copied = "deny"
 
 [workspace.dependencies]
-busbar-plugin-abi = { git = "https://github.com/GetBusbar/busbar.git", rev = "46a818152be4ece2542e177637591537482dea1a" }
-busbar-plugin-test = { git = "https://github.com/GetBusbar/busbar.git", rev = "46a818152be4ece2542e177637591537482dea1a" }
+busbar-plugin-abi = { git = "https://github.com/GetBusbar/busbar.git", rev = "b43e2593c15b1628724fd22998aa6f988c809572" }
+busbar-plugin-test = { git = "https://github.com/GetBusbar/busbar.git", rev = "b43e2593c15b1628724fd22998aa6f988c809572" }
 # busbar's root [workspace.dependencies], third-party rows, at 767e236d8b98e04805366b11dac31446d7723dba
 arc-swap = "1"
 async-trait = "0.1"
@@ -166,15 +166,19 @@ ulid = "1"
 # in serde-saphyr and granit-parser. A [patch] is effective only at the consuming workspace root, so
 # every workspace linking busbar-contract carries core's two YAML rows (busbar Cargo.toml [patch.crates-io]).
 [patch.'https://github.com/GetBusbar/busbar']
-busbar-crypto-backend = { git = "https://github.com/GetBusbar/busbar.git", rev = "46a818152be4ece2542e177637591537482dea1a", version = "=1.6.0" }
+busbar-crypto-backend = { git = "https://github.com/GetBusbar/busbar.git", rev = "b43e2593c15b1628724fd22998aa6f988c809572", version = "=1.6.0" }
 
 [patch.crates-io]
-# BEGIN RENDERED by `busbar-release plugin heal` from GetBusbar/busbar 33574870db625bd0dd2f9d821f25e740e1f5ad28 Cargo.toml [patch.crates-io], the rows this Cargo.lock reaches; a hand edit inside is overwritten
+# BEGIN RENDERED by `busbar-release plugin heal` from GetBusbar/busbar 0e2eb88c4dd50e97bbf3f83ed5bbdc0aa2a3bd4e Cargo.toml [patch.crates-io], the rows this Cargo.lock reaches; a hand edit inside is overwritten
+# Adopted funded TLS output/ticket storage and actual wire provenance.
+rustls = { git = "https://github.com/MattJackson/rustls", rev = "02181ad51e81f9cb33a0648117b03039274716a3" }
 # Dependency patches are effective only at the consuming workspace root.
 aws-lc-sys = { git = "https://github.com/MattJackson/aws-lc-sys", rev = "3469edb189e0cc2fab40e88f551713a828a5d867" }
 jobserver = { git = "https://github.com/MattJackson/jobserver-rs", rev = "fbe3efc1acc11add04854cc093f97876e439e129" }
 dunce = { git = "https://github.com/MattJackson/dunce", rev = "bb4757b8dffd9bdc619ce1fda1a147bd53e7b29d" }
 fs_extra = { git = "https://github.com/MattJackson/fs_extra", rev = "70f47864db8ae763979f47cde6785449cd790dad" }
+# Native HTTP allocation projection and serializer provenance (adopted transport cohort).
+http = { git = "https://github.com/MattJackson/http", rev = "904f4519b5f27a0424b121a4828640c741efcd95" }
 # YAML: serde-saphyr and granit-parser carry busbar's opt-in serde_yaml-compatibility options
 # (null_scalars_as_text, lowercase_radix_prefixes_only, bom_inside_document_as_content), offered
 # upstream; forks of the exact published versions plus those commits.
