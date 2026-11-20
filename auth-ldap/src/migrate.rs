@@ -20,7 +20,7 @@
 use busbar_plugin_abi::records::{core_cfg, settled, Full, Out};
 
 use crate::{
-    check_settings, escape_filter_value, filter_parses, parse_settings, LdapConfig,
+    check_settings, escape_filter_value, filter_parses, json_words, parse_settings, LdapConfig,
     ServicePassword, SAMPLE_USERNAME,
 };
 use busbar_plugin_abi::secure::SecureVec;
@@ -133,7 +133,8 @@ impl Converted {
         let bag = if self.changed {
             // sonic-rs requires its WriteExt sink; secure first-byte serialization remains a
             // shared producer gap. Adopt the existing completed serialization for custody.
-            let bytes = sonic_rs::to_vec(&self.cfg).map_err(|e| format!("settings: {e}"))?;
+            let bytes =
+                sonic_rs::to_vec(&self.cfg).map_err(|e| format!("settings: {}", json_words(&e)))?;
             Some(SecureVec::from(bytes))
         } else {
             None
