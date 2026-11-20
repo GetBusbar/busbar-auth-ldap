@@ -157,19 +157,19 @@ struct Run {
 
 /// One login of `alice` with `password` over `dir`, on a connection that arrived `bound`.
 fn login_bound(m: &LdapModule, dir: Directory, password: &str, bound: Bound) -> Run {
-    let url = super::read_url(&m.config().url, m.config().start_tls).expect("a readable URL");
+    let url = m.url();
     let service = match &m.config().bind_service_password {
-        Some(crate::ServicePassword::Literal(text)) => SecureVec::from(text.as_bytes()),
+        Some(crate::ServicePassword::Literal(text)) => text.clone(),
         _ => SecureVec::new(),
     };
     let mut over = Over::new(dir, url.security, false, bound);
-    let login = block_on(m.login_over(
+    let login = block_on(m.login(
         &mut over,
         Some("alice"),
         Some(&SecureVec::from(password.as_bytes())),
         &service,
     ));
-    let (reusable, bound) = (over.reusable(), over.bound().clone());
+    let (reusable, bound) = (over.reusable(), over.bound);
     let notes = over.take_notes();
     Run {
         login,
@@ -349,7 +349,7 @@ fn an_already_secured_connection_skips_start_tls() {
         true,
         Bound::Unknown,
     );
-    let got = block_on(m.login_over(
+    let got = block_on(m.login(
         &mut over,
         Some("alice"),
         Some(&SecureVec::from(b"pw".as_slice())),
@@ -467,10 +467,7 @@ fn search_then_bind_speaks_in_1_5_5s_order() {
     .concat();
     assert_eq!(run.dir.written, want);
     assert!(run.reusable, "bound as the service account, healthy");
-    assert_eq!(
-        run.bound,
-        Bound::Service("cn=svc,dc=corp,dc=example".to_string())
-    );
+    assert_eq!(run.bound, Bound::Service);
 }
 
 /// IF §6.1 (b): a pooled connection the plugin holds the entry for, left bound as the service account, skips the
@@ -486,12 +483,7 @@ fn a_pooled_connection_bound_as_the_service_skips_the_service_bind() {
         done(3, 0),
         bind_response(4, 0),
     ];
-    let run = login_bound(
-        &m,
-        Directory::new(replies),
-        "pw",
-        Bound::Service("cn=svc,dc=corp,dc=example".to_string()),
-    );
+    let run = login_bound(&m, Directory::new(replies), "pw", Bound::Service);
     assert!(matches!(run.login, Login::Identity(_)), "{:?}", run.login);
     let want = [
         codec::search(
@@ -536,6 +528,30 @@ fn a_connection_left_bound_as_a_user_is_never_reusable() {
     assert!(matches!(run.login, Login::Identity(_)), "{:?}", run.login);
     assert!(!run.reusable);
     assert_eq!(run.bound, Bound::Unknown);
+}
+
+/// IF §6.1 (d): a connection is handed back only in step. An operation cut off before its answer (a flood of
+/// messages, or the directory's notice that it ends the session) leaves the stream out of step, so the
+/// connection is closed, never pooled, though the session is still bound as the service account.
+#[test]
+fn a_connection_cut_off_mid_operation_is_never_reusable() {
+    let m = search_module("ldap://127.0.0.1");
+    let flood: Vec<Vec<u8>> = (0..2000).map(|_| done(77, 0)).collect();
+    let run = login_bound(&m, Directory::new(flood), "pw", Bound::Service);
+    assert!(matches!(run.login, Login::Outage(_)), "{:?}", run.login);
+    assert!(
+        !run.reusable,
+        "the cut-off search's replies are still unread on the stream"
+    );
+
+    let run = login_bound(
+        &m,
+        Directory::new(vec![extended(0, 52)]),
+        "pw",
+        Bound::Service,
+    );
+    assert!(matches!(run.login, Login::Outage(_)), "{:?}", run.login);
+    assert!(!run.reusable, "the directory ended the session");
 }
 
 /// A search keeps at most two entries (the module needs only whether a second exists); the rest are read and
@@ -601,6 +617,14 @@ fn a_search_reference_is_skipped() {
     };
     assert_eq!(p.subject, format!("ldap:{ALICE}"));
     assert_eq!(p.roles, vec!["admins".to_string()]);
+    // One line per search, with its count: never one per reference.
+    assert_eq!(
+        run.notes.count("reference-skipped"),
+        2,
+        "{:?}",
+        run.notes.lines()
+    );
+    assert!(run.notes.contains("2 search references skipped"));
 
     let dir = Directory::new(vec![
         bind_response(1, 0),
@@ -882,21 +906,17 @@ fn a_login_builds_its_prologue_once() {
         done(4, 0),
         bind_response(5, 0),
     ]);
-    let before = crate::counts::snapshot();
+    let before = crate::counts::filter_renders();
     let run = login(&m, dir, "pw");
-    let after = crate::counts::snapshot();
+    let after = crate::counts::filter_renders();
     assert!(matches!(run.login, Login::Identity(_)), "{:?}", run.login);
-    assert_eq!(
-        after.filter_renders - before.filter_renders,
-        1,
-        "the filter renders once"
-    );
+    assert_eq!(after - before, 1, "the filter renders once");
 }
 
-/// WASTE-AUTH-SECRETS W6: a search's entries are kept once and read in place: a 4096-value group read clones no
-/// entry.
+/// A search's entries are kept once and read in place (outside the tests an entry cannot be copied at all:
+/// it is not `Clone`): a 4096-value group read maps every group to its role.
 #[test]
-fn a_4096_value_group_read_clones_no_entry() {
+fn a_4096_value_group_read_maps_every_group() {
     let m = module("ldap://127.0.0.1", serde_json::json!({}));
     let groups: Vec<String> = (0..4096).map(|i| format!("cn=g{i},dc=corp")).collect();
     let groups: Vec<&str> = groups.iter().map(String::as_str).collect();
@@ -905,17 +925,14 @@ fn a_4096_value_group_read_clones_no_entry() {
         entry(2, ALICE, "memberOf", &groups),
         done(2, 0),
     ]);
-    let before = crate::counts::snapshot();
     let run = login(&m, dir, "pw");
-    let after = crate::counts::snapshot();
     let Login::Identity(p) = run.login else {
         panic!("{:?}", run.login);
     };
-    assert!(!p.roles.is_empty(), "the groups were mapped to roles");
+    assert_eq!(p.roles.len(), 4096, "every group was mapped to its role");
     assert_eq!(
-        after.entry_clones - before.entry_clones,
-        0,
-        "no kept entry is cloned"
+        (p.roles[0].as_str(), p.roles[4095].as_str()),
+        ("g0", "g4095")
     );
 }
 

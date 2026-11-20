@@ -11,7 +11,7 @@
 //!   letter, then `;option`s; a value takes `\XX` escapes and never a raw NUL, `(`, `)` or `*`
 //!   (outside a substrings pattern).
 
-use crate::ber::{self, Measure, Sink};
+use crate::ber;
 
 /// Filter CHOICE tags (RFC 4511 §4.5.1).
 const AND: u8 = 0xa0;
@@ -51,22 +51,6 @@ pub const MAX_DEPTH: usize = 32;
 /// # Errors
 /// The filter does not parse.
 pub fn encode_into(filter: &str, out: &mut Vec<u8>) -> Result<(), &'static str> {
-    write(filter, out)
-}
-
-/// How many bytes [`encode_into`] writes for `filter`, or [`PARSE_ERROR`]: the same parse, counted
-/// instead of written, so a request is sized before a byte of it is written.
-///
-/// # Errors
-/// The filter does not parse.
-pub fn encoded_len(filter: &str) -> Result<usize, &'static str> {
-    let mut measure = Measure::default();
-    write(filter, &mut measure)?;
-    Ok(measure.len())
-}
-
-/// [`encode_into`] onto any [`Sink`].
-fn write(filter: &str, out: &mut (impl Sink + ?Sized)) -> Result<(), &'static str> {
     let mark = out.len();
     match self::filter(filter.as_bytes(), 1, out) {
         Some([]) => Ok(()),
@@ -93,10 +77,7 @@ pub fn encode(filter: &str) -> Result<Vec<u8>, &'static str> {
 type Parsed<'a> = Option<&'a [u8]>;
 
 /// Run `step`; when it fails, cut whatever it wrote back off `out`.
-fn attempt<'a, S: Sink + ?Sized>(
-    out: &mut S,
-    step: impl FnOnce(&mut S) -> Parsed<'a>,
-) -> Parsed<'a> {
+fn attempt<'a>(out: &mut Vec<u8>, step: impl FnOnce(&mut Vec<u8>) -> Parsed<'a>) -> Parsed<'a> {
     let mark = out.len();
     let rest = step(out);
     if rest.is_none() {
@@ -106,7 +87,7 @@ fn attempt<'a, S: Sink + ?Sized>(
 }
 
 /// A parenthesised filter at nesting level `depth` (1 = outermost).
-fn filter<'a, S: Sink + ?Sized>(i: &'a [u8], depth: usize, out: &mut S) -> Parsed<'a> {
+fn filter<'a>(i: &'a [u8], depth: usize, out: &mut Vec<u8>) -> Parsed<'a> {
     if depth > MAX_DEPTH {
         return None;
     }
@@ -117,7 +98,7 @@ fn filter<'a, S: Sink + ?Sized>(i: &'a [u8], depth: usize, out: &mut S) -> Parse
     })
 }
 
-fn filtercomp<'a, S: Sink + ?Sized>(i: &'a [u8], depth: usize, out: &mut S) -> Parsed<'a> {
+fn filtercomp<'a>(i: &'a [u8], depth: usize, out: &mut Vec<u8>) -> Parsed<'a> {
     attempt(out, |out| and_or(i, b'&', AND, depth, out))
         .or_else(|| attempt(out, |out| and_or(i, b'|', OR, depth, out)))
         .or_else(|| attempt(out, |out| not(i, depth, out)))
@@ -127,13 +108,7 @@ fn filtercomp<'a, S: Sink + ?Sized>(i: &'a [u8], depth: usize, out: &mut S) -> P
 /// An AND or OR of ONE OR MORE filters (RFC 4515 §3, `filterlist = 1*filter`): the empty `(&)` and
 /// `(|)` (RFC 4526's absolute true and false) are refused, never sent as a filter that matches
 /// everything or nothing.
-fn and_or<'a, S: Sink + ?Sized>(
-    i: &'a [u8],
-    op: u8,
-    tag: u8,
-    depth: usize,
-    out: &mut S,
-) -> Parsed<'a> {
+fn and_or<'a>(i: &'a [u8], op: u8, tag: u8, depth: usize, out: &mut Vec<u8>) -> Parsed<'a> {
     let mut i = i.strip_prefix(&[op])?;
     let at = ber::open(out, tag);
     let content = out.len();
@@ -147,7 +122,7 @@ fn and_or<'a, S: Sink + ?Sized>(
     Some(i)
 }
 
-fn not<'a, S: Sink + ?Sized>(i: &'a [u8], depth: usize, out: &mut S) -> Parsed<'a> {
+fn not<'a>(i: &'a [u8], depth: usize, out: &mut Vec<u8>) -> Parsed<'a> {
     let i = i.strip_prefix(b"!")?;
     let at = ber::open(out, NOT);
     let i = filter(i, depth + 1, out)?;
@@ -155,7 +130,7 @@ fn not<'a, S: Sink + ?Sized>(i: &'a [u8], depth: usize, out: &mut S) -> Parsed<'
     Some(i)
 }
 
-fn item<'a, S: Sink + ?Sized>(i: &'a [u8], out: &mut S) -> Parsed<'a> {
+fn item<'a>(i: &'a [u8], out: &mut Vec<u8>) -> Parsed<'a> {
     attempt(out, |out| eq(i, out))
         .or_else(|| attempt(out, |out| non_eq(i, out)))
         .or_else(|| extensible(i, out))
@@ -175,7 +150,7 @@ impl Value<'_> {
     }
 
     /// Append the decoded bytes.
-    fn push(&self, out: &mut (impl Sink + ?Sized)) {
+    fn push(&self, out: &mut Vec<u8>) {
         let mut k = 0;
         while k < self.raw.len() {
             if self.raw[k] == b'\\' {
@@ -191,20 +166,20 @@ impl Value<'_> {
     }
 
     /// Append the value as one element, its length that of the decoded bytes.
-    fn tlv(&self, out: &mut (impl Sink + ?Sized), tag: u8) {
+    fn tlv(&self, out: &mut Vec<u8>, tag: u8) {
         ber::push_header(out, tag, self.len);
         self.push(out);
     }
 }
 
 /// Two OCTET STRINGs (an AttributeValueAssertion) inside `tag`.
-fn assertion(out: &mut (impl Sink + ?Sized), tag: u8, attr: &[u8], value: &Value<'_>) {
+fn assertion(out: &mut Vec<u8>, tag: u8, attr: &[u8], value: &Value<'_>) {
     ber::push_header(out, tag, ber::tlv_len(attr.len()) + ber::tlv_len(value.len));
     ber::tlv(out, ber::OCTET_STRING, attr);
     value.tlv(out, ber::OCTET_STRING);
 }
 
-fn non_eq<'a, S: Sink + ?Sized>(i: &'a [u8], out: &mut S) -> Parsed<'a> {
+fn non_eq<'a>(i: &'a [u8], out: &mut Vec<u8>) -> Parsed<'a> {
     let (attr, i) = attributedescription(i)?;
     let (tag, i) = [
         (&b">="[..], GREATER_OR_EQUAL),
@@ -218,7 +193,7 @@ fn non_eq<'a, S: Sink + ?Sized>(i: &'a [u8], out: &mut S) -> Parsed<'a> {
     Some(i)
 }
 
-fn eq<'a, S: Sink + ?Sized>(i: &'a [u8], out: &mut S) -> Parsed<'a> {
+fn eq<'a>(i: &'a [u8], out: &mut Vec<u8>) -> Parsed<'a> {
     let (attr, i) = attributedescription(i)?;
     let i = i.strip_prefix(b"=")?;
     let (initial, mut i) = value(i)?;
@@ -227,8 +202,7 @@ fn eq<'a, S: Sink + ?Sized>(i: &'a [u8], out: &mut S) -> Parsed<'a> {
         return Some(i);
     }
     if initial.is_empty() {
-        // `attr=*`: presence, recognised before a byte is written, so nothing written is cut back
-        // (a request sized exactly never holds more than its final bytes).
+        // `attr=*`: presence, recognised before a byte is written, so nothing written is cut back.
         let (part, rest) = value(i.strip_prefix(b"*")?)?;
         if part.is_empty() && !rest.starts_with(b"*") {
             ber::tlv(out, PRESENT, attr);
@@ -260,7 +234,7 @@ fn eq<'a, S: Sink + ?Sized>(i: &'a [u8], out: &mut S) -> Parsed<'a> {
     Some(i)
 }
 
-fn extensible<'a, S: Sink + ?Sized>(i: &'a [u8], out: &mut S) -> Parsed<'a> {
+fn extensible<'a>(i: &'a [u8], out: &mut Vec<u8>) -> Parsed<'a> {
     attempt(out, |out| attr_dn_mrule(i, out)).or_else(|| dn_mrule(i, out))
 }
 
@@ -273,7 +247,7 @@ fn dnattrs(i: &[u8]) -> (bool, &[u8]) {
     }
 }
 
-fn attr_dn_mrule<'a, S: Sink + ?Sized>(i: &'a [u8], out: &mut S) -> Parsed<'a> {
+fn attr_dn_mrule<'a>(i: &'a [u8], out: &mut Vec<u8>) -> Parsed<'a> {
     let (attr, i) = attributedescription(i)?;
     let (dn, i) = dnattrs(i);
     let (mrule, i) = match i.strip_prefix(b":").and_then(attributetype) {
@@ -286,7 +260,7 @@ fn attr_dn_mrule<'a, S: Sink + ?Sized>(i: &'a [u8], out: &mut S) -> Parsed<'a> {
     Some(i)
 }
 
-fn dn_mrule<'a, S: Sink + ?Sized>(i: &'a [u8], out: &mut S) -> Parsed<'a> {
+fn dn_mrule<'a>(i: &'a [u8], out: &mut Vec<u8>) -> Parsed<'a> {
     let (dn, i) = dnattrs(i);
     let (mrule, i) = attributetype(i.strip_prefix(b":")?)?;
     let i = i.strip_prefix(b":=")?;
@@ -296,7 +270,7 @@ fn dn_mrule<'a, S: Sink + ?Sized>(i: &'a [u8], out: &mut S) -> Parsed<'a> {
 }
 
 fn extensible_tag(
-    out: &mut (impl Sink + ?Sized),
+    out: &mut Vec<u8>,
     mrule: Option<&[u8]>,
     attr: Option<&[u8]>,
     value: &Value<'_>,

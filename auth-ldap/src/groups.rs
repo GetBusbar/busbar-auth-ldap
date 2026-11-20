@@ -26,10 +26,9 @@ use crate::RoleFrom;
 pub fn roles_from_group_dns(group_dns: &[String], mode: RoleFrom) -> Vec<String> {
     let mut out = Vec::new();
     roles_of(
-        group_dns,
+        group_dns.iter().map(String::as_str),
         mode,
         &mut out,
-        &mut String::new(),
         &mut crate::notes::Notes::default(),
     );
     out
@@ -40,25 +39,22 @@ const MAX_ROLES: usize = crate::MAX_GROUP_VALUES + 1;
 
 /// Map the raw group-membership DN values off the directory to role strings,
 /// honoring [`RoleFrom`], de-duplicated and order-preserving, appended to the caller's `out` (the
-/// list the identity carries) with `scratch` the caller's text buffer for an unescaped CN. Generic
-/// over the string form: the module hands it the values borrowed from the directory's entry, so a
-/// group DN is never copied before it becomes its role.
-pub(crate) fn roles_of<S: AsRef<str>>(
-    group_dns: &[S],
+/// list the identity carries). The module hands it the values borrowed from the directory's entry,
+/// so a group DN is never copied before it becomes its role. A CN is unescaped into one buffer the
+/// call keeps and copied out once at its exact size, so a role is one allocation with no spare room.
+pub(crate) fn roles_of<'a>(
+    group_dns: impl Iterator<Item = &'a str>,
     mode: RoleFrom,
     out: &mut Vec<String>,
-    scratch: &mut String,
     notes: &mut crate::notes::Notes,
 ) {
-    out.reserve(group_dns.len().min(MAX_ROLES));
-
     let mut omitted = 0_usize;
-    for dn in group_dns.iter().take(MAX_ROLES) {
-        let dn = dn.as_ref();
+    let mut scratch = String::new();
+    for dn in group_dns.take(MAX_ROLES) {
         let role = match mode {
             RoleFrom::Cn => {
-                if first_cn_into(dn, scratch) && !scratch.is_empty() {
-                    crate::owned(scratch)
+                if first_cn_into(dn, &mut scratch) && !scratch.is_empty() {
+                    crate::owned(&scratch)
                 } else {
                     // A memberOf value with no usable CN (no CN RDN, or an empty one) falls back
                     // to the whole trimmed value so membership is never silently dropped.
@@ -287,12 +283,4 @@ pub fn escape_into(out: &mut String, value: &str) {
             _ => out.push(c),
         }
     }
-}
-
-/// [`escape_into`] into a String of its own (the tests' form).
-#[cfg(test)]
-pub fn escape_filter(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
-    escape_into(&mut out, value);
-    out
 }

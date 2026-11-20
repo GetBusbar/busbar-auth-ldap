@@ -5,7 +5,7 @@
 //! through the encoder under test), replies decoded, and every malformed reply an error — never a
 //! panic (OWNER-SIGNED difference 1).
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 use super::{
     decode_within, search, start_tls, unbind, Entry, LdapResult, Message, Reply, DECODE_BUDGET,
@@ -197,7 +197,7 @@ fn a_search_entry_keeps_its_text_values_and_warns_of_the_rest() {
             &[tlv(0x04, b"uid=alice,dc=x"), tlv(0x30, &attrs)].concat(),
         ),
     );
-    let want: HashMap<String, Vec<String>> = [
+    let want: BTreeMap<String, Vec<String>> = [
         (
             "memberOf".to_string(),
             vec!["cn=a,dc=x".to_string(), "cn=b,dc=x".to_string()],
@@ -816,11 +816,11 @@ fn optional_controls_and_extensions_remain_opaque_and_bounded() {
     assert!(matches!(decode(&wire), Err(BerError::Malformed(_))));
 }
 
-/// The search request is written once into a buffer of exactly its size, and its bytes are those
-/// of the nested encoder it replaced (each element built apart and copied into its parent), for
-/// every length form a field can take (short, one-octet and two-octet lengths) and every id width.
+/// The search request is written in place into one buffer, reserved once, and its bytes are those of
+/// the nested encoder it replaced (each element built apart and copied into its parent), for every
+/// length form a field can take (short, one-octet and two-octet lengths) and every id width.
 #[test]
-fn the_sized_search_request_is_the_nested_one_byte_for_byte() {
+fn the_search_request_written_in_place_is_the_nested_one_byte_for_byte() {
     let long_base = "dc=x,".repeat(60);
     let longer_base = "ou=y,".repeat(700);
     let long_attr = "a".repeat(200);
@@ -845,7 +845,9 @@ fn the_sized_search_request_is_the_nested_one_byte_for_byte() {
                         let want =
                             super::search_nested(id, base, scope, filter, attrs).expect("encodes");
                         assert_eq!(got, want, "id={id} base={} {filter}", base.len());
-                        assert_eq!(got.len(), got.capacity(), "one exact allocation");
+                        let fields: usize = attrs.iter().map(|a| ber::tlv_len(a.len())).sum();
+                        let reserved = 48 + ber::tlv_len(base.len()) + 2 * filter.len() + fields;
+                        assert!(got.len() <= reserved, "the one reservation holds it");
                     }
                 }
             }

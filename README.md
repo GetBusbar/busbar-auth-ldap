@@ -29,9 +29,8 @@ loaded in-process by busbar, or linked into a busbar build as a compiled-in row 
 header. It declares `login` alone, with the credential form (`FB_LOGIN_CREDENTIAL`), and states its
 one endpoint through `check` (TRANSPORT-SECURITY-POLICY).
 
-It is a **separate plugin from `busbar-auth-oidc`**, and takes a
-different shape: OIDC uses a redirect and token exchange, while LDAP is
-a direct credential flow where the
+It takes the credential-form shape of login: no redirect and no token
+exchange; LDAP is a direct credential flow where the
 plugin speaks the directory's wire protocol itself, as a sans-IO codec
 over a byte stream the host connector owns. The plugin opens no socket
 and does no TLS.
@@ -318,10 +317,9 @@ the R131 scan (`tests/abi_scan.rs`); no test holds `unsafe`.
    directory that cannot answer (connect, TLS, timeout) is FAILED, which core renders as an outage and may
    retry. Every deadline is core's (`limits.timeout_ms`); the plugin has no timer.
 
-Because LDAP is a login method rather than a data-plane bearer verifier,
-its tail states the login family alone (`CAP_LOGIN`, as
-`busbar-auth-github`'s): the host never calls `verify`, which answers
-REFUSED.
+Because LDAP is a login method rather than a bearer verifier on the
+request auth chain, its tail states the login family alone (`CAP_LOGIN`):
+the host never calls `verify`, which answers REFUSED.
 
 There is no `client_secret`: a credential method is not a confidential
 OAuth client, so `LdapConfig` has no such field and
@@ -329,7 +327,7 @@ OAuth client, so `LdapConfig` has no such field and
 
 ### Crates and codec
 
-This repo is a same-repo, 2-crate Cargo workspace, mirroring `auth-oidc`:
+This repo is a same-repo, 2-crate Cargo workspace:
 `auth-ldap/` (the `busbar-auth-ldap` library: the real LDAP BIND, group-read and role-mapping logic, and its
 `PLUGIN` header) and `auth-ldap-plugin/` (the `busbar-auth-ldap-plugin` cdylib, which only exports that header
 with `export!`). A custom build links the library crate and registers `busbar_auth_ldap::PLUGIN` as a

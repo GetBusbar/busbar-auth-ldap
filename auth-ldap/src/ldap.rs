@@ -10,7 +10,7 @@
 //! the session and the login state. What the plugin owns: the LDAP bytes ([`crate::codec`]), the bind and the
 //! group read ([`crate::LdapModule`]) and the bind identity of each pooled connection (IF §6.1, round 19).
 
-use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::sync::{Mutex, PoisonError};
 
 use busbar_plugin_abi::auth::{self, tag as auth_tag};
@@ -22,80 +22,39 @@ use busbar_plugin_abi::plugin::{Describe, Endpoints, Open};
 use busbar_plugin_abi::records::{tag, Full, Out, Records, Reply, Writer};
 use busbar_plugin_abi::Auth;
 
-use crate::conversation::{self, Bound, Over, Security, Stream};
+use crate::conversation::{Bound, Over, Security, Stream};
 use crate::notes::Notes;
-use crate::{migrate, Io, LdapModule, Login, ServicePassword};
+use crate::{migrate, Io, LdapModule, Login, LoginPlan, ServicePassword};
 use busbar_plugin_abi::secure::SecureVec;
 
 /// The settings schema `describe` hands core (IF §7.2: it covers every shape `check` accepts, the 1.5.5 ones
 /// included).
 pub(crate) const SETTINGS_SCHEMA: &str = include_str!("../settings.schema.json");
 
-/// The most pooled connections whose bind identity this instance remembers (IF §6.1: 64 is the template
-/// default). The oldest entry goes first.
+/// The most pooled connections this instance remembers as bound as its service account (IF §6.1: 64 is the
+/// template default). Core never reports a connection's retirement, hence the bound: the lowest id goes first
+/// (core mints an id when it dials and never reuses one).
 const POOL_ENTRIES: usize = 64;
 
-/// The bind identity of each pooled connection this instance has handed back, by pooled-conn id (IF §6.1,
-/// rules (a)-(e)). A pooled connection is held by one chain at a time, so a login takes its entry out on OPEN and
-/// puts it back just before CLOSE(REUSABLE).
+/// The pooled connections this instance handed back bound as its service account, by pooled-conn id (IF §6.1,
+/// rules (a)-(e)). A pooled connection is held by one chain at a time, so a login takes its id out on OPEN and
+/// puts it back just before CLOSE(REUSABLE). The identity itself is not kept: it is always this instance's
+/// `bind_service_dn`.
 #[derive(Default)]
-struct Pool {
-    entries: BTreeMap<u64, PoolEntry>,
-    oldest: Option<u64>,
-    newest: Option<u64>,
-}
-
-struct PoolEntry {
-    dn: String,
-    previous: Option<u64>,
-    next: Option<u64>,
-}
+struct Pool(BTreeSet<u64>);
 
 impl Pool {
-    /// Takes the identity kept for connection `id`, if the plugin holds one.
-    fn take(&mut self, id: u64) -> Option<String> {
-        let entry = self.entries.remove(&id)?;
-        if let Some(previous) = entry.previous {
-            if let Some(held) = self.entries.get_mut(&previous) {
-                held.next = entry.next;
-            }
-        } else {
-            self.oldest = entry.next;
-        }
-        if let Some(next) = entry.next {
-            if let Some(held) = self.entries.get_mut(&next) {
-                held.previous = entry.previous;
-            }
-        } else {
-            self.newest = entry.previous;
-        }
-        Some(entry.dn)
+    /// Whether connection `id` was handed back bound as the service account. It is forgotten.
+    fn take(&mut self, id: u64) -> bool {
+        self.0.remove(&id)
     }
 
-    /// Keeps `dn` as connection `id`'s bind identity, dropping the oldest entry at the bound.
-    fn put(&mut self, id: u64, dn: String) {
-        self.take(id);
-        if self.entries.len() >= POOL_ENTRIES {
-            if let Some(oldest) = self.oldest {
-                self.take(oldest);
-            }
+    /// Connection `id` goes back bound as the service account.
+    fn put(&mut self, id: u64) {
+        if self.0.len() >= POOL_ENTRIES && !self.0.contains(&id) {
+            self.0.pop_first();
         }
-        if let Some(newest) = self.newest {
-            if let Some(held) = self.entries.get_mut(&newest) {
-                held.next = Some(id);
-            }
-        } else {
-            self.oldest = Some(id);
-        }
-        self.entries.insert(
-            id,
-            PoolEntry {
-                dn,
-                previous: self.newest,
-                next: None,
-            },
-        );
-        self.newest = Some(id);
+        self.0.insert(id);
     }
 }
 
@@ -151,20 +110,13 @@ fn read_submitted(bytes: &[u8]) -> Submitted {
 }
 
 /// One host connection as the conversation's byte stream.
-struct HostStream {
+struct HostStream<'a> {
     conn: Conn,
     /// The directory's host name: the SNI of the StartTLS step (exactly the OPEN's, IF §6.1).
-    sni: String,
+    sni: &'a str,
 }
 
-impl HostStream {
-    /// The connection, to be closed.
-    fn into_conn(self) -> Conn {
-        self.conn
-    }
-}
-
-impl Stream for HostStream {
+impl Stream for HostStream<'_> {
     async fn write(&mut self, bytes: &[u8]) -> Result<(), Io> {
         need::write(&self.conn, bytes).await.map_err(Io::Need)
     }
@@ -177,7 +129,7 @@ impl Stream for HostStream {
 
     async fn secure(&mut self) -> Result<(), Io> {
         let tls = Tls::Required {
-            sni: &self.sni,
+            sni: self.sni,
             alpn: &[],
             trust: TrustHandle::NONE,
         };
@@ -201,7 +153,7 @@ impl Ldap {
     async fn service_secret(&self) -> Result<SecureVec, Fail> {
         match &self.module.config().bind_service_password {
             None => Ok(SecureVec::new()),
-            Some(ServicePassword::Literal(text)) => Ok(SecureVec::from(text.as_bytes())),
+            Some(ServicePassword::Literal(text)) => Ok(text.clone()),
             Some(ServicePassword::Handle(slot)) => {
                 need::secret(SecretHandle(slot.n)).await.map_err(Fail::from)
             }
@@ -212,23 +164,29 @@ impl Ldap {
         self.pool.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// One credential submission: OPEN, the conversation, CLOSE.
+    /// One credential submission: what the plugin refuses on its own, then OPEN, the conversation, CLOSE.
     async fn credential(&self, h: &'static Host, input: ChainBytes) -> Result<Reply, Fail> {
         let submitted = input.with(read_submitted);
         let mut notes = Notes::default();
-        if let Some(why) = submitted.unreadable {
+        // A submission the plugin refuses itself costs no secret step and no directory connection.
+        let plan = if let Some(why) = submitted.unreadable {
             notes.info("invalid-field", format_args!("login refused: {why}"));
+            None
+        } else {
+            self.module.plan(
+                &mut notes,
+                submitted.username.as_deref(),
+                submitted.password.as_ref(),
+            )
+        };
+        let Some((plan, password)) = plan else {
             notes.flush(h);
             return Err(Fail::refused(auth::BAD_CREDENTIAL));
-        }
-        let cfg = self.module.config();
-        let url = conversation::read_url(&cfg.url, cfg.start_tls)
-            .map_err(|why| Fail::failed_because(failed::F_INTERNAL, why))?;
-        let search = cfg.user_search_filter.is_some();
-        let service = if search && submitted.password.is_some() {
-            self.service_secret().await?
-        } else {
-            SecureVec::new()
+        };
+        let url = self.module.url();
+        let service = match plan {
+            LoginPlan::Search(_) => self.service_secret().await?,
+            LoginPlan::Direct(_) => SecureVec::new(),
         };
 
         let sni = url.host;
@@ -263,40 +221,32 @@ impl Ldap {
             }
         };
 
-        // IF §6.1 (b)/(c): a reused connection whose entry the plugin holds is bound as the identity it put
-        // back; one it does not hold is unknown (the next bind resets it).
-        let bound = if opened.reused {
-            self.pool()
-                .take(opened.pooled)
-                .map_or(Bound::Unknown, Bound::Service)
+        // IF §6.1 (b)/(c): a reused connection whose id the plugin holds is bound as the service account, as it
+        // was put back; one it does not hold is unknown (the next bind resets it).
+        let bound = if opened.reused && self.pool().take(opened.pooled) {
+            Bound::Service
         } else {
             Bound::Unknown
         };
         let stream = HostStream {
             conn: opened.conn,
-            sni: crate::owned(sni),
+            sni,
         };
         let mut over = Over::new(stream, url.security, opened.tls_done, bound);
 
         let login = self
             .module
-            .login_over(
-                &mut over,
-                submitted.username.as_deref(),
-                submitted.password.as_ref(),
-                &service,
-            )
+            .login_over(&mut over, &plan, password, &service)
             .await;
 
-        // IF §6.1 (d): hand the connection back only bound as the service account, healthy; the identity the
-        // plugin stores is the one CLOSE(REUSABLE) asserts.
+        // IF §6.1 (d): hand the connection back only bound as the service account, healthy: the state
+        // CLOSE(REUSABLE) asserts and the plugin remembers.
         let reusable = over.reusable();
-        if let (true, Bound::Service(dn)) = (reusable, over.bound()) {
-            self.pool().put(opened.pooled, dn.clone());
+        if reusable {
+            self.pool().put(opened.pooled);
         }
         notes.absorb(over.take_notes());
-        let conn = over.into_stream().into_conn();
-        if let Err(e) = need::close(conn, reusable).await {
+        if let Err(e) = need::close(over.into_stream().conn, reusable).await {
             notes.debug(
                 "close-failed",
                 format_args!("closing the directory connection: {e:?}"),
@@ -328,13 +278,8 @@ impl Open for Ldap {
         for line in &report {
             h.log(level::WARN, line);
         }
-        let module = LdapModule::new(cfg).map_err(config_refusal)?;
-        let cfg = module.config();
-        conversation::read_url(&cfg.url, cfg.start_tls).map_err(|why| {
-            config_refusal(crate::error_text(&format_args!("settings.url: {why}")))
-        })?;
         Ok(Self {
-            module,
+            module: LdapModule::checked(cfg).map_err(config_refusal)?,
             settled,
             pool: Mutex::default(),
         })
@@ -346,11 +291,8 @@ impl Open for Ldap {
 
     fn check(_h: &Host, config: &[u8], ends: &mut Endpoints<'_>) -> Result<(), Fail> {
         let converted = migrate::convert(config).map_err(config_refusal)?;
-        let module = LdapModule::new(converted.cfg).map_err(config_refusal)?;
-        let cfg = module.config();
-        let url = conversation::read_url(&cfg.url, cfg.start_tls).map_err(|why| {
-            config_refusal(crate::error_text(&format_args!("settings.url: {why}")))
-        })?;
+        let module = LdapModule::checked(converted.cfg).map_err(config_refusal)?;
+        let url = module.url();
         let mut port_bytes = [0; 5];
         let port = url.port_text(&mut port_bytes);
         let target = url.target_parts(port);

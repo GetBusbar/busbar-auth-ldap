@@ -46,11 +46,12 @@ fn released_settings_convert_without_disclosing_the_password() {
         .join("\n")
         .contains("MIGRATION_SECRET_CANARY"));
     // The literal stays in the answered CONFIG until core lifts it; the filter gained its parentheses.
-    assert_eq!(
-        converted.cfg.bind_service_password,
-        Some(ServicePassword::Literal(
-            "MIGRATION_SECRET_CANARY".to_string()
-        ))
+    assert!(
+        matches!(
+            &converted.cfg.bind_service_password,
+            Some(ServicePassword::Literal(text)) if text.as_slice() == b"MIGRATION_SECRET_CANARY"
+        ),
+        "the literal is kept"
     );
     assert_eq!(
         converted.cfg.user_search_filter.as_deref(),
@@ -102,10 +103,7 @@ fn allow_insecure_transport_is_dropped_with_its_3417_text() {
         assert!(converted.changed);
         assert_eq!(converted.timeout_ms, None, "it maps to no core config");
         assert!(converted.cfg.allow_insecure_transport.is_none());
-        assert!(converted
-            .report
-            .iter()
-            .any(|l| l == INSECURE_TRANSPORT_REMOVED));
+        assert!(converted.report.contains(&INSECURE_TRANSPORT_REMOVED));
         let out = serde_json::to_value(&converted.cfg).unwrap();
         assert!(out.get("allow_insecure_transport").is_none(), "{out}");
     }
