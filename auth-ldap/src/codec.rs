@@ -105,9 +105,9 @@ pub(crate) fn simple_bind(id: i32, dn: &str, password: &SecureVec) -> SecureVec 
 }
 
 /// A SEARCH under `base` at `scope` (`SCOPE_*`) for `filter`, asking for `attrs`, written into the
-/// caller's `out` (cleared first). Every length is known before a byte is written (the filter's
-/// from a counting parse), so `out` is reserved to exactly the message's size and the message is
-/// written once, front to back: no element is built apart and copied into its parent.
+/// caller's `out` (cleared first). The filter is parsed once, as it is written; each element is
+/// written in place (opened, filled, closed), none built apart and copied into its parent; and `out`
+/// is reserved once, to more than any encoding of these fields takes.
 ///
 /// # Errors
 /// The filter does not parse: [`filter::PARSE_ERROR`]. `out` is then left empty.
@@ -120,20 +120,11 @@ pub fn search_into(
     attrs: &[&str],
 ) -> Result<(), &'static str> {
     out.clear();
-    let filter_len = filter::encoded_len(filter)?;
-    let list_len: usize = attrs.iter().map(|a| ber::tlv_len(a.len())).sum();
-    let op_len = ber::tlv_len(base.len())
-        + ber::int_len(scope)
-        + ber::int_len(0) * 3
-        + ber::tlv_len(1)
-        + filter_len
-        + ber::tlv_len(list_len);
-    let content_len = ber::int_len(i64::from(id)) + ber::tlv_len(op_len);
-    let total = ber::tlv_len(content_len);
-    out.reserve_exact(total);
-    ber::push_header(out, ber::SEQUENCE, content_len);
-    ber::int(out, ber::INTEGER, i64::from(id));
-    ber::push_header(out, SEARCH_REQUEST, op_len);
+    // A filter's BER is under twice its text; every other field is its text and a short header.
+    let fields: usize = attrs.iter().map(|a| ber::tlv_len(a.len())).sum();
+    out.reserve(48 + ber::tlv_len(base.len()) + 2 * filter.len() + fields);
+    let message = begin_message(out, id);
+    let op = ber::open(out, SEARCH_REQUEST);
     ber::tlv(out, ber::OCTET_STRING, base.as_bytes());
     ber::int(out, ber::ENUMERATED, scope);
     ber::int(out, ber::ENUMERATED, 0);
@@ -144,11 +135,13 @@ pub fn search_into(
         out.clear();
         return Err(refused);
     }
-    ber::push_header(out, ber::SEQUENCE, list_len);
+    let list = ber::open(out, ber::SEQUENCE);
     for a in attrs {
         ber::tlv(out, ber::OCTET_STRING, a.as_bytes());
     }
-    debug_assert_eq!(out.len(), total, "sized exactly");
+    ber::close(out, list);
+    ber::close(out, op);
+    ber::close(out, message);
     Ok(())
 }
 
@@ -169,7 +162,7 @@ pub fn search(
     Ok(out)
 }
 
-/// [`search`] as it was built before it was sized up front (nested elements copied into their
+/// [`search`] as it was first built (nested elements copied into their
 /// parents): the oracle its bytes are pinned against.
 #[cfg(test)]
 pub(crate) fn search_nested(
@@ -377,7 +370,8 @@ impl std::fmt::Display for LdapResult {
 }
 
 /// What one reply message carries.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
+#[cfg_attr(test, derive(Clone))]
 pub enum Reply {
     /// A BindResponse.
     Bind(LdapResult),
@@ -390,12 +384,13 @@ pub enum Reply {
     /// An ExtendedResponse: its result (StartTLS and a Notice of Disconnection are judged on it
     /// alone; the responseName is not read).
     Extended(LdapResult),
-    /// Any other protocol op, by its tag.
-    Other(u8),
+    /// Any other protocol op.
+    Other,
 }
 
 /// One reply message: its message id and what it carries.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
+#[cfg_attr(test, derive(Clone))]
 pub struct Message {
     /// The messageID (0 = an unsolicited notification).
     pub id: i32,
@@ -602,7 +597,7 @@ pub fn decode_filtered(
         SEARCH_RESULT_REFERENCE => Reply::Reference,
         SEARCH_RESULT_DONE => Reply::Done(ldap_result(op.content, budget)?),
         EXTENDED_RESPONSE => Reply::Extended(ldap_result(op.content, budget)?),
-        other => Reply::Other(other),
+        _ => Reply::Other,
     };
     Ok(Message { id, reply })
 }

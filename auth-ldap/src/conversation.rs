@@ -210,13 +210,13 @@ const OP_BYTES_CAP: usize = 16 * 1024 * 1024;
 const READ_CHUNK: u32 = 16 * 1024;
 
 /// Whom the directory session on this connection is bound as, as far as this plugin knows.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Bound {
-    /// Not known (a fresh connection, or one reused whose entry the plugin no longer holds), or bound as a
+    /// Not known (a fresh connection, or one reused whose id the plugin no longer holds), or bound as a
     /// user, or a bind failed: the next bind must be made and the connection is never handed back.
     Unknown,
-    /// Bound as the service account whose DN this is.
-    Service(String),
+    /// Bound as this instance's service account (`bind_service_dn`).
+    Service,
 }
 
 /// What one operation in progress has used.
@@ -274,14 +274,9 @@ impl<S: Stream> Over<S> {
         }
     }
 
-    /// Whom the session is bound as now.
-    pub(crate) fn bound(&self) -> &Bound {
-        &self.bound
-    }
-
     /// The connection ended bound as the service account, healthy: it may be handed back (CLOSE reusable).
     pub(crate) fn reusable(&self) -> bool {
-        !self.broken && matches!(self.bound, Bound::Service(_))
+        !self.broken && self.bound == Bound::Service
     }
 
     /// The lines the login produced, taken.
@@ -375,17 +370,25 @@ impl<S: Stream> Over<S> {
     }
 
     /// The next message for the operation in progress: an unsolicited notice (id 0) ends it, a message for
-    /// another id is skipped. An entry keeps only the attributes `wanted` names.
+    /// another id is skipped. An entry keeps only the attributes `wanted` names. Any failure leaves the stream
+    /// out of step (replies unread, or the session ended), so it breaks the connection.
     async fn reply(
         &mut self,
         op: &mut Op,
         wanted: &(dyn Fn(&str) -> bool + Sync),
     ) -> Result<Reply, Io> {
+        let reply = self.next_reply(op, wanted).await;
+        self.broken |= reply.is_err();
+        reply
+    }
+
+    async fn next_reply(
+        &mut self,
+        op: &mut Op,
+        wanted: &(dyn Fn(&str) -> bool + Sync),
+    ) -> Result<Reply, Io> {
         loop {
-            let m = self
-                .receive_wanted(op, wanted)
-                .await
-                .inspect_err(|_| self.broken = true)?;
+            let m = self.receive_wanted(op, wanted).await?;
             op.received += 1;
             if op.received > MAX_MESSAGES {
                 return Err(Io::Failed(error_text(&format_args!(
@@ -507,23 +510,23 @@ impl<S: Stream> LdapBackend for Over<S> {
                         op.entries.push(e);
                     }
                 }
-                Reply::Done(r) if r.rc == 0 => return Ok(std::mem::take(&mut op.entries).into()),
                 Reply::Done(r) => {
-                    return Err(Io::Refused {
-                        rc: r.rc,
-                        text: error_text(&r),
-                    })
+                    // One line per search, however many references it answered.
+                    if op.references > 0 {
+                        self.notes.debug(
+                            "reference-skipped",
+                            format_args!(
+                                "{} search references skipped (referrals are not chased)",
+                                op.references
+                            ),
+                        );
+                    }
+                    return match r.rc {
+                        0 => Ok(op.entries),
+                        rc => Err(Io::Refused(rc)),
+                    };
                 }
-                Reply::Reference => {
-                    op.references += 1;
-                    self.notes.debug(
-                        "reference-skipped",
-                        format_args!(
-                            "{} search references skipped (referrals are not chased)",
-                            op.references
-                        ),
-                    );
-                }
+                Reply::Reference => op.references += 1,
                 _ => return self.malformed("not a search result"),
             }
         }
@@ -536,15 +539,12 @@ impl<S: Stream> LdapBackend for Over<S> {
         self.put_request().await
     }
 
-    fn serving(&mut self, dn: &str) {
-        self.bound = Bound::Service(crate::owned(dn));
+    fn serving(&mut self) {
+        self.bound = Bound::Service;
     }
 
-    fn bound_as_service(&self) -> Option<&str> {
-        match &self.bound {
-            Bound::Service(dn) => Some(dn),
-            Bound::Unknown => None,
-        }
+    fn bound_as_service(&self) -> bool {
+        self.bound == Bound::Service
     }
 
     async fn conclude(&mut self, service: Option<(&str, &SecureVec)>) -> Result<(), Io> {
@@ -552,7 +552,7 @@ impl<S: Stream> LdapBackend for Over<S> {
         // state the plugin records (IF §6.1 rule (d)); a failed re-bind closes it instead.
         if let Some((dn, password)) = service {
             if matches!(self.simple_bind(dn, password).await, Ok(0)) {
-                self.serving(dn);
+                self.serving();
                 return Ok(());
             }
         }

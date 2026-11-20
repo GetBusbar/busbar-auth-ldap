@@ -7,7 +7,8 @@
 //! their own files (`tests/codec_tests.rs`, `tests/conversation_tests.rs`); the plugin through the host's
 //! suites is `auth-ldap-plugin/tests/suite.rs`.
 
-use crate::groups::{escape_filter, first_cn, roles_from_group_dns, validate_username};
+use crate::escape_filter_value as escape_filter;
+use crate::groups::{first_cn, roles_from_group_dns, validate_username};
 use crate::notes::Notes;
 use crate::{
     principal_id, BindError, DirEntry, Identity, Io, LdapBackend, LdapConfig, LdapModule, Login,
@@ -15,9 +16,28 @@ use crate::{
 };
 use busbar_plugin_abi::secure::SecureVec;
 use futures::executor::block_on;
-use std::collections::HashMap;
+use std::collections::BTreeMap;
+
+/// A fake directory's operational failure, from its text.
+impl From<String> for Io {
+    fn from(e: String) -> Self {
+        Self::Failed(e)
+    }
+}
 
 impl LdapModule {
+    /// The logic from settings, checked as every load checks them ([`crate::check_settings`], which
+    /// `migrate::convert` runs before [`LdapModule::checked`]).
+    pub(crate) fn new(cfg: LdapConfig) -> Result<Self, String> {
+        crate::check_settings(&cfg)?;
+        Self::checked(cfg)
+    }
+
+    /// The check of a settings blob: everything the blob earns on its own, with no secret in hand.
+    pub(crate) fn validate_settings(settings: &[u8]) -> Result<(), String> {
+        crate::check_settings(&crate::parse_settings(settings)?)
+    }
+
     /// The bind logic over a fake directory (whose `connect` is the trait's no-op), the service password
     /// resolved from the settings as the plugin resolves a literal.
     pub(crate) fn bind_and_identify_on<B: LdapBackend>(
@@ -27,15 +47,29 @@ impl LdapModule {
         password: &str,
     ) -> Result<Identity, BindError> {
         let service = match &self.config().bind_service_password {
-            Some(crate::ServicePassword::Literal(text)) => SecureVec::from(text.as_bytes()),
+            Some(crate::ServicePassword::Literal(text)) => text.clone(),
             _ => SecureVec::new(),
         };
-        block_on(self.bind_and_identify(
-            ldap,
-            username,
-            &SecureVec::from(password.as_bytes()),
-            &service,
-        ))
+        let password = SecureVec::from(password.as_bytes());
+        let Some((plan, password)) = self.plan(ldap.note(), Some(username), Some(&password)) else {
+            return Err(BindError::InvalidCredentials);
+        };
+        block_on(self.identify(ldap, &plan, password, &service))
+    }
+
+    /// One submission as the plugin's entry point runs it: the plan (what the plugin refuses on its own, before
+    /// any directory step), then the login over `ldap`.
+    pub(crate) async fn login<B: LdapBackend>(
+        &self,
+        ldap: &mut B,
+        username: Option<&str>,
+        password: Option<&SecureVec>,
+        service: &SecureVec,
+    ) -> Login {
+        match self.plan(ldap.note(), username, password) {
+            Some((plan, password)) => self.login_over(ldap, &plan, password, service).await,
+            None => Login::BadCredential,
+        }
     }
 }
 
@@ -225,7 +259,7 @@ fn search_then_bind_requires_service_password() {
 #[test]
 fn search_then_bind_never_binds_with_an_empty_service_password() {
     let mut cfg = search_cfg();
-    cfg.bind_service_password = Some(crate::ServicePassword::Literal(String::new()));
+    cfg.bind_service_password = Some(crate::ServicePassword::Literal(SecureVec::new()));
     let m = LdapModule::new(cfg).unwrap();
     let mut fake = FakeLdap::default();
     let r = m.bind_and_identify_on(&mut fake, "alice", "pw");
@@ -608,7 +642,7 @@ impl LdapBackend for FakeLdap {
                 if self.subtree_err {
                     return Err("transport failure on user search".to_string().into());
                 }
-                Ok(self.search_entries.clone().into())
+                Ok(self.search_entries.clone())
             }
 
             SearchScope::Base => {
@@ -618,7 +652,7 @@ impl LdapBackend for FakeLdap {
                 if self.base_empty {
                     return Ok(crate::Found::from([]));
                 }
-                let mut attrs = HashMap::new();
+                let mut attrs = BTreeMap::new();
                 if !self.group_values.is_empty() {
                     attrs.insert(self.group_attr.clone(), self.group_values.clone());
                 }
@@ -788,7 +822,7 @@ fn successful_bind_identifies_with_roles_and_normalized_id() {
     let mut fake = FakeLdap {
         search_entries: vec![DirEntry {
             dn: "CN=Alice,OU=People,DC=corp,DC=example".to_string(),
-            attrs: HashMap::new(),
+            attrs: BTreeMap::new(),
         }],
         group_values: vec![
             "CN=engineers,OU=Groups,DC=corp,DC=example".to_string(),
@@ -963,11 +997,11 @@ fn ambiguous_search_is_rejected() {
         search_entries: vec![
             DirEntry {
                 dn: "CN=Alice1,DC=corp,DC=example".to_string(),
-                attrs: HashMap::new(),
+                attrs: BTreeMap::new(),
             },
             DirEntry {
                 dn: "CN=Alice2,DC=corp,DC=example".to_string(),
-                attrs: HashMap::new(),
+                attrs: BTreeMap::new(),
             },
         ],
         group_attr: "memberOf".to_string(),
@@ -1044,7 +1078,7 @@ fn with_no_entry_the_principal_is_the_bound_dn_normalised() {
     let mut fake = FakeLdap {
         search_entries: vec![DirEntry {
             dn: "CN=John  Smith,OU=People,DC=corp,DC=example".to_string(),
-            attrs: HashMap::new(),
+            attrs: BTreeMap::new(),
         }],
         base_empty: true,
         ..Default::default()
@@ -1152,7 +1186,7 @@ fn user_bind_error_rejects() {
     let mut fake = FakeLdap {
         search_entries: vec![DirEntry {
             dn: "CN=Alice,DC=corp,DC=example".to_string(),
-            attrs: HashMap::new(),
+            attrs: BTreeMap::new(),
         }],
         bind_err_on: Some("CN=Alice,DC=corp,DC=example".to_string()),
         group_attr: "memberOf".to_string(),
@@ -1169,7 +1203,7 @@ fn group_read_error_rejects() {
     let mut fake = FakeLdap {
         search_entries: vec![DirEntry {
             dn: "CN=Alice,DC=corp,DC=example".to_string(),
-            attrs: HashMap::new(),
+            attrs: BTreeMap::new(),
         }],
         base_err: true,
         group_attr: "memberOf".to_string(),
@@ -1187,7 +1221,7 @@ fn search_path_rejects_empty_username() {
     let mut fake = FakeLdap {
         search_entries: vec![DirEntry {
             dn: "CN=Someone,DC=corp,DC=example".to_string(),
-            attrs: HashMap::new(),
+            attrs: BTreeMap::new(),
         }],
         group_attr: "memberOf".to_string(),
         ..Default::default()
@@ -1207,7 +1241,7 @@ fn search_path_rejects_empty_resolved_dn() {
     let mut fake = FakeLdap {
         search_entries: vec![DirEntry {
             dn: String::new(),
-            attrs: HashMap::new(),
+            attrs: BTreeMap::new(),
         }],
         group_attr: "memberOf".to_string(),
         ..Default::default()
@@ -1246,7 +1280,7 @@ fn search_then_bind_authenticates_with_the_submitted_password() {
     let mut fake = FakeLdap {
         search_entries: vec![DirEntry {
             dn: "CN=Alice,OU=People,DC=corp,DC=example".to_string(),
-            attrs: HashMap::new(),
+            attrs: BTreeMap::new(),
         }],
         group_attr: "memberOf".to_string(),
         ..Default::default()
@@ -1291,13 +1325,32 @@ fn search_then_bind_authenticates_with_the_submitted_password() {
 ///
 /// The module's own ambiguity guard limits the damage (more than one match is rejected), which is
 /// exactly why this needs its own test: the guard would mask the injection rather than reveal it.
+/// Every `{username}` of the template takes the escaped username, and what surrounds them is the template's.
+#[test]
+fn every_placeholder_of_the_filter_takes_the_escaped_username() {
+    let mut cfg = search_cfg();
+    cfg.user_search_filter = Some("(|(uid={username})(mail={username}@corp.example))".to_string());
+    let m = LdapModule::new(cfg).unwrap();
+    for (username, want) in [
+        ("alice", "(|(uid=alice)(mail=alice@corp.example))"),
+        (
+            "a*)(b\\",
+            "(|(uid=a\\2a\\29\\28b\\5c)(mail=a\\2a\\29\\28b\\5c@corp.example))",
+        ),
+    ] {
+        let mut fake = FakeLdap::default();
+        let _ = m.bind_and_identify_on(&mut fake, username, "pw");
+        assert_eq!(fake.filters, [want], "{username}");
+    }
+}
+
 #[test]
 fn the_user_search_filter_is_escaped_as_applied_not_just_in_isolation() {
     let m = LdapModule::new(search_cfg()).unwrap();
     let mut fake = FakeLdap {
         search_entries: vec![DirEntry {
             dn: "CN=Alice,OU=People,DC=corp,DC=example".to_string(),
-            attrs: HashMap::new(),
+            attrs: BTreeMap::new(),
         }],
         group_attr: "memberOf".to_string(),
         ..Default::default()
@@ -1323,7 +1376,7 @@ fn the_user_search_filter_is_escaped_as_applied_not_just_in_isolation() {
     }
 }
 
-/// `login_over` refuses absent credentials and an empty (anonymous-bind) password without ever reaching the
+/// The plan refuses absent credentials and an empty (anonymous-bind) password without ever reaching the
 /// directory: no connection step, no bind. Each refusal leaves its line in the notes.
 #[test]
 fn login_refuses_missing_or_empty_credentials_before_the_directory() {
@@ -1331,7 +1384,7 @@ fn login_refuses_missing_or_empty_credentials_before_the_directory() {
     let login = |u: Option<&str>, p: Option<&str>| {
         let mut fake = FakeLdap::default();
         let password = p.map(|p| SecureVec::from(p.as_bytes()));
-        let got = block_on(m.login_over(&mut fake, u, password.as_ref(), &SecureVec::new()));
+        let got = block_on(m.login(&mut fake, u, password.as_ref(), &SecureVec::new()));
         (got, fake)
     };
     let (got, fake) = login(None, None);
@@ -1365,7 +1418,7 @@ fn login_refuses_missing_or_empty_credentials_before_the_directory() {
 fn login_over_maps_what_the_directory_said() {
     let m = LdapModule::new(base_cfg()).unwrap();
     let run = |fake: &mut FakeLdap| {
-        block_on(m.login_over(
+        block_on(m.login(
             fake,
             Some("alice"),
             Some(&SecureVec::from(b"pw".as_slice())),
@@ -1430,7 +1483,7 @@ fn search_refusals_are_noted() {
     let m = LdapModule::new(search_cfg()).unwrap();
     let entry = |dn: &str| DirEntry {
         dn: dn.to_string(),
-        attrs: HashMap::new(),
+        attrs: BTreeMap::new(),
     };
     for (entries, line) in [
         (vec![], "no-match"),
@@ -1495,8 +1548,8 @@ fn a_pooled_connection_bound_as_the_service_skips_the_service_bind() {
         async fn unbind(&mut self) -> Result<(), Io> {
             self.0.unbind().await
         }
-        fn bound_as_service(&self) -> Option<&str> {
-            Some("cn=svc,dc=corp,dc=example")
+        fn bound_as_service(&self) -> bool {
+            true
         }
         fn note(&mut self) -> &mut Notes {
             self.0.note()
@@ -1506,7 +1559,7 @@ fn a_pooled_connection_bound_as_the_service_skips_the_service_bind() {
     let mut pooled = Pooled(FakeLdap {
         search_entries: vec![DirEntry {
             dn: "CN=Alice,OU=People,DC=corp,DC=example".to_string(),
-            attrs: HashMap::new(),
+            attrs: BTreeMap::new(),
         }],
         group_attr: "memberOf".to_string(),
         ..Default::default()
@@ -1525,7 +1578,7 @@ fn a_pooled_connection_bound_as_the_service_skips_the_service_bind() {
     let mut fresh = FakeLdap {
         search_entries: vec![DirEntry {
             dn: "CN=Alice,OU=People,DC=corp,DC=example".to_string(),
-            attrs: HashMap::new(),
+            attrs: BTreeMap::new(),
         }],
         group_attr: "memberOf".to_string(),
         ..Default::default()
@@ -1562,15 +1615,9 @@ fn distinct_invalid_group_name_bytes_do_not_merge_into_one_role() {
 #[test]
 fn many_empty_group_roles_warn_once() {
     let mut notes = Notes::default();
-    let values: Vec<String> = vec![" ".into(); 50];
+    let values = std::iter::repeat_n(" ", 50).chain(["CN=ops,OU=Groups"]);
     let mut roles = Vec::new();
-    crate::groups::roles_of(
-        &[values, vec!["CN=ops,OU=Groups".into()]].concat(),
-        RoleFrom::Cn,
-        &mut roles,
-        &mut String::new(),
-        &mut notes,
-    );
+    crate::groups::roles_of(values, RoleFrom::Cn, &mut roles, &mut notes);
     assert_eq!(roles, ["ops"]);
     assert_eq!(notes.count("empty-group-role"), 1, "{:?}", notes.lines());
     assert!(notes.contains("50 group values"), "{:?}", notes.lines());
@@ -1580,13 +1627,7 @@ fn many_empty_group_roles_warn_once() {
 fn a_group_value_mapping_to_an_empty_role_is_named() {
     let mut notes = Notes::default();
     let mut roles = Vec::new();
-    crate::groups::roles_of(
-        &["   ".to_string()],
-        RoleFrom::Cn,
-        &mut roles,
-        &mut String::new(),
-        &mut notes,
-    );
+    crate::groups::roles_of(["   "].into_iter(), RoleFrom::Cn, &mut roles, &mut notes);
     assert!(roles.is_empty());
     assert_eq!(notes.count("empty-group-role"), 1, "{:?}", notes.lines());
 }

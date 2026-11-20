@@ -6,7 +6,7 @@
 //! historical oracle bytes; bare items are rejected by the current grammar.
 
 use super::{encode, PARSE_ERROR};
-use crate::groups::escape_filter;
+use crate::escape_filter_value as escape_filter;
 
 fn ber(filter: &str) -> Vec<u8> {
     encode(filter).unwrap_or_else(|e| panic!("{filter}: {e}"))

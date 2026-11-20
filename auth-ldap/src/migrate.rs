@@ -46,7 +46,7 @@ pub(crate) struct Converted {
     /// The settings held a literal service password: CORE_CFG(LIFT) names its slot.
     pub(crate) lift: bool,
     /// One line per conversion, for the operator (written to the host log by `open`).
-    pub(crate) report: Vec<String>,
+    pub(crate) report: Vec<&'static str>,
 }
 
 /// Converts `bag` (any shape this plugin supports) to the canonical one, validating it as it goes.
@@ -73,8 +73,7 @@ pub(crate) fn convert(bag: &[u8]) -> Result<Converted, String> {
                 changed = true;
                 report.push(
                     "settings.user_search_filter: added outer parentheses to the released bare-item \
-                     syntax; the runtime requires RFC 4515 filters"
-                        .to_string(),
+                     syntax; the runtime requires RFC 4515 filters",
                 );
             }
         }
@@ -90,31 +89,32 @@ pub(crate) fn convert(bag: &[u8]) -> Result<Converted, String> {
     if timeout_ms.is_some() {
         changed = true;
         report.push(
-            "settings.timeout_secs: moved to this instance's limits.timeout_ms (a deadline is core's)"
-                .to_string(),
+            "settings.timeout_secs: moved to this instance's limits.timeout_ms (a deadline is core's)",
         );
     }
     if cfg.allow_insecure_transport.take().is_some() {
         changed = true;
-        report.push(INSECURE_TRANSPORT_REMOVED.to_string());
+        report.push(INSECURE_TRANSPORT_REMOVED);
     }
 
-    let lift = matches!(cfg.bind_service_password, Some(ServicePassword::Literal(_)));
+    let mut lift = false;
     if let Some(ServicePassword::Literal(password)) = &cfg.bind_service_password {
-        changed = true;
+        (changed, lift) = (true, true);
         // The host lifts it to a private secret file and replaces the slot with a reference before the
         // bag is printed or written; the value is never reported.
         report.push(
             "settings.bind_service_password: a literal password was named for secure externalization \
-             (the host replaces it with a secret reference)"
-                .to_string(),
+             (the host replaces it with a secret reference)",
         );
-        if password.is_empty() || password.chars().any(char::is_control) {
+        // A literal is read off a JSON string, so it is text.
+        let unusable = std::str::from_utf8(password).map_or(true, |text| {
+            text.is_empty() || text.chars().any(char::is_control)
+        });
+        if unusable {
             report.push(
                 "TODO settings.bind_service_password: current LDAP authentication requires a \
                  non-empty password without control characters; update the directory credential \
-                 and its secret before boot"
-                    .to_string(),
+                 and its secret before boot",
             );
         }
     }
@@ -129,7 +129,7 @@ pub(crate) fn convert(bag: &[u8]) -> Result<Converted, String> {
 
 impl Converted {
     /// Splits the conversion into the settings the instance runs on, what `Open::settled` answers, and the report.
-    pub(crate) fn into_parts(self) -> Result<(LdapConfig, Settled, Vec<String>), String> {
+    pub(crate) fn into_parts(self) -> Result<(LdapConfig, Settled, Vec<&'static str>), String> {
         let bag = if self.changed {
             // sonic-rs requires its WriteExt sink; secure first-byte serialization remains a
             // shared producer gap. Adopt the existing completed serialization for custody.

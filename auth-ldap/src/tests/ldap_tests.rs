@@ -15,35 +15,37 @@ use crate::conversation::Security;
 #[test]
 fn the_pool_gives_an_identity_back_once() {
     let mut pool = Pool::default();
-    assert_eq!(pool.take(1), None, "(a) a new connection starts empty");
-    pool.put(1, "cn=svc,dc=x".to_string());
-    assert_eq!(
-        pool.take(1).as_deref(),
-        Some("cn=svc,dc=x"),
-        "(b) REUSED with an id held"
-    );
-    assert_eq!(pool.take(1), None, "the entry left the map with its chain");
+    assert!(!pool.take(1), "(a) a new connection starts unknown");
+    pool.put(1);
+    assert!(pool.take(1), "(b) REUSED with an id held");
+    assert!(!pool.take(1), "the id left the pool with its chain");
 }
 
 #[test]
-fn the_pool_is_bounded_and_drops_the_oldest() {
+fn the_pool_is_bounded_and_drops_the_lowest_id() {
     let mut pool = Pool::default();
     for id in 1..=(POOL_ENTRIES as u64 + 10) {
-        pool.put(id, format!("cn=svc{id},dc=x"));
+        pool.put(id);
     }
-    assert_eq!(pool.take(1), None, "(c) an evicted id is unknown");
-    assert_eq!(pool.take(10), None);
-    assert!(pool.take(11).is_some());
-    assert!(pool.take(POOL_ENTRIES as u64 + 10).is_some());
+    assert!(!pool.take(1), "(c) an evicted id is unknown");
+    assert!(!pool.take(10));
+    assert!(pool.take(11));
+    assert!(pool.take(POOL_ENTRIES as u64 + 10));
 }
 
 #[test]
-fn putting_an_id_back_replaces_its_entry() {
+fn putting_an_id_back_twice_holds_it_once_and_evicts_nothing() {
     let mut pool = Pool::default();
-    pool.put(7, "cn=a,dc=x".to_string());
-    pool.put(7, "cn=b,dc=x".to_string());
-    assert_eq!(pool.take(7).as_deref(), Some("cn=b,dc=x"));
-    assert_eq!(pool.take(7), None);
+    for id in 1..=POOL_ENTRIES as u64 {
+        pool.put(id);
+    }
+    pool.put(7);
+    assert!(
+        pool.take(1),
+        "a full pool keeps every id when one is put back"
+    );
+    assert!(pool.take(7));
+    assert!(!pool.take(7));
 }
 
 /// The login input is a record list; only `L_USERNAME` and `L_PASSWORD` are read.

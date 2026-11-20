@@ -21,8 +21,8 @@
 //! plaintext directory is refused before a byte is sent, TRANSPORT-SECURITY-POLICY; the plugin only STATES
 //! its endpoint in `check`), the sessions and the login state.
 //!
-//! LDAP is a credential-form method: `verify` is not served (LDAP judges no bearer credential on the data
-//! plane), so the plugin declares `login` alone. It has no confidential-client `client_secret`: its settings
+//! LDAP is a credential-form method: `verify` is not served (LDAP judges no bearer credential on the request
+//! auth chain), so the plugin declares `login` alone. It has no confidential-client `client_secret`: its settings
 //! structurally have no such field and `deny_unknown_fields` rejects one.
 
 #![forbid(unsafe_code)]
@@ -138,41 +138,23 @@ pub(crate) mod migrate;
 pub(crate) mod notes;
 use busbar_plugin_abi::secure::SecureVec;
 
-/// Test-only counters for the per-login work WASTE-AUTH-SECRETS W6 bounds: filter renders and
-/// directory entries cloned, on this thread.
+/// Test-only counter for the per-login work WASTE-AUTH-SECRETS W6 bounds: filter renders, on this
+/// thread.
 #[cfg(test)]
 pub(crate) mod counts {
     use std::cell::Cell;
 
     thread_local! {
         static FILTER_RENDERS: Cell<u64> = const { Cell::new(0) };
-        static ENTRY_CLONES: Cell<u64> = const { Cell::new(0) };
     }
 
-    /// The counters at one instant.
-    #[derive(Debug, Clone, Copy)]
-    pub(crate) struct Snapshot {
-        pub(crate) filter_renders: u64,
-        pub(crate) entry_clones: u64,
-    }
-
-    pub(crate) fn snapshot() -> Snapshot {
-        Snapshot {
-            filter_renders: FILTER_RENDERS.with(Cell::get),
-            entry_clones: ENTRY_CLONES.with(Cell::get),
-        }
-    }
-
-    fn bump(c: &'static std::thread::LocalKey<Cell<u64>>) {
-        c.with(|c| c.set(c.get() + 1));
+    /// How many filters this thread has rendered.
+    pub(crate) fn filter_renders() -> u64 {
+        FILTER_RENDERS.with(Cell::get)
     }
 
     pub(crate) fn filter_render() {
-        bump(&FILTER_RENDERS);
-    }
-
-    pub(crate) fn entry_clone() {
-        bump(&ENTRY_CLONES);
+        FILTER_RENDERS.with(|c| c.set(c.get() + 1));
     }
 }
 
@@ -235,14 +217,24 @@ pub(crate) struct SecretSlot {
 /// The service account's password as the settings carry it. Written untagged (the handle object or the
 /// string); read by the hand-written `Deserialize` below, not serde's untagged buffering: with sonic-rs's
 /// `arbitrary_precision` a buffered number is a one-entry `NUMBER_TOKEN` map no `u32` reads.
-#[derive(Clone, Serialize, PartialEq, Eq)]
+#[derive(Serialize)]
 #[serde(untagged)]
 pub(crate) enum ServicePassword {
     /// The handle core bound (the 1.6 shape, and what an unstamped boot's `bind_any` makes of a 1.5.5 reference).
     Handle(SecretSlot),
     /// A 1.5.5 literal (a string where a reference belongs). `open` converts it: CONFIG keeps the string and
-    /// CORE_CFG(LIFT) names its slot, so core lifts it to a secret file (IF §12.10 item 3); this load still serves with it.
-    Literal(String),
+    /// CORE_CFG(LIFT) names its slot, so core lifts it to a secret file (IF §12.10 item 3); this load still serves
+    /// with it. It is a password, so the instance holds it in a block that is wiped when it drops.
+    Literal(#[serde(serialize_with = "literal_text")] SecureVec),
+}
+
+/// A literal password as the JSON string it was read from.
+fn literal_text<S: serde::Serializer>(
+    literal: &SecureVec,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    let text = std::str::from_utf8(literal).map_err(serde::ser::Error::custom)?;
+    serializer.serialize_str(text)
 }
 
 impl fmt::Debug for ServicePassword {
@@ -271,11 +263,12 @@ impl<'de> de::Visitor<'de> for PasswordVisitor {
     }
 
     fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
-        Ok(ServicePassword::Literal(String::from(v)))
+        Ok(ServicePassword::Literal(SecureVec::from(v.as_bytes())))
     }
 
+    // The parser's own String is adopted, not copied: no unwiped copy of the password is left behind.
     fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
-        Ok(ServicePassword::Literal(v))
+        Ok(ServicePassword::Literal(SecureVec::from(v.into_bytes())))
     }
 
     fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
@@ -391,8 +384,9 @@ impl de::Visitor<'_> for NumberToken {
 /// The plugin's settings: every shape `check` and `open` accept (IF §7.2: `config` may be any older shape the
 /// plugin supports). The CANONICAL shape has none of the three legacy keys; [`migrate::convert`] removes them.
 /// Every directory knob (URL, DN templates, group attribute) is a plugin setting core never needs to understand.
-/// Its `Debug` prints the URL with any userinfo cut ([`shown_url`]) and the service password redacted.
-#[derive(Clone, Deserialize, Serialize, PartialEq)]
+/// Its `Debug` prints the URL with any userinfo cut ([`shown_url`]) and the service password redacted. It can be
+/// neither copied nor compared: it may hold a 1.5.5 literal password.
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct LdapConfig {
     /// The directory URL: `ldaps://ad.corp.example:636` (LDAPS) or `ldap://ad.corp.example:389`
@@ -508,22 +502,32 @@ impl fmt::Debug for LdapConfig {
 }
 
 /// The LDAP login logic: a login-only method (it authenticates a form POST, it does not verify opaque
-/// bearer tokens on the data plane); the work is [`LdapModule::login_over`].
+/// bearer tokens on the request auth chain); the work is [`LdapModule::plan`] then [`LdapModule::login_over`].
 pub(crate) struct LdapModule {
     cfg: LdapConfig,
+    /// Where the directory is, read off `cfg.url` once: its host, its port and how it is secured.
+    host: String,
+    port: u16,
+    security: conversation::Security,
 }
 
 impl LdapModule {
-    /// Build the logic from parsed config: every settings check ([`check_settings`]) so a
-    /// misconfiguration fails at boot, not on the first login, then the search-then-bind service
-    /// password rule; notes (info) an empty search base.
-    pub fn new(cfg: LdapConfig) -> Result<Self, String> {
-        check_settings(&cfg)?;
-
+    /// Build the logic from settings [`check_settings`] has passed (`migrate::convert` runs it on every
+    /// load, so a misconfiguration fails at boot, not on the first login): the search-then-bind service
+    /// password rule, and the directory's address, read once for every login of the instance.
+    pub(crate) fn checked(cfg: LdapConfig) -> Result<Self, String> {
         if cfg.user_search_filter.is_some() && cfg.bind_service_password.is_none() {
             return Err("settings.bind_service_password: is not set".to_string());
         }
-        Ok(Self { cfg })
+        let url = conversation::read_url(&cfg.url, cfg.start_tls)
+            .map_err(|why| error_text(&format_args!("settings.url: {why}")))?;
+        let (host, port, security) = (owned(url.host), url.port, url.security);
+        Ok(Self {
+            cfg,
+            host,
+            port,
+            security,
+        })
     }
 
     /// The settings the module runs on.
@@ -531,9 +535,18 @@ impl LdapModule {
         &self.cfg
     }
 
+    /// Where the directory is.
+    pub(crate) fn url(&self) -> conversation::Url<'_> {
+        conversation::Url {
+            host: &self.host,
+            port: self.port,
+            security: self.security,
+        }
+    }
+
     /// Expand `bind_dn_template` with a validated username. Returns `Err` if the username contains
     /// characters that would break out of a DN component (LDAP injection defense).
-    pub(crate) fn bind_dn_for(&self, username: &str) -> Result<String, String> {
+    pub(crate) fn bind_dn_for(&self, username: &str) -> Result<String, &'static str> {
         let safe = groups::validate_username(username)?;
         Ok(self.cfg.bind_dn_template.replace("{username}", safe))
     }
@@ -541,8 +554,8 @@ impl LdapModule {
 
 /// The SETTINGS-ONLY checks: every refusal a settings blob earns on its own, with no secret in
 /// hand, one instance-relative line each (`settings.<key>: <reason>`, joined by `\n`; no line
-/// quotes a value). `check` runs exactly these; `open` runs them again ([`LdapModule::new`]) and then the
-/// rules that need the resolved secrets.
+/// quotes a value). `migrate::convert` runs them on every load (`check`, `open`); [`LdapModule::checked`]
+/// adds the one rule that is not about a single key.
 pub(crate) fn check_settings(cfg: &LdapConfig) -> Result<(), String> {
     let mut lines: Vec<String> = Vec::new();
     let mut refuse = |key: &str, why: &str| lines.push(format!("settings.{key}: {why}"));
@@ -671,45 +684,81 @@ pub(crate) struct Identity {
 }
 
 impl LdapModule {
-    /// `validate`'s check of a settings blob: everything the blob earns on its own, with no secret in hand.
-    #[cfg(test)]
-    pub fn validate_settings(settings: &[u8]) -> Result<(), String> {
-        let cfg = parse_settings(settings)?;
-        check_settings(&cfg)
-    }
-
-    /// One credential submission over `ldap`: the `username` and `password` the form declared, absent when not
-    /// submitted. An absent field or an empty password never reaches the wire (an empty password is an
-    /// anonymous bind that "succeeds" on many directories). `service` is the search-then-bind service
-    /// account's password (empty in direct-bind mode). The directory is already open ([`Stream`]); a host step
-    /// that answers later parks the chain and resumes here.
-    pub(crate) async fn login_over<B: LdapBackend>(
+    /// One credential submission before any directory step: the `username` and `password` the form declared,
+    /// absent when not submitted. An absent field, an empty password (an anonymous bind "succeeds" on many
+    /// directories) or a username the plugin never sends is refused here (`None`, noted), so no connection is
+    /// opened and no secret resolved for it. Otherwise the login's plan, built once (WASTE-AUTH-SECRETS W6),
+    /// and its password.
+    pub(crate) fn plan<'a>(
         &self,
-        ldap: &mut B,
+        notes: &mut notes::Notes,
         username: Option<&str>,
-        password: Option<&SecureVec>,
-        service: &SecureVec,
-    ) -> Login {
+        password: Option<&'a SecureVec>,
+    ) -> Option<(LoginPlan, &'a SecureVec)> {
         let (Some(username), Some(password)) = (username, password) else {
-            ldap.note().info(
+            notes.info(
                 "missing-field",
                 format_args!("login refused: the username or password field was not submitted"),
             );
-            return Login::BadCredential;
+            return None;
         };
         if password.is_empty() {
-            ldap.note().info(
+            notes.info(
                 "empty-password",
                 format_args!(
                     "login refused: empty password (an anonymous bind is never attempted)"
                 ),
             );
-            return Login::BadCredential;
+            return None;
         }
-        match self
-            .bind_and_identify(ldap, username, password, service)
-            .await
-        {
+        let plan = if let Some(filter_tpl) = &self.cfg.user_search_filter {
+            if username.is_empty() || username.chars().any(char::is_control) {
+                notes.info(
+                    "bad-username",
+                    format_args!("login refused: empty username or control character"),
+                );
+                return None;
+            }
+            #[cfg(test)]
+            counts::filter_render();
+            // The template with the username escaped into each placeholder, written once into the one
+            // String the filter is: no escaped copy of the username is made apart.
+            let mut filter = String::with_capacity(filter_tpl.len() + username.len());
+            let mut parts = filter_tpl.split("{username}");
+            filter.push_str(parts.next().unwrap_or_default());
+            for part in parts {
+                groups::escape_into(&mut filter, username);
+                filter.push_str(part);
+            }
+            LoginPlan::Search(filter)
+        } else {
+            match self.bind_dn_for(username) {
+                Ok(dn) => LoginPlan::Direct(dn),
+                Err(reason) => {
+                    notes.info(
+                        "bad-username",
+                        format_args!(
+                            "login refused: the DN template refused the username: {reason}"
+                        ),
+                    );
+                    return None;
+                }
+            }
+        };
+        Some((plan, password))
+    }
+
+    /// One planned login over `ldap`. `service` is the search-then-bind service account's password (empty in
+    /// direct-bind mode). The directory is already open ([`conversation::Stream`]); a host step that answers
+    /// later parks the chain and resumes here.
+    pub(crate) async fn login_over<B: LdapBackend>(
+        &self,
+        ldap: &mut B,
+        plan: &LoginPlan,
+        password: &SecureVec,
+        service: &SecureVec,
+    ) -> Login {
+        match self.identify(ldap, plan, password, service).await {
             Ok(identity) => Login::Identity(identity),
             Err(BindError::InvalidCredentials) => Login::BadCredential,
             Err(BindError::Rejected { rc }) => {
@@ -814,33 +863,18 @@ pub(crate) enum Io {
     Failed(String),
     /// A host step was refused or failed.
     Need(busbar_plugin_abi::need::need::NeedErr),
-    /// A search the directory answered with a non-zero SearchResultDone: its result code, and the
-    /// failure's text.
-    Refused {
-        /// The SearchResultDone's result code.
-        rc: u32,
-        /// The failure's text.
-        text: String,
-    },
+    /// A search the directory answered with a non-zero SearchResultDone: its result code alone. The
+    /// directory's matched DN and diagnostic text are far-end strings that could echo the search filter
+    /// (which contains the username), so they are never kept, as the bind path drops them.
+    Refused(u32),
 }
 
-impl From<String> for Io {
-    fn from(e: String) -> Self {
-        Self::Failed(e)
-    }
-}
-
-/// `<ctx>: <text>` for a failed operation. A directory-refused search keeps only its result code and
-/// name — the directory's matched DN and diagnostic text are far-end strings that could echo the search
-/// filter (which contains the username), so they are not forwarded into a log line, as the bind path drops
-/// them.
+/// `<ctx>: <text>` for a failed operation; a directory-refused search is its result code and name.
 fn at(ctx: &str) -> impl FnOnce(Io) -> BindError + '_ {
     move |e| match e {
         Io::Need(e) => BindError::Need(e),
         Io::Failed(e) => BindError::Directory(format!("{ctx}: {e}")),
-        Io::Refused { rc, .. } => {
-            BindError::Directory(format!("{ctx}: rc={rc} ({})", codec::rc_name(rc)))
-        }
+        Io::Refused(rc) => BindError::Directory(format!("{ctx}: rc={rc} ({})", codec::rc_name(rc))),
     }
 }
 
@@ -855,25 +889,15 @@ pub(crate) enum SearchScope {
 
 /// A directory entry as a search answers it: its DN and its text-valued attributes. A value that is
 /// not UTF-8 is left out of its attribute's values (and noted). The codec decodes it (keeping only
-/// the attributes the search asked for) and the plugin reads it.
+/// the attributes the search asked for) and the plugin reads it in place: outside the tests an entry
+/// cannot be copied (WASTE-AUTH-SECRETS W6).
 #[derive(Debug, Default, PartialEq, Eq)]
+#[cfg_attr(test, derive(Clone))]
 pub(crate) struct Entry {
     /// The entry's DN.
     pub dn: String,
-    /// Its attributes, by the server's spelling of their names.
-    pub attrs: std::collections::HashMap<String, Vec<String>>,
-}
-
-// By hand, so the count tests see every copy of an entry (WASTE-AUTH-SECRETS W6).
-impl Clone for Entry {
-    fn clone(&self) -> Self {
-        #[cfg(test)]
-        crate::counts::entry_clone();
-        Self {
-            dn: self.dn.clone(),
-            attrs: self.attrs.clone(),
-        }
-    }
+    /// Its attributes, by the server's spelling of their names, in the order of those names.
+    pub attrs: std::collections::BTreeMap<String, Vec<String>>,
 }
 
 /// A directory entry reduced to what the plugin reads: its DN and requested attributes.
@@ -892,7 +916,7 @@ pub(crate) fn error_text(failure: &(impl fmt::Display + ?Sized)) -> String {
 
 /// Whether `filter` is an RFC 4515 search filter this plugin can encode.
 pub(crate) fn filter_parses(filter: &str) -> bool {
-    filter::encoded_len(filter).is_ok()
+    filter::encode_into(filter, &mut Vec::new()).is_ok()
 }
 
 /// `value` escaped for a search filter ([`groups::escape_into`]), in a String of its own.
@@ -923,18 +947,20 @@ pub(crate) fn folded(s: &str) -> String {
     }
 }
 
-/// A search's entries, shared: the backend keeps them for the plugin's reads, so neither copies a
+/// A search's entries, handed over once: the plugin reads them in place, so nothing copies a
 /// (possibly 4096-value) group entry.
-pub(crate) type Found = std::sync::Arc<[DirEntry]>;
+pub(crate) type Found = Vec<DirEntry>;
 
-/// The parts of one login that do not change across its operations: the DN template's answer (direct
-/// mode) or the rendered user filter (search-then-bind). Built once at the login's start.
-pub(crate) struct LoginPlan {
-    direct_dn: Option<String>,
-    filter: Option<String>,
+/// What one accepted submission does at the directory, built once before any directory step
+/// ([`LdapModule::plan`]).
+pub(crate) enum LoginPlan {
+    /// Direct bind: bind as this DN, the template's answer.
+    Direct(String),
+    /// Search-then-bind: find the user with this rendered filter, then bind as the entry found.
+    Search(String),
 }
 
-/// The minimal LDAP operations `LdapModule::bind_and_identify` needs, abstracted behind a trait
+/// The minimal LDAP operations [`LdapModule::identify`] needs, abstracted behind a trait
 /// so the post-connect bind logic (result-code handling, ambiguity, group cap, roles, principal id)
 /// is UNIT-TESTABLE against a fake in-memory directory. The production impl
 /// ([`conversation::Over`]) speaks the codec over the host's connection; tests drive a fake.
@@ -966,14 +992,14 @@ pub(crate) trait LdapBackend: Send {
     /// Best-effort unbind: a failure is ignored.
     fn unbind(&mut self) -> impl Future<Output = Result<(), Io>> + Send;
 
-    /// The service account at `dn` is bound now (a successful service bind): the session's identity a pooled
+    /// The service account is bound now (a successful service bind): the session's identity a pooled
     /// connection is handed back with (IF §6.1 rule (d)).
-    fn serving(&mut self, _dn: &str) {}
+    fn serving(&mut self) {}
 
-    /// The DN the session is already bound as, when it is the service account's (a pooled connection left
-    /// so): the service bind is skipped (IF §6.1 rule (b), auth-ldap C-POOL-STATE (d)).
-    fn bound_as_service(&self) -> Option<&str> {
-        None
+    /// Whether the session is already bound as the service account (a pooled connection left so): the
+    /// service bind is skipped (IF §6.1 rule (b), auth-ldap C-POOL-STATE (d)).
+    fn bound_as_service(&self) -> bool {
+        false
     }
 
     /// The login is over: unbind, or (search-then-bind, `service` = the service account's DN and password) re-bind
@@ -1029,62 +1055,11 @@ fn principal_id(user_dn: &str) -> String {
 }
 
 impl LdapModule {
-    /// Connect to the directory, BIND with the credentials, read the user's groups, and build an
-    /// [`Identity`]. Validate the username before opening a directory connection.
-    /// Generic over [`LdapBackend`] so the reject paths are unit-testable: a non-zero user-bind result
-    /// code, an empty or AMBIGUOUS (>1 match) search, and an over-long group list are all refused or
-    /// capped here.
-    pub(crate) async fn bind_and_identify<B: LdapBackend>(
-        &self,
-        ldap: &mut B,
-        username: &str,
-        password: &SecureVec,
-        service: &SecureVec,
-    ) -> Result<Identity, BindError> {
-        let plan = self.plan_login(ldap, username)?;
-        self.identify_with(ldap, &plan, password, service).await
-    }
-
-    /// The login's prologue, once per login (WASTE-AUTH-SECRETS W6): the username's checks and the DN
-    /// template's answer or the rendered user filter.
-    fn plan_login<B: LdapBackend>(
-        &self,
-        ldap: &mut B,
-        username: &str,
-    ) -> Result<LoginPlan, BindError> {
-        let (direct_dn, filter) = if let Some(filter_tpl) = &self.cfg.user_search_filter {
-            if username.is_empty() || username.chars().any(char::is_control) {
-                ldap.note().info(
-                    "bad-username",
-                    format_args!("login refused: empty username or control character"),
-                );
-                return Err(BindError::InvalidCredentials);
-            }
-            #[cfg(test)]
-            counts::filter_render();
-            // A username with nothing to escape (the common case) goes in as it is: no escaped copy.
-            let filter = if username.contains(['*', '(', ')', '\\', '\0']) {
-                filter_tpl.replace("{username}", escape_filter_value(username).as_str())
-            } else {
-                filter_tpl.replace("{username}", username)
-            };
-            (None, Some(filter))
-        } else {
-            let dn = self.bind_dn_for(username).map_err(|reason| {
-                ldap.note().info(
-                    "bad-username",
-                    format_args!("login refused: the DN template refused the username: {reason}"),
-                );
-                BindError::InvalidCredentials
-            })?;
-            (Some(dn), None)
-        };
-        Ok(LoginPlan { direct_dn, filter })
-    }
-
-    /// The login under its `plan`: secure the connection, bind (as the service account first in
-    /// search-then-bind), read the groups, conclude.
-    async fn identify_with<B: LdapBackend>(
+    /// The login under its `plan`: secure the connection, BIND (as the service account first in
+    /// search-then-bind), read the user's groups, conclude, and build an [`Identity`]. Generic over
+    /// [`LdapBackend`] so the reject paths are unit-testable: a non-zero user-bind result code, an empty or
+    /// AMBIGUOUS (>1 match) search, and an over-long group list are all refused or capped here.
+    pub(crate) async fn identify<B: LdapBackend>(
         &self,
         ldap: &mut B,
         plan: &LoginPlan,
@@ -1097,65 +1072,66 @@ impl LdapModule {
 
         let found_user: Found;
         let service_dn = self.cfg.bind_service_dn.as_deref().unwrap_or("");
-        let user_dn: &str = if let Some(filter) = &plan.filter {
-            if service.is_empty() {
-                return Err(BindError::Directory(
-                    "service bind: the service account's password was not resolved".to_string(),
-                ));
-            }
-            // A pooled connection left bound as this service account skips the bind (IF §6.1 (b)).
-            if ldap.bound_as_service() != Some(service_dn) {
-                let rc = ldap
-                    .simple_bind(service_dn, service)
-                    .await
-                    .map_err(at("service bind"))?;
-                if rc != 0 {
-                    return Err(BindError::Directory(format!(
-                        "service bind rejected (rc={rc} {})",
-                        codec::rc_name(rc)
-                    )));
+        let user_dn: &str = match plan {
+            LoginPlan::Direct(dn) => dn,
+            LoginPlan::Search(filter) => {
+                if service.is_empty() {
+                    return Err(BindError::Directory(
+                        "service bind: the service account's password was not resolved".to_string(),
+                    ));
                 }
-                ldap.serving(service_dn);
-            }
-            found_user = ldap
-                .search(
-                    &self.cfg.base_dn,
-                    SearchScope::Subtree,
-                    filter,
-                    &[NO_ATTRIBUTES],
-                )
-                .await
-                .map_err(at("user search"))?;
-            let entries = &*found_user;
+                // A pooled connection left bound as this service account skips the bind (IF §6.1 (b)).
+                if !ldap.bound_as_service() {
+                    let rc = ldap
+                        .simple_bind(service_dn, service)
+                        .await
+                        .map_err(at("service bind"))?;
+                    if rc != 0 {
+                        return Err(BindError::Directory(format!(
+                            "service bind rejected (rc={rc} {})",
+                            codec::rc_name(rc)
+                        )));
+                    }
+                    ldap.serving();
+                }
+                found_user = ldap
+                    .search(
+                        &self.cfg.base_dn,
+                        SearchScope::Subtree,
+                        filter,
+                        &[NO_ATTRIBUTES],
+                    )
+                    .await
+                    .map_err(at("user search"))?;
+                let entries = &*found_user;
 
-            if entries.len() > 1 {
-                ldap.note().info(
-                    "ambiguous",
-                    format_args!(
-                        "login refused: user_search_filter matched {} entries (ambiguous)",
-                        entries.len()
-                    ),
-                );
-                return Err(BindError::InvalidCredentials);
-            }
-            let Some(entry) = entries.first() else {
-                ldap.note().info(
-                    "no-match",
-                    format_args!("login refused: no search match for the username"),
-                );
-                return Err(BindError::InvalidCredentials);
-            };
+                if entries.len() > 1 {
+                    ldap.note().info(
+                        "ambiguous",
+                        format_args!(
+                            "login refused: user_search_filter matched {} entries (ambiguous)",
+                            entries.len()
+                        ),
+                    );
+                    return Err(BindError::InvalidCredentials);
+                }
+                let Some(entry) = entries.first() else {
+                    ldap.note().info(
+                        "no-match",
+                        format_args!("login refused: no search match for the username"),
+                    );
+                    return Err(BindError::InvalidCredentials);
+                };
 
-            if entry.dn.is_empty() {
-                ldap.note().info(
-                    "empty-dn",
-                    format_args!("login refused: the search matched an entry with an empty DN"),
-                );
-                return Err(BindError::InvalidCredentials);
+                if entry.dn.is_empty() {
+                    ldap.note().info(
+                        "empty-dn",
+                        format_args!("login refused: the search matched an entry with an empty DN"),
+                    );
+                    return Err(BindError::InvalidCredentials);
+                }
+                &entry.dn
             }
-            &entry.dn
-        } else {
-            plan.direct_dn.as_deref().unwrap_or_default()
         };
 
         let rc = ldap
@@ -1192,9 +1168,7 @@ impl LdapModule {
             )
             .await
         {
-            Err(Io::Refused { rc, .. })
-                if rc == LDAP_NO_SUCH_OBJECT || rc == LDAP_INSUFFICIENT_ACCESS =>
-            {
+            Err(Io::Refused(rc)) if rc == LDAP_NO_SUCH_OBJECT || rc == LDAP_INSUFFICIENT_ACCESS => {
                 refused = Some(rc);
                 Found::from([])
             }
@@ -1203,7 +1177,8 @@ impl LdapModule {
 
         // The login is over: hand the connection back as the service account (search-then-bind) or
         // unbind it (direct bind). A failure here is ignored: the identity is already established.
-        let service_for_pool = plan.filter.as_ref().map(|_| (service_dn, service));
+        let service_for_pool =
+            matches!(plan, LoginPlan::Search(_)).then_some((service_dn, service));
         let _ = ldap.conclude(service_for_pool).await;
 
         if let Some(rc) = refused {
@@ -1218,11 +1193,8 @@ impl LdapModule {
             );
         }
 
-        // The group values are borrowed from the shared entries, never copied: each becomes a
-        // role string (its own allocation) once, in `groups::roles_of`.
-        let mut group_dns: Vec<&str> = Vec::new();
-
         let mut entry_dn: Option<&str> = None;
+        let mut roles = Vec::new();
         if entries.is_empty() && refused.is_none() {
             ldap.note().warn(
                 "no-entry",
@@ -1238,14 +1210,28 @@ impl LdapModule {
                 entry_dn = Some(&entry.dn);
             }
 
+            // The group attribute's descriptions (the directory may split it by `;range=`), in the order of
+            // their names (the order the entry keeps them in): the roles of one entry come out the same
+            // however the directory ordered its reply. Their values are read in place, never gathered.
             let want = attribute_type(&self.cfg.group_attr);
-            let mut attributes: Vec<_> = entry
-                .attrs
-                .iter()
-                .filter(|(description, _)| attribute_type(description).eq_ignore_ascii_case(want))
-                .collect();
-            attributes.sort_by_key(|(name, _)| *name);
-            if attributes.is_empty() {
+            let attributes = || {
+                entry.attrs.iter().filter(|(description, _)| {
+                    attribute_type(description).eq_ignore_ascii_case(want)
+                })
+            };
+            // One line per login, naming the first partial range and how many there were: a
+            // reply may split the attribute into as many descriptions as its budget holds.
+            let (mut found, mut count, mut partial) = (false, 0_usize, 0_usize);
+            let mut first_partial = None;
+            for (description, values) in attributes() {
+                found = true;
+                count += values.len();
+                if let Some(range) = partial_range(description) {
+                    partial += 1;
+                    first_partial.get_or_insert((description.as_str(), &range["range=".len()..]));
+                }
+            }
+            if !found {
                 ldap.note().warn(
                     "no-group-attribute",
                     format_args!(
@@ -1254,10 +1240,6 @@ impl LdapModule {
                     ),
                 );
             }
-            let count = attributes
-                .iter()
-                .map(|(_, values)| values.len())
-                .sum::<usize>();
             if count > MAX_GROUP_VALUES {
                 ldap.note().warn(
                     "groups-capped",
@@ -1268,46 +1250,30 @@ impl LdapModule {
                     ),
                 );
             }
-            // One line per login, naming the first partial range and how many there were: a
-            // reply may split the attribute into as many descriptions as its budget holds.
-            let mut partial = 0_usize;
-            let mut first_partial = None;
-            for (description, values) in attributes {
-                if let Some(range) = partial_range(description) {
-                    partial += 1;
-                    if partial == 1 {
-                        first_partial = Some((
-                            codec::shown(description).to_string(),
-                            codec::shown(&range["range=".len()..]).to_string(),
-                        ));
-                    }
-                }
-                group_dns.extend(
-                    values
-                        .iter()
-                        .map(String::as_str)
-                        .take(MAX_GROUP_VALUES - group_dns.len()),
-                );
-            }
             if let Some((attribute, range)) = first_partial {
                 ldap.note().warn(
                     "range-truncated",
                     format_args!(
-                        "attribute {attribute} range={range} ({partial} partial): truncated by the \
-                         directory's MaxValRange; only the returned values are mapped to roles"
+                        "attribute {} range={} ({partial} partial): truncated by the \
+                         directory's MaxValRange; only the returned values are mapped to roles",
+                        codec::shown(attribute),
+                        codec::shown(range)
                     ),
                 );
             }
+            // Each group value becomes its role string (its own allocation) once.
+            roles.reserve(count.min(MAX_GROUP_VALUES));
+            groups::roles_of(
+                attributes()
+                    .flat_map(|(_, values)| values)
+                    .map(String::as_str)
+                    .take(MAX_GROUP_VALUES),
+                self.cfg.role_from,
+                &mut roles,
+                ldap.note(),
+            );
         }
 
-        let mut roles = Vec::new();
-        groups::roles_of(
-            &group_dns,
-            self.cfg.role_from,
-            &mut roles,
-            &mut String::new(),
-            ldap.note(),
-        );
         Ok(Identity {
             subject: principal_id(entry_dn.unwrap_or(user_dn)),
             roles,
