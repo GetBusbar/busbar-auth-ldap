@@ -40,8 +40,8 @@ const MAX_ROLES: usize = crate::MAX_GROUP_VALUES + 1;
 /// Map the raw group-membership DN values off the directory to role strings,
 /// honoring [`RoleFrom`], de-duplicated and order-preserving, appended to the caller's `out` (the
 /// list the identity carries). The module hands it the values borrowed from the directory's entry,
-/// so a group DN is never copied before it becomes its role. A CN is unescaped into one buffer the
-/// call keeps and copied out once at its exact size, so a role is one allocation with no spare room.
+/// so a group DN is never copied before it becomes its role. A CN is unescaped into the login's one buffer ([`crate::notes::Notes::cn_buffer`], cleared per
+/// value) and copied out once at its exact size, so a role is one allocation with no spare room.
 pub(crate) fn roles_of<'a>(
     group_dns: impl Iterator<Item = &'a str>,
     mode: RoleFrom,
@@ -49,12 +49,12 @@ pub(crate) fn roles_of<'a>(
     notes: &mut crate::notes::Notes,
 ) {
     let mut omitted = 0_usize;
-    let mut scratch = String::new();
     for dn in group_dns.take(MAX_ROLES) {
         let role = match mode {
             RoleFrom::Cn => {
-                if first_cn_into(dn, &mut scratch) && !scratch.is_empty() {
-                    crate::owned(&scratch)
+                let scratch = notes.cn_buffer();
+                if first_cn_into(dn, scratch) && !scratch.is_empty() {
+                    crate::owned(scratch)
                 } else {
                     // A memberOf value with no usable CN (no CN RDN, or an empty one) falls back
                     // to the whole trimmed value so membership is never silently dropped.

@@ -17,9 +17,13 @@ pub(crate) struct Note {
     pub(crate) text: String,
 }
 
-/// The lines of one login, in order.
+/// The lines of one login, in order, and the buffer its group mapping unescapes a CN into.
 #[derive(Debug, Default)]
-pub(crate) struct Notes(Vec<Note>);
+pub(crate) struct Notes {
+    lines: Vec<Note>,
+    /// The login's one CN buffer, cleared per group value and kept for the next.
+    cn: String,
+}
 
 /// The most lines one login keeps: a hostile directory cannot grow the list without bound.
 const MAX_NOTES: usize = 256;
@@ -27,8 +31,8 @@ const MAX_NOTES: usize = 256;
 impl Notes {
     /// A line `ldap <reason>: <text>` at `level`.
     fn put(&mut self, level: u32, reason: &str, text: Arguments<'_>) {
-        if self.0.len() < MAX_NOTES {
-            self.0.push(Note {
+        if self.lines.len() < MAX_NOTES {
+            self.lines.push(Note {
                 level,
                 text: format!("ldap {reason}: {text}"),
             });
@@ -47,11 +51,16 @@ impl Notes {
         self.put(level::DEBUG, reason, text);
     }
 
+    /// The login's CN buffer: the group mapping unescapes each CN into it ([`crate::groups::roles_of`]).
+    pub(crate) fn cn_buffer(&mut self) -> &mut String {
+        &mut self.cn
+    }
+
     /// Appends another login stage's lines, within the same bound.
     pub(crate) fn absorb(&mut self, other: Notes) {
-        for note in other.0 {
-            if self.0.len() < MAX_NOTES {
-                self.0.push(note);
+        for note in other.lines {
+            if self.lines.len() < MAX_NOTES {
+                self.lines.push(note);
             }
         }
     }
@@ -59,24 +68,24 @@ impl Notes {
     /// The collected lines.
     #[cfg(test)]
     pub(crate) fn lines(&self) -> &[Note] {
-        &self.0
+        &self.lines
     }
 
     /// Whether any line contains `text` (the tests' question).
     #[cfg(test)]
     pub(crate) fn contains(&self, text: &str) -> bool {
-        self.0.iter().any(|n| n.text.contains(text))
+        self.lines.iter().any(|n| n.text.contains(text))
     }
 
     /// How many lines contain `text` (the tests' question).
     #[cfg(test)]
     pub(crate) fn count(&self, text: &str) -> usize {
-        self.0.iter().filter(|n| n.text.contains(text)).count()
+        self.lines.iter().filter(|n| n.text.contains(text)).count()
     }
 
     /// Writes every line to the host and empties the list.
     pub(crate) fn flush(&mut self, host: &impl HostExt) {
-        for note in self.0.drain(..) {
+        for note in self.lines.drain(..) {
             host.log(note.level, &note.text);
         }
     }
