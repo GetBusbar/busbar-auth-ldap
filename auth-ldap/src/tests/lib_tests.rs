@@ -101,6 +101,39 @@ fn config_rejects_unknown_field() {
     assert!(r.is_err(), "unknown field must be rejected");
 }
 
+/// A malformed bag is refused in the parser's words only: sonic-rs appends ` at line L column C` and up to
+/// eight bytes of the bag either side of the error, which can be the service password (#4).
+#[test]
+fn a_malformed_bag_is_refused_without_echoing_it() {
+    for (bag, words) in [
+        (
+            r#"{"url":"ldaps://h","bind_service_password":"S3CR3T"x"#,
+            "settings: Expected this character to be either a ',' or a '}' while parsing",
+        ),
+        (
+            r#"{"url":"ldaps://h","bind_service_password":"S3CR3T","x":1}"#,
+            "settings: unknown field `x`",
+        ),
+        (
+            "{\"url\":\"ldaps://h\",\n\"bind_service_password\":\"S3CR3T\"\n,\"x\":1}",
+            "settings: unknown field `x`",
+        ),
+        (
+            r#"{"url":"ldaps://h","bind_service_password":"S3CR3T"#,
+            "settings: ",
+        ),
+    ] {
+        let Err(e) = crate::parse_settings(bag.as_bytes()) else {
+            panic!("{bag:?} is refused");
+        };
+        assert!(e.starts_with(words), "{bag:?}: {e:?}");
+        assert!(!e.contains("S3CR3T"), "{bag:?}: {e:?}");
+        assert!(!e.contains("3T"), "no fragment of the password: {e:?}");
+        assert!(!e.contains(" at line "), "{bag:?}: {e:?}");
+        assert!(!e.contains(['\n', '\r', '\t']), "one line: {e:?}");
+    }
+}
+
 #[test]
 fn new_requires_username_placeholder() {
     let mut cfg = base_cfg();

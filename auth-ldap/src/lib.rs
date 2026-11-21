@@ -656,7 +656,31 @@ pub(crate) fn parse_settings(settings: &[u8]) -> Result<LdapConfig, String> {
     if settings.trim_ascii().is_empty() {
         return Err("settings: none provided; requires url, bind_dn_template, base_dn".to_string());
     }
-    sonic_rs::from_slice::<LdapConfig>(settings).map_err(|e| format!("settings: {e}"))
+    sonic_rs::from_slice::<LdapConfig>(settings)
+        .map_err(|e| format!("settings: {}", json_words(&e)))
+}
+
+/// sonic-rs's words for `e` on one line, without the ` at line L column C` and input fragment its `Display`
+/// appends: the fragment is up to eight bytes of the bag either side of the error, and the bag can carry
+/// `bind_service_password` (busbar-auth-ldap#4).
+pub(crate) fn json_words(e: &sonic_rs::Error) -> String {
+    let text = e.to_string();
+    let words = if e.line() == 0 {
+        text.as_str()
+    } else {
+        let position = format!(" at line {} column {}", e.line(), e.column());
+        text.match_indices(&position)
+            .map(|(at, _)| at)
+            .find(|&at| {
+                let rest = &text[at + position.len()..];
+                rest.is_empty() || rest.starts_with("\n\n\t")
+            })
+            .map_or(text.as_str(), |at| &text[..at])
+    };
+    words
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
 }
 
 /// What one credential submission came to.
