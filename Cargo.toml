@@ -61,8 +61,8 @@ stable_sort_primitive = "deny"
 cloned_instead_of_copied = "deny"
 
 [workspace.dependencies]
-busbar-plugin-abi = { git = "https://github.com/GetBusbar/busbar", rev = "02ccafbfa09d8624f382574798868a8d6e7e27fd" }
-busbar-plugin-test = { git = "https://github.com/GetBusbar/busbar", rev = "02ccafbfa09d8624f382574798868a8d6e7e27fd" }
+busbar-plugin-abi = { git = "https://github.com/GetBusbar/busbar", rev = "296146bc3ab12d50b609c2095bd01ee2e85f93fe" }
+busbar-plugin-test = { git = "https://github.com/GetBusbar/busbar", rev = "296146bc3ab12d50b609c2095bd01ee2e85f93fe" }
 # busbar's root [workspace.dependencies], third-party rows, at 767e236d8b98e04805366b11dac31446d7723dba
 arc-swap = "1"
 async-trait = "0.1"
@@ -167,7 +167,7 @@ ulid = "1"
 # in serde-saphyr and granit-parser. A [patch] is effective only at the consuming workspace root, so
 # every workspace linking busbar-contract carries core's two YAML rows (busbar Cargo.toml [patch.crates-io]).
 [patch.'https://github.com/GetBusbar/busbar']
-busbar-crypto-backend = { git = "https://github.com/GetBusbar/busbar.git", rev = "02ccafbfa09d8624f382574798868a8d6e7e27fd", version = "=1.6.0" }
+busbar-crypto-backend = { git = "https://github.com/GetBusbar/busbar.git", rev = "296146bc3ab12d50b609c2095bd01ee2e85f93fe", version = "=1.6.0" }
 
 [patch.crates-io]
 # BEGIN RENDERED by `busbar-release plugin heal` from GetBusbar/busbar c7d7883cd987e0611ae46d14ce8242a9f06325e0 Cargo.toml [patch.crates-io], the rows this Cargo.lock reaches; a hand edit inside is overwritten
