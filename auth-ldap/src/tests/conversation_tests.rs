@@ -510,8 +510,6 @@ fn a_pooled_connection_bound_as_the_service_skips_the_service_bind() {
     assert!(run.reusable);
 }
 
-/// IF §6.1 (d): a connection left bound as a user is never handed back, and a failed re-bind as the service
-/// account closes it instead.
 #[test]
 fn a_service_connection_with_buffered_input_is_never_reusable() {
     let mut over = Over::new(Directory::default(), Security::Plain, false, Bound::Service);
@@ -521,6 +519,8 @@ fn a_service_connection_with_buffered_input_is_never_reusable() {
     assert!(!over.reusable());
 }
 
+/// IF §6.1 (d): a connection left bound as a user is never handed back, and a failed re-bind as the service
+/// account closes it instead.
 #[test]
 fn a_connection_left_bound_as_a_user_is_never_reusable() {
     let m = search_module("ldap://127.0.0.1");

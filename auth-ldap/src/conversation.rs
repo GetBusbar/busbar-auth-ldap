@@ -274,9 +274,9 @@ impl<S: Stream> Over<S> {
         }
     }
 
-    /// The connection ended bound as the service account, healthy: it may be handed back (CLOSE reusable).
+    /// Whether CLOSE may hand back a healthy service-bound connection with no buffered input.
     pub(crate) fn reusable(&self) -> bool {
-        !self.broken && self.bound == Bound::Service
+        !self.broken && self.bound == Bound::Service && self.inbound.is_empty()
     }
 
     /// The lines the login produced, taken.
