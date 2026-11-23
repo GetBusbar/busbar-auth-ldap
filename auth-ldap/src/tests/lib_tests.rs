@@ -135,6 +135,49 @@ fn a_malformed_bag_is_refused_without_echoing_it() {
 }
 
 #[test]
+fn a_wrong_setting_value_is_refused_without_echoing_it() {
+    for (key, value, sample, expected) in [
+        (
+            "role_from",
+            serde_json::json!("sample-mode"),
+            "sample-mode",
+            "`cn` or `dn`",
+        ),
+        (
+            "start_tls",
+            serde_json::json!("sample-flag"),
+            "sample-flag",
+            "invalid type",
+        ),
+        (
+            "bind_service_password",
+            serde_json::json!({"$secret": "sample-number"}),
+            "sample-number",
+            "invalid type",
+        ),
+        (
+            "bind_service_password",
+            serde_json::json!({"$secret": 5_368_709_120_u64}),
+            "5368709120",
+            "invalid value",
+        ),
+    ] {
+        let mut settings = serde_json::json!({
+            "url": "ldaps://directory.example",
+            "bind_dn_template": "uid={username},dc=example",
+            "base_dn": "dc=example"
+        });
+        settings[key] = value;
+        let error = crate::parse_settings(&serde_json::to_vec(&settings).unwrap()).unwrap_err();
+        assert!(!error.contains(sample), "{error}");
+        assert!(error.contains(expected), "{error}");
+    }
+
+    let missing = crate::parse_settings(b"{}").unwrap_err();
+    assert_eq!(missing, "settings: missing field `url`");
+}
+
+#[test]
 fn new_requires_username_placeholder() {
     let mut cfg = base_cfg();
     cfg.bind_dn_template = "uid=fixed,dc=corp,dc=example".to_string();

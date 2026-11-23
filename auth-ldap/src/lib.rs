@@ -660,11 +660,21 @@ pub(crate) fn parse_settings(settings: &[u8]) -> Result<LdapConfig, String> {
         .map_err(|e| format!("settings: {}", json_words(&e)))
 }
 
-/// sonic-rs's words for `e` on one line, without the ` at line L column C` and input fragment its `Display`
-/// appends: the fragment is up to eight bytes of the bag either side of the error, and the bag can carry
-/// `bind_service_password` (busbar-auth-ldap#4).
+/// The settings parser's or migration serializer's diagnostic, safe to return to the host. Serde can
+/// include the actual value in type, value, and variant errors. The parser's input fragment can also
+/// contain the value of a nearby field, including `bind_service_password` (busbar-auth-ldap#4).
 pub(crate) fn json_words(e: &sonic_rs::Error) -> String {
     let text = e.to_string();
+    for (prefix, diagnostic) in [
+        ("invalid type: ", "invalid type"),
+        ("invalid value: ", "invalid value"),
+        // RoleFrom is the settings' only enum.
+        ("unknown variant ", "unknown variant, expected `cn` or `dn`"),
+    ] {
+        if text.starts_with(prefix) {
+            return diagnostic.to_string();
+        }
+    }
     let words = if e.line() == 0 {
         text.as_str()
     } else {
