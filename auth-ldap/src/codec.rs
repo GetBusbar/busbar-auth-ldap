@@ -494,10 +494,14 @@ fn entry(
         // How many values the attribute keeps (or, unwanted, would keep): the cap counts them.
         let mut held = values.as_ref().map_or(0, |v| v.len());
         if let Some(values) = values.as_mut() {
-            // Sized once for the values it can keep (the elements were validated whole already):
-            // no regrowth while a 4096-value group list decodes.
             let room = MAX_VALUES_KEPT.saturating_sub(held);
-            values.reserve(count_elements(vals).min(room));
+            let retained = count_retained_values(vals, room, *budget);
+            if values.capacity() == 0 {
+                values.reserve_exact(retained);
+            } else {
+                // Repeated attribute descriptions grow the same vector amortized.
+                values.reserve(retained);
+            }
         }
         let mut dropped = 0_usize;
         let mut skipped = 0_usize;
@@ -544,18 +548,28 @@ fn entry(
     Ok(found)
 }
 
-/// How many elements `content` holds (a counted walk of their headers; an element that does not
-/// read ends the count, which only sizes a reservation).
-fn count_elements(mut content: &[u8]) -> usize {
-    let mut n = 0;
-    while let Ok((_, rest)) = ber::read(content) {
-        n += 1;
+/// Count values that fit the remaining attribute slots and decoding budget.
+/// The decoding walk reports errors and warnings using the operation's actual budget.
+fn count_retained_values(mut content: &[u8], room: usize, mut budget: usize) -> usize {
+    let mut retained = 0;
+    while retained < room && !content.is_empty() {
+        let Ok((value, rest)) = ber::expect(
+            content,
+            ber::OCTET_STRING,
+            "a value that is not an OCTET STRING",
+        ) else {
+            break;
+        };
         content = rest;
-        if content.is_empty() {
+        let Ok(value) = std::str::from_utf8(value) else {
+            continue;
+        };
+        if charge(&mut budget, value.len()).is_err() {
             break;
         }
+        retained += 1;
     }
-    n
+    retained
 }
 
 /// Decode one whole message (exactly the bytes [`ber::frame`] measured), charging what it decodes
