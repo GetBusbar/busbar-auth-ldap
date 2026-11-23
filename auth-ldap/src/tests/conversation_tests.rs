@@ -423,6 +423,10 @@ fn a_refused_host_step_surfaces_as_the_step() {
     let run = login(&m, dir, "pw");
     assert_eq!(run.login, Login::Need(NeedErr::Denied));
     assert!(!run.reusable);
+    assert!(run.notes.lines().iter().any(|note| {
+        note.level == busbar_plugin_abi::host::level::WARN
+            && note.text == "ldap host-step-failed: bind: Denied"
+    }));
 }
 
 #[test]
