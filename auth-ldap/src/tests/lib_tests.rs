@@ -462,7 +462,7 @@ fn first_cn_unescapes_hex_pairs() {
     );
 }
 
-/// RFC 4514: an escaped trailing space is part of the value; only unescaped whitespace is trimmed.
+/// An escaped trailing space is part of the value. Unescaped ASCII spaces at the ends are trimmed.
 #[test]
 fn first_cn_keeps_an_escaped_trailing_space() {
     assert_eq!(
