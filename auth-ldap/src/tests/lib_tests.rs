@@ -482,6 +482,15 @@ fn first_cn_keeps_an_escaped_trailing_space() {
     assert_eq!(first_cn("CN=  eng  ,DC=x").as_deref(), Some("eng"));
 }
 
+#[test]
+fn first_cn_keeps_literal_unicode_whitespace() {
+    let literal = first_cn("CN=\u{a0}ops\u{2003},DC=x");
+    let hex = first_cn(r"CN=\C2\A0ops\E2\80\83,DC=x");
+
+    assert_eq!(hex.as_deref(), Some("\u{a0}ops\u{2003}"));
+    assert_eq!(literal, hex);
+}
+
 /// A group DN whose CN is empty falls back to the whole trimmed DN, never silently dropped.
 #[test]
 fn an_empty_cn_falls_back_to_the_whole_dn() {
