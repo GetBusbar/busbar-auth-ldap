@@ -13,7 +13,7 @@ use super::{
 };
 use crate::ber::{self, BerError};
 use crate::notes::Notes;
-use busbar_plugin_abi::secure::SecureVec;
+use busbar_plugin_abi::secure::{Overflow, SecureVec};
 
 /// Decode one whole message within a fresh [`DECODE_BUDGET`], as the first message of an operation.
 fn decode(bytes: &[u8]) -> Result<Message, BerError> {
@@ -52,6 +52,18 @@ fn a_simple_bind_carries_version_3_the_dn_and_the_password() {
     .concat();
     let want = tlv(0x30, &[tlv(0x02, &[2]), tlv(0x60, &op)].concat());
     assert_eq!(bind(2, "cn=a,dc=x", "s3cret")[..], want[..]);
+}
+
+#[test]
+fn simple_bind_returns_a_reservation_error() {
+    fn reject_reservation(_: usize) -> Result<SecureVec, Overflow> {
+        Err(Overflow)
+    }
+
+    assert!(matches!(
+        super::simple_bind_with_allocator(1, "", &SecureVec::new(), reject_reservation),
+        Err(Overflow)
+    ));
 }
 
 #[test]
@@ -377,6 +389,7 @@ fn an_overrunning_nested_length_fails_fast() {
 /// The BIND message as the wire carries it: the bytes above are 1.5.5's, so this BIND is held to them.
 fn bind(id: i32, dn: &str, password: &str) -> Vec<u8> {
     super::simple_bind(id, dn, &SecureVec::from(password.as_bytes()))
+        .expect("encodes bind")
         .as_slice()
         .to_vec()
 }
@@ -875,7 +888,8 @@ fn the_search_request_reserves_its_output_buffer() {
 fn a_long_bind_message_uses_shared_secure_custody() {
     let password = "p".repeat(4097);
     let message: busbar_plugin_abi::secure::SecureVec =
-        super::simple_bind(17, "cn=long,dc=x", &SecureVec::from(password.as_bytes()));
+        super::simple_bind(17, "cn=long,dc=x", &SecureVec::from(password.as_bytes()))
+            .expect("encodes bind");
     let (outer, rest) = ber::expect(&message, ber::SEQUENCE, "message").expect("message");
     assert!(rest.is_empty());
     let (_, after_id) = ber::expect(outer, ber::INTEGER, "id").expect("id");

@@ -475,7 +475,8 @@ impl<S: Stream> LdapBackend for Over<S> {
         self.bound = Bound::Unknown;
         let id = self.next_id();
         let mut op = Op::new(id);
-        let message = codec::simple_bind(id, dn, password);
+        let message = codec::simple_bind(id, dn, password)
+            .map_err(|_| Io::Failed("could not allocate the BIND message".into()))?;
         self.put(message.as_slice()).await?;
         drop(message);
         match self.reply(&mut op, &any_attribute).await? {
