@@ -26,6 +26,7 @@ struct Directory {
     chunk: Option<usize>,
     secure_error: Option<Io>,
     write_error: Option<Io>,
+    eof_with_last_reply: bool,
 }
 
 impl Directory {
@@ -59,7 +60,7 @@ impl Stream for Directory {
             next.drain(..n);
             self.replies.push_front(next);
         }
-        Ok(false)
+        Ok(self.eof_with_last_reply && self.replies.is_empty())
     }
 
     async fn secure(&mut self) -> Result<(), Io> {
@@ -552,6 +553,21 @@ fn a_connection_cut_off_mid_operation_is_never_reusable() {
     );
     assert!(matches!(run.login, Login::Outage(_)), "{:?}", run.login);
     assert!(!run.reusable, "the directory ended the session");
+}
+
+#[test]
+fn a_final_reply_with_eof_completes_the_search_and_retires_the_connection() {
+    let mut stream = Directory::new(vec![done(1, 0)]);
+    stream.eof_with_last_reply = true;
+    let mut over = Over::new(stream, Security::Plain, false, Bound::Service);
+    assert!(over.reusable());
+
+    let entries = block_on(over.search("dc=example", SearchScope::Base, "(uid=alice)", &[]))
+        .expect("complete search reply");
+
+    assert!(entries.is_empty());
+    assert_eq!(over.bound, Bound::Service);
+    assert!(!over.reusable(), "EOF retires a service-bound connection");
 }
 
 /// A search keeps at most two entries (the module needs only whether a second exists); the rest are read and
