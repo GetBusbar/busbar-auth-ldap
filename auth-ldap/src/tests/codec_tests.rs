@@ -13,7 +13,7 @@ use super::{
 };
 use crate::ber::{self, BerError};
 use crate::notes::Notes;
-use busbar_plugin_abi::secure::SecureVec;
+use busbar_plugin_abi::secure::{Overflow, SecureVec};
 
 /// Decode one whole message within a fresh [`DECODE_BUDGET`], as the first message of an operation.
 fn decode(bytes: &[u8]) -> Result<Message, BerError> {
@@ -52,6 +52,18 @@ fn a_simple_bind_carries_version_3_the_dn_and_the_password() {
     .concat();
     let want = tlv(0x30, &[tlv(0x02, &[2]), tlv(0x60, &op)].concat());
     assert_eq!(bind(2, "cn=a,dc=x", "s3cret")[..], want[..]);
+}
+
+#[test]
+fn simple_bind_returns_a_reservation_error() {
+    fn reject_reservation(_: usize) -> Result<SecureVec, Overflow> {
+        Err(Overflow)
+    }
+
+    assert!(matches!(
+        super::simple_bind_with_allocator(1, "", &SecureVec::new(), reject_reservation),
+        Err(Overflow)
+    ));
 }
 
 #[test]
