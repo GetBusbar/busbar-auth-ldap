@@ -100,8 +100,10 @@ operator accepts it on the instance (the plugin has no loopback rule and no over
 
 ### Verdicts
 
-The credential login returns an identity, a bad credential, or an outage.
-Login notes use the format `ldap <reason>: <text>`.
+The plugin returns an identity for a successful login and reports bad
+credentials and directory outages. It also forwards host refusals, such
+as a connection denied by transport policy, which core renders as a
+declined login. Login notes use the format `ldap <reason>: <text>`.
 
 | reason | level | when |
 |---|---|---|
