@@ -462,7 +462,7 @@ fn first_cn_unescapes_hex_pairs() {
     );
 }
 
-/// RFC 4514: an escaped trailing space is part of the value; only unescaped whitespace is trimmed.
+/// An escaped trailing space is part of the value. Unescaped ASCII spaces at the ends are trimmed.
 #[test]
 fn first_cn_keeps_an_escaped_trailing_space() {
     assert_eq!(
@@ -480,6 +480,15 @@ fn first_cn_keeps_an_escaped_trailing_space() {
     assert_eq!(first_cn("CN=a\\\\ ,DC=x").as_deref(), Some("a\\"));
     assert_eq!(first_cn(r"CN=Ops\20,OU=Groups").as_deref(), Some("Ops "));
     assert_eq!(first_cn("CN=  eng  ,DC=x").as_deref(), Some("eng"));
+}
+
+#[test]
+fn first_cn_keeps_literal_unicode_whitespace() {
+    let literal = first_cn("CN=\u{a0}ops\u{2003},DC=x");
+    let hex = first_cn(r"CN=\C2\A0ops\E2\80\83,DC=x");
+
+    assert_eq!(hex.as_deref(), Some("\u{a0}ops\u{2003}"));
+    assert_eq!(literal, hex);
 }
 
 /// A group DN whose CN is empty falls back to the whole trimmed DN, never silently dropped.

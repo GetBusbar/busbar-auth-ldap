@@ -136,11 +136,11 @@ pub(crate) fn first_cn(dn: &str) -> Option<String> {
     first_cn_into(dn, &mut out).then_some(out)
 }
 
-/// Trim `v` of leading whitespace and of trailing whitespace that is not escaped (RFC 4514: a
-/// space after an odd run of backslashes is `\ `, part of the value).
+/// Trim unescaped ASCII spaces from the ends of `v`. A trailing space after an odd run of
+/// backslashes is part of the value.
 fn trim_unescaped(v: &str) -> &str {
-    let mut v = v.trim_start();
-    while let Some(head) = v.strip_suffix(char::is_whitespace) {
+    let mut v = v.trim_start_matches(' ');
+    while let Some(head) = v.strip_suffix(' ') {
         let backslashes = head.bytes().rev().take_while(|&b| b == b'\\').count();
         if backslashes % 2 == 1 {
             break;
