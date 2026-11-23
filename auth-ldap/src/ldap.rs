@@ -157,9 +157,9 @@ impl Ldap {
         match &self.module.config().bind_service_password {
             None => Ok(Cow::Owned(SecureVec::new())),
             Some(ServicePassword::Literal(text)) => Ok(Cow::Borrowed(text)),
-            Some(ServicePassword::Handle(slot)) => need::secret(SecretHandle(slot.n))
-                .await
-                .map(Cow::Owned),
+            Some(ServicePassword::Handle(slot)) => {
+                need::secret(SecretHandle(slot.n)).await.map(Cow::Owned)
+            }
         }
     }
 
@@ -189,7 +189,10 @@ impl Ldap {
         let service = match &plan {
             LoginPlan::Search(_) => {
                 let service = self.service_secret().await.map_err(|error| {
-                    notes.warn("host-step-failed", format_args!("service secret: {error:?}"));
+                    notes.warn(
+                        "host-step-failed",
+                        format_args!("service secret: {error:?}"),
+                    );
                     notes.flush(h);
                     Fail::from(error)
                 })?;

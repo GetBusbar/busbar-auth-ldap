@@ -111,6 +111,8 @@ declined login. Login notes use the format `ldap <reason>: <text>`.
 | `bind-account-locked` | info | an AD bind failure reports the exact `data 775` account-lockout marker |
 | `connect-failed` | warn | the host could not open the directory connection |
 | `directory-error` | warn | the directory exchange failed with an outage |
+| `host-step-failed` | warn | a host step failed during secret resolution or directory I/O |
+| `service-rebind-failed` | debug | the connection could not be restored to the service account for reuse |
 | `no-entry`, `group-read-refused`, `no-group-attribute`, `range-truncated`, `groups-capped`, `over-cap`, `not-utf8-values`, `empty-group-role` | warn | the login stands with fewer (or no) roles |
 | `close-failed` | debug | the host returned an error while releasing the directory connection |
 | `reference-skipped` | debug | a search referral was ignored; referrals are not chased |
@@ -144,7 +146,7 @@ dropped the same way, unlogged, and the login is unchanged.
   instead of waiting for bytes that never come; an inbound message past
   16 MiB is refused from its header. The BER reader supports one-octet
   tags and definite lengths with at most eight length octets in long form.
-- **A directory outage answers its own verdict** (`LOGIN_OUTAGE`,
+- **A directory outage answers its own verdict** (`FAILED / F_UNAVAILABLE`,
   distinct from a bad credential), and the plugin logs the operational
   detail (never the credential) at `warn`. A user-bind result code is an
   outage only when it names a server or session condition that fails

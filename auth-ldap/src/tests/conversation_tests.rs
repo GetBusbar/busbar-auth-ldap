@@ -11,7 +11,9 @@ use std::collections::VecDeque;
 
 use futures::executor::block_on;
 
-use super::{any_attribute, Bound, Endpoint, Op, Over, Security, Stream, MAX_MESSAGES, OP_BYTES_CAP};
+use super::{
+    any_attribute, Bound, Endpoint, Op, Over, Security, Stream, MAX_MESSAGES, OP_BYTES_CAP,
+};
 use crate::notes::Notes;
 use crate::{ber, codec, Io, LdapBackend, LdapConfig, LdapModule, Login, SearchScope};
 use busbar_plugin_abi::secure::SecureVec;
