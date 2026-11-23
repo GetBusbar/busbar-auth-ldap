@@ -15,10 +15,13 @@
 //! the `former_names:` argument of `plugin!`, and the settings conversion is a table of `migrate` rows.
 
 use busbar_auth_ldap::PLUGIN;
+use busbar_plugin_abi::fail::failed::F_UNAVAILABLE;
 use busbar_plugin_abi::fail::refused::R_CONFIG;
 use busbar_plugin_abi::records::core_cfg;
+use busbar_plugin_test::suites::harness::Harness;
 use busbar_plugin_test::suites::{self, MigrateExpect};
-use busbar_plugin_test::FakeNeeds;
+use busbar_plugin_test::{call_cx, FakeNeeds, LoginIn, PortError};
+use std::time::Duration;
 
 /// The canonical settings of a direct-bind instance.
 const DIRECT: &[u8] = br#"{"url":"ldaps://directory.example:636","bind_dn_template":"uid={username},ou=people,dc=example","base_dn":"dc=example"}"#;
@@ -40,6 +43,41 @@ fn the_auth_suite_runs_a_search_then_bind_instance() {
         needs,
         &[],
     );
+}
+
+#[test]
+fn invalid_service_password_stops_before_directory_open() {
+    const SAMPLE: &str = "sample service setting";
+    let mut needs = FakeNeeds::new();
+    needs.secret("/bind_service_password", format!("{SAMPLE}\n").as_bytes());
+    let harness = Harness::admit(PLUGIN.plugin(), needs).expect("admit LDAP plugin");
+    let auth = harness
+        .open_auth(
+            "test-ldap",
+            br#"{"url":"ldaps://directory.example:636","bind_dn_template":"uid={username},dc=example","base_dn":"dc=example","user_search_filter":"(uid={username})","bind_service_dn":"cn=fixture,dc=example","bind_service_password":{"env":"LDAP_SERVICE_PASSWORD"}}"#,
+        )
+        .expect("open LDAP instance");
+    let result = harness.block_on(auth.login(
+        call_cx(Duration::from_secs(10)),
+        LoginIn::Credential {
+            username: "fixture-user",
+            password: b"sample login text",
+        },
+    ));
+    assert!(
+        harness.seen().is_empty(),
+        "the login attempted a directory open"
+    );
+    assert!(matches!(
+        result,
+        Err(PortError::Failed { code, text, .. }) if code == F_UNAVAILABLE
+            && text.contains("contains a control character")
+            && !text.contains(SAMPLE)
+    ));
+    assert!(harness
+        .logs()
+        .iter()
+        .all(|line| !line.message.contains(SAMPLE)));
 }
 
 /// The canonical bag is a fixed point: nothing is handed back.
