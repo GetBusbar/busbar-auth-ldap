@@ -147,13 +147,19 @@ fn a_wrong_setting_value_is_refused_without_echoing_it() {
             "start_tls",
             serde_json::json!("sample-flag"),
             "sample-flag",
-            "a boolean",
+            "invalid type",
         ),
         (
             "bind_service_password",
             serde_json::json!({"$secret": "sample-number"}),
             "sample-number",
-            "a secret handle number",
+            "invalid type",
+        ),
+        (
+            "bind_service_password",
+            serde_json::json!({"$secret": 5_368_709_120_u64}),
+            "5368709120",
+            "invalid value",
         ),
     ] {
         let mut settings = serde_json::json!({
@@ -166,6 +172,9 @@ fn a_wrong_setting_value_is_refused_without_echoing_it() {
         assert!(!error.contains(sample), "{error}");
         assert!(error.contains(expected), "{error}");
     }
+
+    let missing = crate::parse_settings(b"{}").unwrap_err();
+    assert_eq!(missing, "settings: missing field `url`");
 }
 
 #[test]
