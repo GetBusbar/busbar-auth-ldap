@@ -803,7 +803,11 @@ impl LdapModule {
                 );
                 Login::Outage(e)
             }
-            Err(BindError::Need(e)) => Login::Need(e),
+            Err(BindError::Need { operation, error }) => {
+                ldap.note()
+                    .warn("host-step-failed", format_args!("{operation}: {error:?}"));
+                Login::Need(error)
+            }
         }
     }
 }
@@ -877,7 +881,10 @@ pub(crate) enum BindError {
     Directory(String),
     /// A host step (OPEN, WRITE, READ, STARTTLS) was refused or failed: core's refusal (the transport policy)
     /// or the step's error, kept whole so the entry point maps it (IF §6.3).
-    Need(busbar_plugin_abi::need::need::NeedErr),
+    Need {
+        operation: &'static str,
+        error: busbar_plugin_abi::need::need::NeedErr,
+    },
 }
 
 /// A directory operation that did not answer: it failed (with its text), or a host step failed.
@@ -894,9 +901,13 @@ pub(crate) enum Io {
 }
 
 /// `<ctx>: <text>` for a failed operation; a directory-refused search is its result code and name.
-fn at(ctx: &str) -> impl FnOnce(Io) -> BindError + '_ {
-    move |e| match e {
-        Io::Need(e) => BindError::Need(e),
+fn at(operation: &'static str) -> impl FnOnce(Io) -> BindError {
+    move |e| operation_error(e, operation, operation)
+}
+
+fn operation_error(e: Io, operation: &'static str, ctx: impl fmt::Display) -> BindError {
+    match e {
+        Io::Need(error) => BindError::Need { operation, error },
         Io::Failed(e) => BindError::Directory(format!("{ctx}: {e}")),
         Io::Refused(rc) => BindError::Directory(format!("{ctx}: rc={rc} ({})", codec::rc_name(rc))),
     }
@@ -1090,9 +1101,13 @@ impl LdapModule {
         password: &SecureVec,
         service: &SecureVec,
     ) -> Result<Identity, BindError> {
-        ldap.connect()
-            .await
-            .map_err(|e| at(&format!("connect {}", shown_url(&self.cfg.url)))(e))?;
+        ldap.connect().await.map_err(|e| {
+            operation_error(
+                e,
+                "connect",
+                format_args!("connect {}", shown_url(&self.cfg.url)),
+            )
+        })?;
 
         let found_user: Found;
         let service_dn = self.cfg.bind_service_dn.as_deref().unwrap_or("");

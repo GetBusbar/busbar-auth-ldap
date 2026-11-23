@@ -16,7 +16,7 @@ use std::sync::{Mutex, PoisonError};
 use busbar_plugin_abi::auth::{self, tag as auth_tag};
 use busbar_plugin_abi::fail::{failed, refused, Fail};
 use busbar_plugin_abi::host::{level, Host, HostExt};
-use busbar_plugin_abi::need::need::{self, Conn, Tls};
+use busbar_plugin_abi::need::need::{self, Conn, NeedErr, Tls};
 use busbar_plugin_abi::need::{egress, need_flag, ChainBytes, SecretHandle, TrustHandle};
 use busbar_plugin_abi::plugin::{Describe, Endpoints, Open};
 use busbar_plugin_abi::records::{tag, Full, Out, Records, Reply, Writer};
@@ -150,13 +150,11 @@ const fn tls_flag(security: Security) -> u32 {
 
 impl Ldap {
     /// The service account's password, resolved for one search-then-bind login.
-    async fn service_secret(&self) -> Result<SecureVec, Fail> {
+    async fn service_secret(&self) -> Result<SecureVec, NeedErr> {
         match &self.module.config().bind_service_password {
             None => Ok(SecureVec::new()),
             Some(ServicePassword::Literal(text)) => Ok(text.clone()),
-            Some(ServicePassword::Handle(slot)) => {
-                need::secret(SecretHandle(slot.n)).await.map_err(Fail::from)
-            }
+            Some(ServicePassword::Handle(slot)) => need::secret(SecretHandle(slot.n)).await,
         }
     }
 
@@ -185,7 +183,14 @@ impl Ldap {
         };
         let url = self.module.url();
         let service = match plan {
-            LoginPlan::Search(_) => self.service_secret().await?,
+            LoginPlan::Search(_) => self.service_secret().await.map_err(|error| {
+                notes.warn(
+                    "host-step-failed",
+                    format_args!("service secret: {error:?}"),
+                );
+                notes.flush(h);
+                Fail::from(error)
+            })?,
             LoginPlan::Direct(_) => SecureVec::new(),
         };
 
