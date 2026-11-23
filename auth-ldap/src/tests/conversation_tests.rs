@@ -528,6 +528,16 @@ fn a_connection_left_bound_as_a_user_is_never_reusable() {
     assert!(matches!(run.login, Login::Identity(_)), "{:?}", run.login);
     assert!(!run.reusable);
     assert_eq!(run.bound, Bound::Unknown);
+    assert!(run.dir.written.ends_with(&codec::unbind(6)));
+    assert!(
+        run.notes.lines().iter().any(|note| {
+            note.level == busbar_plugin_abi::host::level::DEBUG
+                && note.text.contains("service-rebind-failed")
+                && note.text.contains("rc=49 (invalidCredentials)")
+        }),
+        "{:?}",
+        run.notes.lines()
+    );
 }
 
 /// IF §6.1 (d): a connection is handed back only in step. An operation cut off before its answer (a flood of
