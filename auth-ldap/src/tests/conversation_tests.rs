@@ -29,6 +29,7 @@ struct Directory {
     secure_error: Option<Io>,
     write_error: Option<Io>,
     eof_with_last_reply: bool,
+    read_error: Option<Io>,
 }
 
 impl Directory {
@@ -53,7 +54,7 @@ impl Stream for Directory {
         self.written_at_first_read.get_or_insert(self.written.len());
         self.read_max.push(max);
         let Some(mut next) = self.replies.pop_front() else {
-            return Ok(true);
+            return self.read_error.take().map_or(Ok(true), Err);
         };
         let n = next
             .len()
@@ -549,6 +550,38 @@ fn a_connection_left_bound_as_a_user_is_never_reusable() {
     assert!(matches!(run.login, Login::Identity(_)), "{:?}", run.login);
     assert!(!run.reusable);
     assert_eq!(run.bound, Bound::Unknown);
+    assert!(run.dir.written.ends_with(&codec::unbind(6)));
+    assert!(
+        run.notes.lines().iter().any(|note| {
+            note.level == busbar_plugin_abi::host::level::DEBUG
+                && note.text.contains("service-rebind-failed")
+                && note.text.contains("rc=49 (invalidCredentials)")
+        }),
+        "{:?}",
+        run.notes.lines()
+    );
+}
+
+#[test]
+fn a_host_failure_during_service_rebind_keeps_the_login() {
+    use busbar_plugin_abi::need::need::NeedErr;
+
+    let module = search_module("ldaps://directory.example");
+    let mut directory = Directory::new(vec![
+        entry(1, ALICE, "dn", &[]),
+        done(1, 0),
+        bind_response(2, 0),
+        done(3, 0),
+    ]);
+    directory.read_error = Some(Io::Need(NeedErr::Timeout));
+    let run = login_bound(&module, directory, "pw", Bound::Service);
+    assert!(matches!(run.login, Login::Identity(_)));
+    assert!(!run.reusable);
+    assert!(run.dir.written.ends_with(&codec::unbind(5)));
+    assert!(run.notes.lines().iter().any(|note| {
+        note.level == busbar_plugin_abi::host::level::DEBUG
+            && note.text == "ldap service-rebind-failed: host step failed: Timeout"
+    }));
 }
 
 /// IF §6.1 (d): a connection is handed back only in step. An operation cut off before its answer (a flood of
