@@ -378,6 +378,7 @@ fn an_overrunning_nested_length_fails_fast() {
 /// The BIND message as the wire carries it: the bytes above are 1.5.5's, so this BIND is held to them.
 fn bind(id: i32, dn: &str, password: &str) -> Vec<u8> {
     super::simple_bind(id, dn, &SecureVec::from(password.as_bytes()))
+        .expect("encodes bind")
         .as_slice()
         .to_vec()
 }
@@ -876,7 +877,8 @@ fn the_search_request_written_in_place_is_the_nested_one_byte_for_byte() {
 fn a_long_bind_message_uses_shared_secure_custody() {
     let password = "p".repeat(4097);
     let message: busbar_plugin_abi::secure::SecureVec =
-        super::simple_bind(17, "cn=long,dc=x", &SecureVec::from(password.as_bytes()));
+        super::simple_bind(17, "cn=long,dc=x", &SecureVec::from(password.as_bytes()))
+            .expect("encodes bind");
     let (outer, rest) = ber::expect(&message, ber::SEQUENCE, "message").expect("message");
     assert!(rest.is_empty());
     let (_, after_id) = ber::expect(outer, ber::INTEGER, "id").expect("id");

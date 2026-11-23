@@ -117,6 +117,7 @@ const ALICE: &str = "uid=alice,ou=people,dc=corp,dc=example";
 /// The BIND message as the wire carries it.
 fn bind(id: i32, dn: &str, password: &str) -> Vec<u8> {
     codec::simple_bind(id, dn, &SecureVec::from(password.as_bytes()))
+        .expect("encodes bind")
         .as_slice()
         .to_vec()
 }

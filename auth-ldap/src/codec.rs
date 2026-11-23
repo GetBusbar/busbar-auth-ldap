@@ -86,9 +86,11 @@ fn begin_message(out: &mut Vec<u8>, id: i32) -> usize {
 /// password, so it is held like one. Every length is known before a byte is written, so the block is
 /// reserved to exactly the message's size and written once, front to back (a regrowth would leave a
 /// copy of the password behind, unwiped).
-pub(crate) fn simple_bind(id: i32, dn: &str, password: &SecureVec) -> SecureVec {
+///
+/// # Errors
+/// The secure buffer could not reserve enough space for the message.
+pub(crate) fn simple_bind(id: i32, dn: &str, password: &SecureVec) -> Result<SecureVec, Overflow> {
     simple_bind_with_allocator(id, dn, password, SecureVec::with_capacity)
-        .expect("BIND message allocation")
 }
 
 fn simple_bind_with_allocator(
@@ -101,7 +103,7 @@ fn simple_bind_with_allocator(
     let bind_public = ber::int_len(3) + ber::tlv_len(dn.len()) + head(password.len());
     let op_len = bind_public + password.len();
     let content_len = ber::int_len(i64::from(id)) + head(op_len) + op_len;
-    let mut message = allocate(ber::tlv_len(content_len)).expect("BIND message allocation");
+    let mut message = allocate(ber::tlv_len(content_len))?;
     let out = &mut message;
     ber::push_header(out, ber::SEQUENCE, content_len);
     ber::int(out, ber::INTEGER, i64::from(id));
