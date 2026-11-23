@@ -306,9 +306,9 @@ impl<S: Stream> Over<S> {
     }
 
     /// Reads what arrives into the inbound buffer; a failure breaks the connection.
-    async fn pull(&mut self) -> Result<bool, Io> {
+    async fn pull(&mut self, max: u32) -> Result<bool, Io> {
         self.stream
-            .read(&mut self.inbound, READ_CHUNK)
+            .read(&mut self.inbound, max)
             .await
             .inspect_err(|_| self.broken = true)
     }
@@ -353,20 +353,25 @@ impl<S: Stream> Over<S> {
                 }
                 Ok(None) => {}
             }
+            let remaining = OP_BYTES_CAP - op.read_bytes;
+            if remaining == 0 {
+                break;
+            }
             let before = self.inbound.len();
-            let eof = self.pull().await?;
+            let eof = self.pull(READ_CHUNK.min(remaining as u32)).await?;
             let got = self.inbound.len().saturating_sub(before);
             if eof && got == 0 {
                 return Err(Io::Failed("the directory closed the connection".into()));
             }
-            op.read_bytes = op.read_bytes.saturating_add(got);
-            if op.read_bytes > OP_BYTES_CAP {
-                return Err(Io::Failed(error_text(&format_args!(
-                    "the directory sent more than {} MiB for one operation",
-                    OP_BYTES_CAP / (1024 * 1024)
-                ))));
+            if got > remaining {
+                break;
             }
+            op.read_bytes += got;
         }
+        Err(Io::Failed(error_text(&format_args!(
+            "the directory sent more than {} MiB for one operation",
+            OP_BYTES_CAP / (1024 * 1024)
+        ))))
     }
 
     /// The next message for the operation in progress: an unsolicited notice (id 0) ends it, a message for
