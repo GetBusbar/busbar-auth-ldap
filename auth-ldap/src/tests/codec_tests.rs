@@ -229,9 +229,9 @@ fn a_search_entry_keeps_its_text_values_and_warns_of_the_rest() {
     assert!(!notes.contains("attribute memberOf"), "{:?}", notes.lines());
 }
 
-/// A failed search reads in 1.5.5's words (`LdapError::LdapResult`'s Display).
+/// A failed search decodes the result code and the directory's text.
 #[test]
-fn a_search_done_decodes_and_reads_in_1_5_5s_words() {
+fn a_search_done_decodes_its_result() {
     let m = msg(3, &tlv(0x65, &result(32, b"dc=x", b"no such entry")));
     let Ok(Message {
         id: 3,
@@ -240,10 +240,9 @@ fn a_search_done_decodes_and_reads_in_1_5_5s_words() {
     else {
         panic!("a done");
     };
-    assert_eq!(
-        r.to_string(),
-        "LDAP operation result: rc=32 (noSuchObject), dn: \"dc=x\", text: \"no such entry\""
-    );
+    assert_eq!(r.rc, 32);
+    assert_eq!(r.matched, "dc=x");
+    assert_eq!(r.text, "no such entry");
     let reference = msg(3, &tlv(0x73, &tlv(0x04, b"ldap://elsewhere/")));
     assert_eq!(decode(&reference).map(|m| m.reply), Ok(Reply::Reference));
 }
@@ -414,32 +413,15 @@ fn decoded_values_past_the_budget_are_an_error() {
 }
 
 #[test]
-fn a_results_far_end_text_is_escaped_and_capped() {
-    let r = LdapResult {
+fn a_result_display_omits_the_far_end_text() {
+    let result = LdapResult {
         rc: 32,
-        matched: "m".repeat(10_000),
-        text: "forged\nlevel=ERROR injected\r\u{1b}[31m".repeat(50),
+        matched: "cn=example".to_string(),
+        text: "sample directory message".to_string(),
     };
-    let shown = r.to_string();
-    assert!(!shown.contains('\n') && !shown.contains('\r'), "{shown}");
-    assert!(!shown.contains('\u{1b}'), "{shown}");
-    assert!(
-        shown.contains("\\n"),
-        "the newline is shown escaped: {shown}"
-    );
-    let text: String = r
-        .text
-        .chars()
-        .take(128)
-        .flat_map(char::escape_debug)
-        .collect();
-    assert!(
-        shown.ends_with(&format!("text: \"{text}...\"")),
-        "the text is its first 128 characters, escaped: {shown}"
-    );
-    assert!(
-        shown.contains(&format!("dn: \"{}...\"", "m".repeat(128))),
-        "the DN is its first 128 characters: {shown}"
+    assert_eq!(
+        result.to_string(),
+        "LDAP operation result: rc=32 (noSuchObject)"
     );
 }
 
