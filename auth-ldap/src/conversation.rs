@@ -262,7 +262,7 @@ pub(crate) struct Over<S: Stream> {
     next_id: i32,
     bound: Bound,
     notes: Notes,
-    /// A step of the stream failed: the connection is never handed back.
+    /// A step of the stream failed or the far end closed: the connection is never handed back.
     broken: bool,
 }
 
@@ -314,12 +314,13 @@ impl<S: Stream> Over<S> {
             .inspect_err(|_| self.broken = true)
     }
 
-    /// Reads what arrives into the inbound buffer; a failure breaks the connection.
+    /// Reads what arrives into the inbound buffer; failure or EOF makes it ineligible for reuse.
     async fn pull(&mut self, max: u32) -> Result<bool, Io> {
         self.stream
             .read(&mut self.inbound, max)
             .await
             .inspect_err(|_| self.broken = true)
+            .inspect(|eof| self.broken |= *eof)
     }
 
     /// A reply of the wrong kind: the stream is out of step, so the connection is never handed back.
