@@ -923,7 +923,7 @@ fn the_search_request_written_in_place_is_the_nested_one_byte_for_byte() {
                         let want =
                             super::search_nested(id, base, scope, filter, attrs).expect("encodes");
                         assert_eq!(got, want, "id={id} base={} {filter}", base.len());
-                        let reserved = super::search_capacity(id, base, scope, filter, attrs);
+                        let reserved = super::search_capacity(id, base, scope, filter.len(), attrs);
                         assert!(got.len() <= reserved, "the one reservation holds it");
                     }
                 }
@@ -940,7 +940,7 @@ fn the_search_request_written_in_place_is_the_nested_one_byte_for_byte() {
 fn the_search_request_reserves_its_output_buffer() {
     let filter = format!("(cn={})", r"\61".repeat(128));
     let out = search(1, "", SCOPE_BASE, &filter, &[]).expect("encodes");
-    let reserved = super::search_capacity(1, "", SCOPE_BASE, &filter, &[]);
+    let reserved = super::search_capacity(1, "", SCOPE_BASE, filter.len(), &[]);
 
     assert!(
         out.len() < filter.len(),
@@ -951,6 +951,23 @@ fn the_search_request_reserves_its_output_buffer() {
         "buffer capacity {} falls short of the {reserved}-byte reservation",
         out.capacity()
     );
+}
+
+#[test]
+fn the_search_reservation_covers_expansion_of_substring_items() {
+    let wildcards = 130;
+    let items = 128;
+    let item_text_len = "(a=)".len() + wildcards;
+    // Adjacent wildcards produce one empty ANY between each pair. The substring
+    // item wraps the attribute and the sequence of ANY elements.
+    let parts = ber::tlv_len((wildcards - 1) * ber::tlv_len(0));
+    let item_ber_len = ber::tlv_len(ber::tlv_len(1) + parts);
+    let filter_len = "(&)".len() + items * item_text_len;
+    let filter_ber_len = ber::tlv_len(items * item_ber_len);
+
+    let previous_capacity = 48 + ber::tlv_len(0) + 2 * filter_len;
+    assert!(previous_capacity < filter_ber_len);
+    assert!(super::search_capacity(1, "", SCOPE_BASE, filter_len, &[]) >= filter_ber_len);
 }
 
 /// BIND owns shared SDK custody even when a password crosses the growth threshold.

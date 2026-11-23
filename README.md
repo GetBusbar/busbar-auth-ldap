@@ -83,15 +83,12 @@ auth:
 | `allow_insecure_transport` | no | — | **1.5.5 only.** Dropped when the plugin opens (BUSBAR-3417): busbar decides transport security for every plugin. |
 | `timeout_secs` | no | — | **1.5.5 only.** Moved when the plugin opens to the instance's `limits.timeout_ms`: a deadline is core's. Must be at least 1 and at most 120 when present. |
 
-Settings that fail to deserialize, including bags with unknown fields, report
-a `settings:` error at boot. Parsed settings that fail validation report one
-`settings.<key>:` line per invalid setting.
-
-Every settings refusal, at `validate` and at boot alike, is one line per
-problem in the contract's instance-relative form, which busbar prints
-under the instance (`identity-providers.corp-ldap.settings.timeout_secs:
-must be at least 1`). No line quotes a value. A `url` that is empty or
-that names no host is refused here rather than failing every login.
+At `validate` and at boot, settings that fail to deserialize report the first
+error with a `settings:` prefix. For parsed settings, semantic checks report one
+instance-relative `settings.<key>:` line per problem. Busbar prints those lines
+under the instance, for example `identity-providers.corp-ldap.settings.timeout_secs:
+must be at least 1`. Diagnostics omit supplied values. The semantic checks refuse
+an empty `url` or one without a host.
 
 Transport security is core's. `check` states the one endpoint the settings name: `ldaps://` is TLS_REQUIRED,
 `ldap://` with `start_tls: true` is TLS_INBAND, and plain `ldap://` is TLS_NONE, which core refuses unless the

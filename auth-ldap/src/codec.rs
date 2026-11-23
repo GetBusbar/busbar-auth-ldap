@@ -135,7 +135,7 @@ pub fn search_into(
     attrs: &[&str],
 ) -> Result<(), &'static str> {
     out.clear();
-    out.reserve(search_capacity(id, base, scope, filter, attrs));
+    out.reserve(search_capacity(id, base, scope, filter.len(), attrs));
     let message = begin_message(out, id);
     let op = ber::open(out, SEARCH_REQUEST);
     ber::tlv(out, ber::OCTET_STRING, base.as_bytes());
@@ -158,14 +158,14 @@ pub fn search_into(
     Ok(())
 }
 
-fn search_capacity(id: i32, base: &str, scope: i64, filter: &str, attrs: &[&str]) -> usize {
+fn search_capacity(id: i32, base: &str, scope: i64, filter_len: usize, attrs: &[&str]) -> usize {
     const MAX_HEADER: usize = 2 + std::mem::size_of::<usize>();
     // A string element costs at most twice its text bytes plus two. Item punctuation and
     // wildcard bytes pay for those two bytes per string, including empty substring parts.
     // Each item then needs at most two headers (the filter and substring sequence). For items
     // under MAX_HEADER text bytes both headers are short; every item has at least four text
     // bytes. Each logical wrapper has three text bytes for one header.
-    let filter_bound = 4 * filter.len();
+    let filter_bound = 4 * filter_len;
     let fields: usize = attrs.iter().map(|a| ber::tlv_len(a.len())).sum();
     // Message, search operation and attribute-list headers; ID, scope and four one-byte fields.
     3 * MAX_HEADER
