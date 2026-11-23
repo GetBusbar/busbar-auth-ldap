@@ -860,6 +860,30 @@ fn a_search_keeps_only_the_attributes_it_asked_for() {
     );
 }
 
+#[test]
+fn a_search_returns_only_requested_attributes() {
+    let dir = Directory::new(vec![
+        entries(
+            1,
+            ALICE,
+            &[("memberOf", "CN=eng,DC=x"), ("description", "a note")],
+        ),
+        done(1, 0),
+    ]);
+    let mut over = Over::new(dir, Security::Plain, false, Bound::Service);
+    let found = block_on(over.search(ALICE, SearchScope::Base, "(objectClass=*)", &["memberOf"]))
+        .expect("search succeeds");
+
+    assert_eq!(found.len(), 1);
+    assert_eq!(
+        found[0].attrs,
+        std::collections::BTreeMap::from([(
+            "memberOf".to_string(),
+            vec!["CN=eng,DC=x".to_string()]
+        )])
+    );
+}
+
 fn entries(id: i64, dn: &str, attrs: &[(&str, &str)]) -> Vec<u8> {
     let mut list = Vec::new();
     for (name, value) in attrs {
