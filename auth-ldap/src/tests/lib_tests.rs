@@ -54,7 +54,10 @@ impl LdapModule {
         let Some((plan, password)) = self.plan(ldap.note(), Some(username), Some(&password)) else {
             return Err(BindError::InvalidCredentials);
         };
-        block_on(self.identify(ldap, &plan, password, &service))
+        let plan = plan
+            .prepare(&service)
+            .map_err(|why| BindError::Directory(why.to_string()))?;
+        block_on(self.identify(ldap, plan, password))
     }
 
     /// One submission as the plugin's entry point runs it: the plan (what the plugin refuses on its own, before
@@ -66,9 +69,12 @@ impl LdapModule {
         password: Option<&SecureVec>,
         service: &SecureVec,
     ) -> Login {
-        match self.plan(ldap.note(), username, password) {
-            Some((plan, password)) => self.login_over(ldap, &plan, password, service).await,
-            None => Login::BadCredential,
+        let Some((plan, password)) = self.plan(ldap.note(), username, password) else {
+            return Login::BadCredential;
+        };
+        match plan.prepare(service) {
+            Ok(plan) => self.login_over(ldap, plan, password).await,
+            Err(why) => Login::Outage(why.to_string()),
         }
     }
 }

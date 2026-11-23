@@ -228,6 +228,18 @@ pub(crate) enum ServicePassword {
     Literal(#[serde(serialize_with = "literal_text")] SecureVec),
 }
 
+fn validate_service_password(password: &[u8]) -> Result<(), &'static str> {
+    if password.is_empty() {
+        return Err("service bind: the service account's password was not resolved");
+    }
+    let text = std::str::from_utf8(password)
+        .map_err(|_| "service bind: the service account's password is not UTF-8")?;
+    if text.chars().any(char::is_control) {
+        return Err("service bind: the service account's password contains a control character");
+    }
+    Ok(())
+}
+
 /// A literal password as the JSON string it was read from.
 fn literal_text<S: serde::Serializer>(
     literal: &SecureVec,
@@ -772,17 +784,15 @@ impl LdapModule {
         Some((plan, password))
     }
 
-    /// One planned login over `ldap`. `service` is the search-then-bind service account's password (empty in
-    /// direct-bind mode). The directory is already open ([`conversation::Stream`]); a host step that answers
-    /// later parks the chain and resumes here.
+    /// One prepared login over `ldap`. The directory is already open ([`conversation::Stream`]); a host step
+    /// that answers later parks the chain and resumes here.
     pub(crate) async fn login_over<B: LdapBackend>(
         &self,
         ldap: &mut B,
-        plan: &LoginPlan,
+        plan: PreparedLogin<'_>,
         password: &SecureVec,
-        service: &SecureVec,
     ) -> Login {
-        match self.identify(ldap, plan, password, service).await {
+        match self.identify(ldap, plan, password).await {
             Ok(identity) => Login::Identity(identity),
             Err(BindError::InvalidCredentials) => Login::BadCredential,
             Err(BindError::Rejected { rc }) => {
@@ -984,6 +994,31 @@ pub(crate) enum LoginPlan {
     Search(String),
 }
 
+impl LoginPlan {
+    /// Check the resolved password before the login opens the directory connection.
+    pub(crate) fn prepare<'a>(
+        &'a self,
+        service: &'a SecureVec,
+    ) -> Result<PreparedLogin<'a>, &'static str> {
+        match self {
+            Self::Direct(dn) => Ok(PreparedLogin::Direct(dn)),
+            Self::Search(filter) => {
+                validate_service_password(service)?;
+                Ok(PreparedLogin::Search { filter, service })
+            }
+        }
+    }
+}
+
+/// A plan ready to run with the service credential already validated for search-then-bind.
+pub(crate) enum PreparedLogin<'a> {
+    Direct(&'a str),
+    Search {
+        filter: &'a str,
+        service: &'a SecureVec,
+    },
+}
+
 /// The minimal LDAP operations [`LdapModule::identify`] needs, abstracted behind a trait
 /// so the post-connect bind logic (result-code handling, ambiguity, group cap, roles, principal id)
 /// is UNIT-TESTABLE against a fake in-memory directory. The production impl
@@ -1086,9 +1121,8 @@ impl LdapModule {
     pub(crate) async fn identify<B: LdapBackend>(
         &self,
         ldap: &mut B,
-        plan: &LoginPlan,
+        plan: PreparedLogin<'_>,
         password: &SecureVec,
-        service: &SecureVec,
     ) -> Result<Identity, BindError> {
         ldap.connect()
             .await
@@ -1096,14 +1130,9 @@ impl LdapModule {
 
         let found_user: Found;
         let service_dn = self.cfg.bind_service_dn.as_deref().unwrap_or("");
-        let user_dn: &str = match plan {
-            LoginPlan::Direct(dn) => dn,
-            LoginPlan::Search(filter) => {
-                if service.is_empty() {
-                    return Err(BindError::Directory(
-                        "service bind: the service account's password was not resolved".to_string(),
-                    ));
-                }
+        let (user_dn, service_for_pool) = match plan {
+            PreparedLogin::Direct(dn) => (dn, None),
+            PreparedLogin::Search { filter, service } => {
                 // A pooled connection left bound as this service account skips the bind (IF §6.1 (b)).
                 if !ldap.bound_as_service() {
                     let rc = ldap
@@ -1154,7 +1183,7 @@ impl LdapModule {
                     );
                     return Err(BindError::InvalidCredentials);
                 }
-                &entry.dn
+                (entry.dn.as_str(), Some((service_dn, service)))
             }
         };
 
@@ -1201,8 +1230,6 @@ impl LdapModule {
 
         // The login is over: hand the connection back as the service account (search-then-bind) or
         // unbind it (direct bind). A failure here is ignored: the identity is already established.
-        let service_for_pool =
-            matches!(plan, LoginPlan::Search(_)).then_some((service_dn, service));
         let _ = ldap.conclude(service_for_pool).await;
 
         if let Some(rc) = refused {

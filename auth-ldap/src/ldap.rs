@@ -183,12 +183,20 @@ impl Ldap {
             notes.flush(h);
             return Err(Fail::refused(auth::BAD_CREDENTIAL));
         };
-        let url = self.module.url();
-        let service = match plan {
+        let service = match &plan {
             LoginPlan::Search(_) => self.service_secret().await?,
             LoginPlan::Direct(_) => SecureVec::new(),
         };
+        let plan = match plan.prepare(&service) {
+            Ok(plan) => plan,
+            Err(why) => {
+                notes.warn("directory-error", format_args!("{why}"));
+                notes.flush(h);
+                return Err(Fail::failed_because(failed::F_UNAVAILABLE, why));
+            }
+        };
 
+        let url = self.module.url();
         let sni = url.host;
         let tls = match url.security {
             Security::Plain => Tls::None,
@@ -234,10 +242,7 @@ impl Ldap {
         };
         let mut over = Over::new(stream, url.security, opened.tls_done, bound);
 
-        let login = self
-            .module
-            .login_over(&mut over, &plan, password, &service)
-            .await;
+        let login = self.module.login_over(&mut over, plan, password).await;
 
         // IF §6.1 (d): hand the connection back only bound as the service account, healthy: the state
         // CLOSE(REUSABLE) asserts and the plugin remembers.
