@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! BER, the subset LDAP speaks (RFC 4511 §5.1: definite lengths, one-byte tags), as pure functions
-//! over bytes. No I/O: the LDAP codec ([`crate::codec`]) builds and reads its messages with these.
+//! Pure byte helpers for LDAP's BER encoding. RFC 4511 §5.1 requires definite lengths.
+//! This reader supports one-octet tags and at most eight length octets in the long form.
+//! The LDAP codec ([`crate::codec`]) builds and reads its messages with these helpers.
 //!
 //! Reading is fail-closed:
 //!

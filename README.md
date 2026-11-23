@@ -100,54 +100,50 @@ operator accepts it on the instance (the plugin has no loopback rule and no over
 
 ### Verdicts
 
-`complete_login` answers one of three verdicts: the identity, a bad
-credential, or an outage (see [Limitations](#limitations) for which
-directory answers are which). Every log line carries `module=ldap` and a
-`reason` word:
+The credential login returns an identity, a bad credential, or an outage.
+Login notes use the format `ldap <reason>: <text>`.
 
 | reason | level | when |
 |---|---|---|
 | `missing-field`, `invalid-field`, `empty-password`, `bad-username` | info | the submission is refused before or without a bind |
 | `no-match`, `ambiguous`, `empty-dn` | info | the search-then-bind user search found no single entry |
 | `invalid-credentials`, `bind-refused` | info | the directory refused the user bind (49, or another non-outage code) |
-| `bind-account-locked` | info | an AD bind failure reports the exact `data 775` account-lockout marker; only a static code and label are logged |
-| `no-clock`, `clock-failed`, `directory-error` | warn | an outage: no host clock, or the directory could not answer (a `clock-failed` between messages is not: the login goes on, timed on the clock reading it began with) |
+| `bind-account-locked` | info | an AD bind failure reports the exact `data 775` account-lockout marker |
+| `connect-failed` | warn | the host could not open the directory connection |
+| `directory-error` | warn | the directory exchange failed with an outage |
 | `no-entry`, `group-read-refused`, `no-group-attribute`, `range-truncated`, `groups-capped`, `over-cap`, `not-utf8-values`, `empty-group-role` | warn | the login stands with fewer (or no) roles |
-| `close-failed`, `close-pended` | warn | the host did not complete the synchronous stream release |
+| `close-failed` | debug | the host returned an error while releasing the directory connection |
 | `reference-skipped` | debug | a search referral was ignored; referrals are not chased |
-| `root-dse-base` (info), `insecure-transport` (warn) | | logged at boot |
 
 `range-truncated` and `empty-group-role` are logged at most once per login,
 counting the partial descriptions (`partial`) and the omitted values
-(`omitted`). `groups-capped` reports `count_at_least`: decoding keeps one value past
-its existing limit to detect truncation without allocating the remaining values.
-`over-cap` is that decoding limit's own line: one attribute's values past it
-were counted (`skipped`) and never read. One operation logs at most 64
+(`omitted`). `groups-capped` reports a lower bound on the number of values.
+Decoding keeps one value past the cap to detect truncation without allocating
+the remaining values. `over-cap` reports how many values were skipped past an
+attribute's decoding cap. One operation logs at most 64
 `not-utf8-values` and `over-cap` lines; past that the values are still
 dropped the same way, unlogged, and the login is unchanged.
 
 ### Limitations
 
-- **The service-account password is a secret reference.** The Statement
-  names `bind_service_password` in its `secret_refs`, so the kernel
-  resolves it into `OpenIn.secrets`. It must be a reference (for example
-  `bind_service_password: { env: LDAP_BIND_PASSWORD }`): from busbar
-  1.6.0 a literal there (accepted by 1.5.5) refuses boot, naming
-  `settings.bind_service_password` and never the value. busbar lifts the
-  resolved key out of the settings before `open`, so the plugin refuses
-  any `bind_service_password` it still finds in its settings the same way,
-  at `validate` and at boot. The plugin resolves it through the secret Need per search-then-bind login, and holds it, and
-  the submitted end-user password, in a block that is zeroed on drop (never printed, never cloned). Whether a
-  BIND may go out in clear is core's judgement of the connection the plugin asked for, never the plugin's
-  (TRANSPORT-SECURITY-POLICY). `check` runs the settings-only checks; `open` refuses a search-then-bind
-  config with no password setting. A settings value of the wrong type is refused without
-  quoting it (it may be a secret in the wrong key); a missing or unknown
-  key is named.
+- **Configure the service-account password as a secret reference.** For
+  `bind_service_password: { env: LDAP_BIND_PASSWORD }`, the plugin declares
+  the secret path `/bind_service_password` and core supplies a handle at
+  that path in the bound settings. The plugin resolves the handle through
+  the secret Need on each search-then-bind login. For a legacy 1.5.5
+  literal, `Open::settled` returns the literal in CONFIG with a
+  `CORE_CFG(LIFT)` record naming the path. Core writes the literal to a
+  private secret file and replaces it with a reference. For that load the
+  instance can use the literal from a zeroed-on-drop buffer. The plugin
+  also holds the resolved service password and submitted user password in
+  zeroed-on-drop buffers. Core decides whether the requested connection
+  can carry a BIND in clear (TRANSPORT-SECURITY-POLICY).
 - **Fail-closed differences from 1.5.5 (owner-signed, 2026-09-28).** A
   malformed reply is an outage and a URL that names no host is refused at boot, instead of a
   panic; a nested BER length that overruns its parent fails at once
   instead of waiting for bytes that never come; an inbound message past
-  16 MiB is refused from its header.
+  16 MiB is refused from its header. The BER reader supports one-octet
+  tags and definite lengths with at most eight length octets in long form.
 - **A directory outage answers its own verdict** (`LOGIN_OUTAGE`,
   distinct from a bad credential), and the plugin logs the operational
   detail (never the credential) at `warn`. A user-bind result code is an
@@ -166,10 +162,11 @@ dropped the same way, unlogged, and the login is unchanged.
   bound user, or answers result 32 (noSuchObject) or 50
   (insufficientAccessRights) — an ACL hiding the user's own entry — logs a
   `warn` naming the code: the login stands, with no roles. Any other
-  failed group read is an outage. One operation reads at most 1024 directory messages and 16 MiB in all,
-  decodes at most 4 MiB of DNs, names and values into memory, and checks
-  its deadline on the host's clock between messages; past any of those it
-  is an outage.
+  failed group read is an outage. One operation reads at most 1024
+  directory messages and 16 MiB in all, and decodes at most 4 MiB of DNs,
+  names and values into memory. Exceeding any of those limits is an
+  outage. Core enforces the deadline through the connection Needs using
+  the instance's `limits.timeout_ms`.
 - **Group DNs are normalized by the plugin, not the engine.** LDAP and
   AD groups are DNs (`CN=engineers,OU=Groups,DC=corp,DC=example`), which
   make hostile `role_bindings` keys: commas and `=` are awkward in YAML,
@@ -180,7 +177,8 @@ dropped the same way, unlogged, and the login is unchanged.
   (`CN=admins,OU=Eng,...` and `CN=admins,OU=Sales,...`) map to ONE role:
   in a directory with same-named groups across OUs, use `role_from: dn`.
   A multi-valued RDN (`CN=admins+UID=g1`) yields its CN value, and an RDN
-  with no `=` is skipped.
+  with no `=` is skipped. The CN parser decodes backslash escapes but
+  leaves the RFC 4514 `#`-prefixed BER hexstring form as text.
 - **Group collection is capped** at 4096 values per user entry, so a
   hostile or misconfigured directory cannot drive unbounded memory use.
   The plugin logs when it truncates.
@@ -223,7 +221,7 @@ usernames containing printable LDAP syntax continue to be escaped and accepted.
 Service-bind rejection diagnostics include the numeric LDAP result and its static
 name, never the password, DN or server-supplied diagnostic text.
 AD BindResponse diagnostics with the exact `data 775` marker additionally emit
-`bind-account-locked`, `ad_data=775`, and the static `account-locked` label once.
+an info note with reason `bind-account-locked`, the result code and `ad_data=775`.
 The bind's raw diagnostic and matched DN are never logged. Invalid UTF-8, control characters,
 ambiguous data fields, and other diagnostic markers do not produce this classification.
 User and service bind verdicts remain unchanged; the user-facing response does not
@@ -236,10 +234,10 @@ the version CI uses. busbar is a pinned git dependency (see
 [Dependencies](#dependencies) below).
 
 ```sh
-cargo build --release -p busbar-auth-ldap-plugin --features dropped-in  # cdylib: target/release/libbusbar_auth_ldap_plugin.{so,dylib}
-cargo test                 # unit tests + the end-to-end loader test
-cargo clippy --all-targets -- -D warnings
 cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo build --release --locked -p busbar-auth-ldap-plugin --lib --features dropped-in
+BUSBAR_PLUGIN_CDYLIB="$PWD/target/release/libbusbar_auth_ldap_plugin.so" cargo test --release --workspace --locked
 ```
 
 ### Dependencies
@@ -247,13 +245,10 @@ cargo fmt --all -- --check
 `busbar-auth-ldap` (`auth-ldap/`) is a same-repo crate; `auth-ldap-plugin`
 depends on it as a normal workspace path dependency (`../auth-ldap`).
 
-The one [busbar](https://github.com/GetBusbar/busbar) crate either crate
-names is `busbar-contract` — the plugin contract, whose `abi::sdk` module
-carries the export macros. `busbar-plugin-loader` is a dev-dependency only,
-for the linked + dropped-in conformance test. Both
-are **git dependencies pinned to one busbar commit**: the `rev` in every
-`Cargo.toml` is field 1 of `.busbar-ref`, and CI refuses a manifest that
-disagrees. No sibling checkout of busbar is needed to build or test.
+Both crates use `busbar-plugin-abi` for the plugin interface and export
+macros, and `busbar-plugin-test` as a dev-dependency for conformance tests.
+The workspace pins both git dependencies to the busbar commit in
+`.busbar-ref`. Cargo fetches them directly from the busbar repository.
 The OpenLDAP login flows through a booted core (form flow, LDAPS with a private CA) are
 tested in core's QA suite (`dist/default/tests/auth_ldap_login_flow.rs`,
 GetBusbar/busbar#217), not here.
@@ -285,7 +280,7 @@ busbar's configured `plugins.dir`.
 
 ## Tests
 
-`cargo test` runs the library crate's unit tests (`auth-ldap/src/tests/`) and the plugin crate's. The
+The test command above runs the library crate's unit tests (`auth-ldap/src/tests/`) and the plugin crate's. The
 library tests cover config parsing and `deny_unknown_fields` (including `client_secret` being rejected),
 bind-DN templating and LDAP-injection rejection, RFC 4515 filter escaping, group-DN to role mapping, the
 bind logic over a fake directory, the conversation over a scripted stream (BIND, search, StartTLS, the
@@ -312,8 +307,9 @@ the R131 scan (`tests/abi_scan.rs`); no test holds `unsafe`.
    `ldap:<the user entry's DN>` and groups set from the mapped
    group names. The DN is the one the directory returns for the bound
    entry (falling back to the DN bound as when the group read returns no
-   entry), lowercased with every run of spaces collapsed to one, so two
-   spellings of one login (`John  Smith`, `john smith`) are one principal. A wrong credential is REFUSED BAD_CREDENTIAL; a
+   entry). The subject mapping assumes case-insensitive DN values with
+   insignificant runs of ASCII spaces. It trims the DN, applies Unicode
+   lowercasing and collapses each run of ASCII spaces to one. A wrong credential is REFUSED BAD_CREDENTIAL; a
    directory that cannot answer (connect, TLS, timeout) is FAILED, which core renders as an outage and may
    retry. Every deadline is core's (`limits.timeout_ms`); the plugin has no timer.
 
