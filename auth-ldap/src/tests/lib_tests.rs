@@ -54,10 +54,11 @@ impl LdapModule {
         let Some((plan, password)) = self.plan(ldap.note(), Some(username), Some(&password)) else {
             return Err(BindError::InvalidCredentials);
         };
-        let plan = plan
-            .prepare(&service)
-            .map_err(|why| BindError::Directory(why.to_string()))?;
-        block_on(self.identify(ldap, plan, password))
+        if matches!(&plan, crate::LoginPlan::Search(_)) {
+            crate::validate_service_password(&service)
+                .map_err(|why| BindError::Directory(why.to_string()))?;
+        }
+        block_on(self.identify(ldap, &plan, password, &service))
     }
 
     /// One submission as the plugin's entry point runs it: the plan (what the plugin refuses on its own, before
@@ -72,10 +73,12 @@ impl LdapModule {
         let Some((plan, password)) = self.plan(ldap.note(), username, password) else {
             return Login::BadCredential;
         };
-        match plan.prepare(service) {
-            Ok(plan) => self.login_over(ldap, plan, password).await,
-            Err(why) => Login::Outage(why.to_string()),
+        if matches!(&plan, crate::LoginPlan::Search(_)) {
+            if let Err(why) = crate::validate_service_password(service) {
+                return Login::Outage(why.to_string());
+            }
         }
+        self.login_over(ldap, &plan, password, service).await
     }
 }
 

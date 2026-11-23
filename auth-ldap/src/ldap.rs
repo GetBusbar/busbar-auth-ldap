@@ -24,7 +24,9 @@ use busbar_plugin_abi::Auth;
 
 use crate::conversation::{Bound, Over, Security, Stream};
 use crate::notes::Notes;
-use crate::{migrate, Io, LdapModule, Login, LoginPlan, ServicePassword};
+use crate::{
+    migrate, validate_service_password, Io, LdapModule, Login, LoginPlan, ServicePassword,
+};
 use busbar_plugin_abi::secure::SecureVec;
 
 /// The settings schema `describe` hands core (IF §7.2: it covers every shape `check` accepts, the 1.5.5 ones
@@ -184,16 +186,16 @@ impl Ldap {
             return Err(Fail::refused(auth::BAD_CREDENTIAL));
         };
         let service = match &plan {
-            LoginPlan::Search(_) => self.service_secret().await?,
-            LoginPlan::Direct(_) => SecureVec::new(),
-        };
-        let plan = match plan.prepare(&service) {
-            Ok(plan) => plan,
-            Err(why) => {
-                notes.warn("directory-error", format_args!("{why}"));
-                notes.flush(h);
-                return Err(Fail::failed_because(failed::F_UNAVAILABLE, why));
+            LoginPlan::Search(_) => {
+                let service = self.service_secret().await?;
+                if let Err(why) = validate_service_password(&service) {
+                    notes.warn("directory-error", format_args!("{why}"));
+                    notes.flush(h);
+                    return Err(Fail::failed_because(failed::F_UNAVAILABLE, why));
+                }
+                service
             }
+            LoginPlan::Direct(_) => SecureVec::new(),
         };
 
         let url = self.module.url();
@@ -242,7 +244,10 @@ impl Ldap {
         };
         let mut over = Over::new(stream, url.security, opened.tls_done, bound);
 
-        let login = self.module.login_over(&mut over, plan, password).await;
+        let login = self
+            .module
+            .login_over(&mut over, &plan, password, &service)
+            .await;
 
         // IF §6.1 (d): hand the connection back only bound as the service account, healthy: the state
         // CLOSE(REUSABLE) asserts and the plugin remembers.
