@@ -74,11 +74,11 @@
       "default": false
     },
     "allow_insecure_transport": {
-      "type": "boolean",
+      "type": ["boolean", "null"],
       "description": "1.5.5 only. Dropped on open (BUSBAR-3417): busbar decides transport security for every plugin."
     },
     "timeout_secs": {
-      "type": "integer",
+      "type": ["integer", "null"],
       "minimum": 1,
       "maximum": 120,
       "description": "1.5.5 only. Moved on open to the instance limits.timeout_ms (a deadline is core's)."
