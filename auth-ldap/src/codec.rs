@@ -326,10 +326,10 @@ pub const fn rc_name(rc: u32) -> &'static str {
     }
 }
 
-/// The most characters of the directory's own text (a matched DN, a diagnostic) a result shows.
+/// The most characters of a directory-supplied field name shown in a note.
 const SHOWN_TEXT: usize = 128;
 
-/// The directory's text `t` as a result shows it: its first [`SHOWN_TEXT`] characters (then `...`),
+/// The directory's text `t` as a note shows it: its first [`SHOWN_TEXT`] characters (then `...`),
 /// escaped (`\n`, `\u{1b}`, ...) so no newline or control character reaches a log line raw.
 pub(crate) fn shown(t: &str) -> Shown<'_> {
     Shown(t)
@@ -355,16 +355,13 @@ impl std::fmt::Display for Shown<'_> {
 }
 
 impl std::fmt::Display for LdapResult {
-    /// The words for an operation that did not succeed (as `LdapError::LdapResult` words it), the
-    /// directory's matched DN and diagnostic escaped and capped ([`shown`]): they are far-end text.
+    /// An operation failure as reported to the host: its code and the static name for that code.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "LDAP operation result: rc={} ({}), dn: \"{}\", text: \"{}\"",
+            "LDAP operation result: rc={} ({})",
             self.rc,
-            rc_name(self.rc),
-            shown(&self.matched),
-            shown(&self.text)
+            rc_name(self.rc)
         )
     }
 }
