@@ -227,6 +227,18 @@ fn a_search_entry_keeps_its_text_values_and_warns_of_the_rest() {
         notes.lines()
     );
     assert!(!notes.contains("attribute memberOf"), "{:?}", notes.lines());
+    let Ok(Message {
+        reply: Reply::Entry(entry),
+        ..
+    }) = got
+    else {
+        panic!("a search entry");
+    };
+    assert_eq!(
+        entry.attrs["jpegPhoto"].capacity(),
+        0,
+        "discarded values should leave no reserved slots"
+    );
 }
 
 /// A failed search reads in 1.5.5's words (`LdapError::LdapResult`'s Display).
