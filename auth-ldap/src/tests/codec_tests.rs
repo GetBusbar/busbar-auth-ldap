@@ -859,6 +859,23 @@ fn the_search_request_written_in_place_is_the_nested_one_byte_for_byte() {
     );
 }
 
+#[test]
+fn the_search_request_reserves_its_output_buffer() {
+    let filter = format!("(cn={})", r"\61".repeat(128));
+    let out = search(1, "", SCOPE_BASE, &filter, &[]).expect("encodes");
+    let reserved = 48 + ber::tlv_len(0) + 2 * filter.len();
+
+    assert!(
+        out.len() < filter.len(),
+        "escapes shrink in the encoded filter"
+    );
+    assert!(
+        out.capacity() >= reserved,
+        "buffer capacity {} falls short of the {reserved}-byte reservation",
+        out.capacity()
+    );
+}
+
 /// BIND owns shared SDK custody even when a password crosses the growth threshold.
 #[test]
 fn a_long_bind_message_uses_shared_secure_custody() {
