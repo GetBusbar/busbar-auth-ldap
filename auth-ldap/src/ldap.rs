@@ -10,6 +10,7 @@
 //! the session and the login state. What the plugin owns: the LDAP bytes ([`crate::codec`]), the bind and the
 //! group read ([`crate::LdapModule`]) and the bind identity of each pooled connection (IF §6.1, round 19).
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::sync::{Mutex, PoisonError};
 
@@ -152,11 +153,13 @@ const fn tls_flag(security: Security) -> u32 {
 
 impl Ldap {
     /// The service account's password, resolved for one search-then-bind login.
-    async fn service_secret(&self) -> Result<SecureVec, NeedErr> {
+    async fn service_secret(&self) -> Result<Cow<'_, SecureVec>, NeedErr> {
         match &self.module.config().bind_service_password {
-            None => Ok(SecureVec::new()),
-            Some(ServicePassword::Literal(text)) => Ok(text.clone()),
-            Some(ServicePassword::Handle(slot)) => need::secret(SecretHandle(slot.n)).await,
+            None => Ok(Cow::Owned(SecureVec::new())),
+            Some(ServicePassword::Literal(text)) => Ok(Cow::Borrowed(text)),
+            Some(ServicePassword::Handle(slot)) => need::secret(SecretHandle(slot.n))
+                .await
+                .map(Cow::Owned),
         }
     }
 
@@ -197,7 +200,7 @@ impl Ldap {
                 }
                 service
             }
-            LoginPlan::Direct(_) => SecureVec::new(),
+            LoginPlan::Direct(_) => Cow::Owned(SecureVec::new()),
         };
 
         let url = self.module.url();

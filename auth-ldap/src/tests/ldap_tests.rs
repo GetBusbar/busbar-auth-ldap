@@ -9,8 +9,38 @@ use busbar_plugin_abi::auth::tag as auth_tag;
 use busbar_plugin_abi::need::need_flag;
 use busbar_plugin_abi::records::{tag, Reply, Writer};
 
-use super::{read_submitted, tls_flag, Pool, POOL_ENTRIES};
+use super::{read_submitted, tls_flag, Ldap, Pool, POOL_ENTRIES};
 use crate::conversation::Security;
+use crate::{migrate, LdapModule, ServicePassword};
+
+#[test]
+fn the_service_secret_resolver_borrows_a_legacy_literal() {
+    let (cfg, settled, _) = migrate::convert(
+        br#"{
+            "url":"ldaps://directory.example",
+            "bind_dn_template":"uid={username},dc=example",
+            "base_dn":"dc=example",
+            "user_search_filter":"(uid={username})",
+            "bind_service_dn":"cn=service,dc=example",
+            "bind_service_password":"fixture password"
+        }"#,
+    )
+    .and_then(migrate::Converted::into_parts)
+    .expect("legacy settings convert");
+    let ldap = Ldap {
+        module: LdapModule::checked(cfg).expect("valid settings"),
+        settled,
+        pool: Default::default(),
+    };
+    let Some(ServicePassword::Literal(stored)) = &ldap.module.config().bind_service_password else {
+        panic!("a legacy instance holds the literal");
+    };
+    let Ok(resolved) = futures::executor::block_on(ldap.service_secret()) else {
+        panic!("a stored password resolves locally");
+    };
+    assert!(!stored.is_empty());
+    assert!(std::ptr::eq(resolved.as_slice(), stored.as_slice()));
+}
 
 #[test]
 fn the_pool_gives_an_identity_back_once() {
