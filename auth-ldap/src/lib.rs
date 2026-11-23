@@ -903,7 +903,13 @@ fn at(ctx: &str) -> impl FnOnce(Io) -> BindError + '_ {
 }
 
 fn group_read_entries(read: Result<Found, Io>) -> Result<Found, BindError> {
-    read.map_err(at("group read"))
+    let entries = read.map_err(at("group read"))?;
+    if entries.len() > 1 {
+        return Err(BindError::Directory(
+            "group read: base-scope search returned multiple entries".to_string(),
+        ));
+    }
+    Ok(entries)
 }
 
 /// Scope of an [`LdapBackend::search`] — the two the plugin uses.
