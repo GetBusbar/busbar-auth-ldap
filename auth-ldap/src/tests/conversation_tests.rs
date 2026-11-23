@@ -310,6 +310,33 @@ fn ldaps_is_the_hosts_and_the_stream_is_never_asked_to_secure() {
 }
 
 #[test]
+fn a_start_tls_success_requires_valid_response_fields() {
+    let mut over = Over::new(
+        Directory::default(),
+        Security::StartTls,
+        false,
+        Bound::Unknown,
+    );
+    assert_eq!(
+        over.check_start_tls_reply(codec::Reply::Extended {
+            result: codec::LdapResult::default(),
+            valid_start_tls_shape: true,
+        }),
+        Ok(())
+    );
+    assert_eq!(
+        over.check_start_tls_reply(codec::Reply::Extended {
+            result: codec::LdapResult::default(),
+            valid_start_tls_shape: false,
+        }),
+        Err(Io::Failed(
+            "malformed reply: invalid StartTLS response fields".into()
+        ))
+    );
+    assert!(over.broken);
+}
+
+#[test]
 fn start_tls_sends_the_extended_request_then_secures() {
     let m = module(
         "ldap://ad.corp.example",
