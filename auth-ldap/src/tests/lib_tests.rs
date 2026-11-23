@@ -1246,6 +1246,23 @@ fn group_read_error_rejects() {
     assert!(matches!(r, Err(BindError::Directory(_))), "got {r:?}");
 }
 
+#[test]
+fn group_read_accepts_at_most_one_entry() {
+    let empty = Vec::new();
+    assert_eq!(crate::group_read_entries(Ok(empty)).unwrap().len(), 0);
+    let single = vec![DirEntry::default()];
+    assert_eq!(crate::group_read_entries(Ok(single)).unwrap().len(), 1);
+
+    let extra = vec![DirEntry::default(), DirEntry::default()];
+    assert!(
+        matches!(
+            crate::group_read_entries(Ok(extra)),
+            Err(BindError::Directory(_))
+        ),
+        "a base-scope group read with multiple entries is a directory error"
+    );
+}
+
 /// An EMPTY username in the search path must be rejected — even when an entry would otherwise match
 /// — instead of proceeding to a bind. (Without the guard the matching entry below yields `Identify`.)
 #[test]
