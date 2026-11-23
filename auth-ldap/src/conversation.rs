@@ -551,9 +551,23 @@ impl<S: Stream> LdapBackend for Over<S> {
         // Search-then-bind: re-bind as the service account so the connection goes back to the pool in the
         // state the plugin records (IF §6.1 rule (d)); a failed re-bind closes it instead.
         if let Some((dn, password)) = service {
-            if matches!(self.simple_bind(dn, password).await, Ok(0)) {
-                self.serving();
-                return Ok(());
+            match self.simple_bind(dn, password).await {
+                Ok(0) => {
+                    self.serving();
+                    return Ok(());
+                }
+                Ok(rc) | Err(Io::Refused(rc)) => self.notes.debug(
+                    "service-rebind-failed",
+                    format_args!("rc={rc} ({})", codec::rc_name(rc)),
+                ),
+                Err(Io::Need(error)) => self.notes.debug(
+                    "service-rebind-failed",
+                    format_args!("host step failed: {error:?}"),
+                ),
+                Err(Io::Failed(_)) => self.notes.debug(
+                    "service-rebind-failed",
+                    format_args!("directory operation failed"),
+                ),
             }
         }
         // Direct bind (or a failed re-bind): the session stays bound as a user, so it is never handed back.
