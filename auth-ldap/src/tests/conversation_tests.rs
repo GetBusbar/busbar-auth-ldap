@@ -11,7 +11,7 @@ use std::collections::VecDeque;
 
 use futures::executor::block_on;
 
-use super::{any_attribute, Bound, Endpoint, Op, Over, Security, Stream, OP_BYTES_CAP};
+use super::{any_attribute, Bound, Endpoint, Op, Over, Security, Stream, MAX_MESSAGES, OP_BYTES_CAP};
 use crate::notes::Notes;
 use crate::{ber, codec, Io, LdapBackend, LdapConfig, LdapModule, Login, SearchScope};
 use busbar_plugin_abi::secure::SecureVec;
@@ -778,6 +778,33 @@ fn a_bracketed_ipv6_host_followed_by_junk_is_refused() {
     );
     assert!(Endpoint::parse("ldaps://[fd00::5]:3269", false).is_ok());
     assert!(Endpoint::parse("ldaps://[fd00::5]", false).is_ok());
+}
+
+#[test]
+fn a_directory_read_stops_at_the_message_budget() {
+    let stream = Directory::new(vec![done(1, 0), done(1, 0)]);
+    let mut over = Over::new(stream, Security::Plain, false, Bound::Service);
+    let mut op = Op::new(1);
+    op.received = MAX_MESSAGES - 1;
+
+    let last = block_on(over.reply(&mut op, &any_attribute));
+    assert!(matches!(last, Ok(codec::Reply::Done(result)) if result.rc == 0));
+    assert_eq!(op.received, MAX_MESSAGES);
+    assert_eq!(over.stream.replies.len(), 1);
+
+    let refused = block_on(over.reply(&mut op, &any_attribute));
+    assert_eq!(
+        over.stream.replies.len(),
+        1,
+        "the next read was left pending"
+    );
+    assert_eq!(op.received, MAX_MESSAGES);
+    assert_eq!(
+        refused.unwrap_err(),
+        Io::Failed(format!(
+            "the directory sent more than {MAX_MESSAGES} messages for one operation"
+        ))
+    );
 }
 
 #[test]

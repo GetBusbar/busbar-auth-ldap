@@ -393,13 +393,13 @@ impl<S: Stream> Over<S> {
         wanted: &(dyn Fn(&str) -> bool + Sync),
     ) -> Result<Reply, Io> {
         loop {
-            let m = self.receive_wanted(op, wanted).await?;
-            op.received += 1;
-            if op.received > MAX_MESSAGES {
+            if op.received >= MAX_MESSAGES {
                 return Err(Io::Failed(error_text(&format_args!(
                     "the directory sent more than {MAX_MESSAGES} messages for one operation"
                 ))));
             }
+            let m = self.receive_wanted(op, wanted).await?;
+            op.received += 1;
             if m.id == op.id {
                 return Ok(m.reply);
             }
