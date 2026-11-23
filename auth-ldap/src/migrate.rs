@@ -20,8 +20,8 @@
 use busbar_plugin_abi::records::{core_cfg, settled, Full, Out};
 
 use crate::{
-    check_settings, escape_filter_value, filter_parses, json_words, parse_settings, LdapConfig,
-    ServicePassword, SAMPLE_USERNAME,
+    check_settings, escape_filter_value, filter_parses, json_words, parse_settings,
+    validate_service_password, LdapConfig, ServicePassword, SAMPLE_USERNAME,
 };
 use busbar_plugin_abi::secure::SecureVec;
 
@@ -106,11 +106,7 @@ pub(crate) fn convert(bag: &[u8]) -> Result<Converted, String> {
             "settings.bind_service_password: a literal password was named for secure externalization \
              (the host replaces it with a secret reference)",
         );
-        // A literal is read off a JSON string, so it is text.
-        let unusable = std::str::from_utf8(password).map_or(true, |text| {
-            text.is_empty() || text.chars().any(char::is_control)
-        });
-        if unusable {
+        if validate_service_password(password).is_err() {
             report.push(
                 "TODO settings.bind_service_password: current LDAP authentication requires a \
                  non-empty password without control characters; update the directory credential \

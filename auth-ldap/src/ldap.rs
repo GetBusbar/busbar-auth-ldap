@@ -24,7 +24,9 @@ use busbar_plugin_abi::Auth;
 
 use crate::conversation::{Bound, Over, Security, Stream};
 use crate::notes::Notes;
-use crate::{migrate, Io, LdapModule, Login, LoginPlan, ServicePassword};
+use crate::{
+    migrate, validate_service_password, Io, LdapModule, Login, LoginPlan, ServicePassword,
+};
 use busbar_plugin_abi::secure::SecureVec;
 
 /// The settings schema `describe` hands core (IF §7.2: it covers every shape `check` accepts, the 1.5.5 ones
@@ -183,12 +185,20 @@ impl Ldap {
             notes.flush(h);
             return Err(Fail::refused(auth::BAD_CREDENTIAL));
         };
-        let url = self.module.url();
-        let service = match plan {
-            LoginPlan::Search(_) => self.service_secret().await?,
+        let service = match &plan {
+            LoginPlan::Search(_) => {
+                let service = self.service_secret().await?;
+                if let Err(why) = validate_service_password(&service) {
+                    notes.warn("directory-error", format_args!("{why}"));
+                    notes.flush(h);
+                    return Err(Fail::failed_because(failed::F_UNAVAILABLE, why));
+                }
+                service
+            }
             LoginPlan::Direct(_) => SecureVec::new(),
         };
 
+        let url = self.module.url();
         let sni = url.host;
         let tls = match url.security {
             Security::Plain => Tls::None,

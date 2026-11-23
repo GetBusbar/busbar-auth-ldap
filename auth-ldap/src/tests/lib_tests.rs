@@ -54,6 +54,10 @@ impl LdapModule {
         let Some((plan, password)) = self.plan(ldap.note(), Some(username), Some(&password)) else {
             return Err(BindError::InvalidCredentials);
         };
+        if matches!(&plan, crate::LoginPlan::Search(_)) {
+            crate::validate_service_password(&service)
+                .map_err(|why| BindError::Directory(why.to_string()))?;
+        }
         block_on(self.identify(ldap, &plan, password, &service))
     }
 
@@ -66,10 +70,15 @@ impl LdapModule {
         password: Option<&SecureVec>,
         service: &SecureVec,
     ) -> Login {
-        match self.plan(ldap.note(), username, password) {
-            Some((plan, password)) => self.login_over(ldap, &plan, password, service).await,
-            None => Login::BadCredential,
+        let Some((plan, password)) = self.plan(ldap.note(), username, password) else {
+            return Login::BadCredential;
+        };
+        if matches!(&plan, crate::LoginPlan::Search(_)) {
+            if let Err(why) = crate::validate_service_password(service) {
+                return Login::Outage(why.to_string());
+            }
         }
+        self.login_over(ldap, &plan, password, service).await
     }
 }
 
@@ -341,6 +350,29 @@ fn search_then_bind_never_binds_with_an_empty_service_password() {
     let r = m.bind_and_identify_on(&mut fake, "alice", "pw");
     assert!(matches!(r, Err(BindError::Directory(_))), "{r:?}");
     assert!(fake.binds.is_empty(), "no bind went out: {:?}", fake.binds);
+}
+
+#[test]
+fn search_then_bind_validates_service_password_before_connecting() {
+    for (bytes, reason) in [
+        (b"sample\ntext".as_slice(), "contains a control character"),
+        (b"\xff".as_slice(), "is not UTF-8"),
+        (b"".as_slice(), "was not resolved"),
+    ] {
+        let mut cfg = search_cfg();
+        cfg.bind_service_password = Some(crate::ServicePassword::Literal(SecureVec::from(bytes)));
+        let module = LdapModule::new(cfg).unwrap();
+        let mut backend = FakeLdap {
+            connect_err: true,
+            ..Default::default()
+        };
+        let result = module.bind_and_identify_on(&mut backend, "test-user", "test-text");
+        assert!(
+            matches!(&result, Err(BindError::Directory(message)) if message.contains(reason)),
+            "expected a service password validation error ({reason}), got {result:?}"
+        );
+        assert_eq!(backend.connects, 0);
+    }
 }
 
 /// The service-account password must never appear in a `Debug` dump of the config: `LdapConfig`'s
@@ -632,6 +664,7 @@ fn config_rejects_client_secret() {
 #[derive(Default)]
 struct FakeLdap {
     connects: usize,
+    connect_err: bool,
     /// A bind whose password equals this string returns `reject_rc` (49, invalidCredentials, when
     /// unset); all others 0.
     reject_password: Option<String>,
@@ -686,6 +719,9 @@ struct FakeLdap {
 impl LdapBackend for FakeLdap {
     async fn connect(&mut self) -> Result<(), Io> {
         self.connects += 1;
+        if self.connect_err {
+            return Err(Io::Failed("test connection is unavailable".to_string()));
+        }
         Ok(())
     }
     async fn simple_bind(&mut self, dn: &str, password: &SecureVec) -> Result<u32, Io> {

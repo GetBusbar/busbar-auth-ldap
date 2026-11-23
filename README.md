@@ -90,9 +90,7 @@ Every settings refusal, at `validate` and at boot alike, is one line per
 problem in the contract's instance-relative form, which busbar prints
 under the instance (`identity-providers.corp-ldap.settings.timeout_secs:
 must be at least 1`). No line quotes a value. A `url` that is empty or
-that names no host is refused here rather than failing every login. A
-missing or non-UTF-8 resolved service password reads
-``secrets: `bind_service_password` is not set`` / `is not UTF-8`.
+that names no host is refused here rather than failing every login.
 
 Transport security is core's. `check` states the one endpoint the settings name: `ldaps://` is TLS_REQUIRED,
 `ldap://` with `start_tls: true` is TLS_INBAND, and plain `ldap://` is TLS_NONE, which core refuses unless the
@@ -213,7 +211,9 @@ setting values or passwords, and conversion opens no directory connection.
 
 The credential form rejects passwords containing Unicode control characters
 (including NUL, tab, CR/LF and DEL) before capturing them or opening a directory
-connection. Resolved service-account passwords with those characters refuse boot.
+connection. Before opening a connection for search-then-bind, the plugin checks
+that the resolved service-account password is nonempty UTF-8 without Unicode
+control characters. An unusable password reports a login outage.
 Ordinary Unicode passwords, spaces and punctuation are unchanged. This prevents
 credential truncation or interpretation differences in downstream directory systems.
 

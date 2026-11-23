@@ -228,6 +228,18 @@ pub(crate) enum ServicePassword {
     Literal(#[serde(serialize_with = "literal_text")] SecureVec),
 }
 
+fn validate_service_password(password: &[u8]) -> Result<(), &'static str> {
+    if password.is_empty() {
+        return Err("service bind: the service account's password was not resolved");
+    }
+    let text = std::str::from_utf8(password)
+        .map_err(|_| "service bind: the service account's password is not UTF-8")?;
+    if text.chars().any(char::is_control) {
+        return Err("service bind: the service account's password contains a control character");
+    }
+    Ok(())
+}
+
 /// A literal password as the JSON string it was read from.
 fn literal_text<S: serde::Serializer>(
     literal: &SecureVec,
@@ -782,9 +794,9 @@ impl LdapModule {
         Some((plan, password))
     }
 
-    /// One planned login over `ldap`. `service` is the search-then-bind service account's password (empty in
-    /// direct-bind mode). The directory is already open ([`conversation::Stream`]); a host step that answers
-    /// later parks the chain and resumes here.
+    /// One planned login over `ldap`. The directory is already open ([`conversation::Stream`]). The caller
+    /// validated `service` for search-then-bind before opening it. A host step that answers later parks the
+    /// chain and resumes here.
     pub(crate) async fn login_over<B: LdapBackend>(
         &self,
         ldap: &mut B,
@@ -1119,11 +1131,6 @@ impl LdapModule {
         let user_dn: &str = match plan {
             LoginPlan::Direct(dn) => dn,
             LoginPlan::Search(filter) => {
-                if service.is_empty() {
-                    return Err(BindError::Directory(
-                        "service bind: the service account's password was not resolved".to_string(),
-                    ));
-                }
                 // A pooled connection left bound as this service account skips the bind (IF §6.1 (b)).
                 if !ldap.bound_as_service() {
                     let rc = ldap
