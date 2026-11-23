@@ -22,6 +22,7 @@ use busbar_plugin_abi::secure::SecureVec;
 struct Directory {
     replies: VecDeque<Vec<u8>>,
     written: Vec<u8>,
+    written_at_first_read: Option<usize>,
     secured: u32,
     chunk: Option<usize>,
     secure_error: Option<Io>,
@@ -47,6 +48,7 @@ impl Stream for Directory {
     }
 
     async fn read(&mut self, buf: &mut SecureVec, max: u32) -> Result<bool, Io> {
+        self.written_at_first_read.get_or_insert(self.written.len());
         let Some(mut next) = self.replies.pop_front() else {
             return Ok(true);
         };
@@ -319,8 +321,14 @@ fn start_tls_sends_the_extended_request_then_secures() {
     let run = login(&m, dir, "pw");
     assert!(matches!(run.login, Login::Identity(_)), "{:?}", run.login);
     assert_eq!(run.dir.secured, 1);
+    let start_tls = codec::start_tls(1);
+    assert_eq!(
+        run.dir.written_at_first_read,
+        Some(start_tls.len()),
+        "the full StartTLS request was written before reading its response"
+    );
     let want = [
-        codec::start_tls(1),
+        start_tls,
         bind(2, ALICE, "pw"),
         codec::search(
             3,
