@@ -11,7 +11,7 @@ use std::collections::VecDeque;
 
 use futures::executor::block_on;
 
-use super::{Bound, Endpoint, Over, Security, Stream};
+use super::{any_attribute, Bound, Endpoint, Op, Over, Security, Stream, OP_BYTES_CAP};
 use crate::notes::Notes;
 use crate::{ber, codec, Io, LdapBackend, LdapConfig, LdapModule, Login, SearchScope};
 use busbar_plugin_abi::secure::SecureVec;
@@ -24,6 +24,7 @@ struct Directory {
     written: Vec<u8>,
     secured: u32,
     chunk: Option<usize>,
+    read_max: Vec<u32>,
     secure_error: Option<Io>,
     write_error: Option<Io>,
 }
@@ -47,6 +48,7 @@ impl Stream for Directory {
     }
 
     async fn read(&mut self, buf: &mut SecureVec, max: u32) -> Result<bool, Io> {
+        self.read_max.push(max);
         let Some(mut next) = self.replies.pop_front() else {
             return Ok(true);
         };
@@ -795,6 +797,29 @@ fn an_operation_that_never_ends_its_messages_is_cut_off() {
                 r => panic!("entries={entries}: a flood must be cut off, got {r:?}"),
             }
         });
+    }
+}
+
+#[test]
+fn a_directory_read_uses_only_the_remaining_byte_budget() {
+    let response = done(1, 0);
+    for remaining in [response.len(), response.len() - 1] {
+        let stream = Directory::new(vec![response.clone()]);
+        let mut over = Over::new(stream, Security::Plain, false, Bound::Service);
+        let mut op = Op::new(1);
+        op.read_bytes = OP_BYTES_CAP - remaining;
+
+        let reply = block_on(over.reply(&mut op, &any_attribute));
+        assert_eq!(over.stream.read_max, [remaining as u32]);
+        assert_eq!(op.read_bytes, OP_BYTES_CAP);
+        if remaining == response.len() {
+            assert!(matches!(reply, Ok(codec::Reply::Done(result)) if result.rc == 0));
+        } else {
+            assert_eq!(
+                reply.unwrap_err(),
+                Io::Failed("the directory sent more than 16 MiB for one operation".into())
+            );
+        }
     }
 }
 
