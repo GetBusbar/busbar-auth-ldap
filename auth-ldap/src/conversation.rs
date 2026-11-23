@@ -106,7 +106,7 @@ impl Url<'_> {
 /// query are ignored). A URL that names no host is refused.
 ///
 /// # Errors
-/// Another scheme, no host, or a bad port.
+/// Another scheme, no host, an invalid bracketed IPv6 literal, or a bad port.
 pub(crate) fn read_url(url: &str, start_tls: bool) -> Result<Url<'_>, &'static str> {
     let url = url.trim();
     let (scheme, rest) = url
@@ -125,6 +125,15 @@ pub(crate) fn read_url(url: &str, start_tls: bool) -> Result<Url<'_>, &'static s
         let (h, after) = v6
             .split_once(']')
             .ok_or("url parse error: invalid IPv6 address")?;
+        // Leave the scope's spelling intact for the host's connector.
+        let address = match h.split_once('%') {
+            Some((_, "")) => return Err("url parse error: invalid IPv6 address"),
+            Some((address, _)) => address,
+            None => h,
+        };
+        if address.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err("url parse error: invalid IPv6 address");
+        }
         if !after.is_empty() && !after.starts_with(':') {
             return Err("url parse error: invalid port number");
         }

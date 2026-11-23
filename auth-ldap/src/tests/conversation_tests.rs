@@ -781,6 +781,20 @@ fn a_bracketed_ipv6_host_followed_by_junk_is_refused() {
 }
 
 #[test]
+fn a_bracketed_host_must_be_an_ipv6_literal() {
+    assert!(Endpoint::parse("ldaps://[2001:db8::7]:3269", false).is_ok());
+    for host in ["fe80::1%3", "fe80::1%eth0", "fe80::1%25eth0"] {
+        let target = format!("[{host}]:3269");
+        let endpoint = Endpoint::parse(&format!("ldaps://{target}"), false).unwrap();
+        assert_eq!(endpoint.target, target);
+    }
+    assert_eq!(
+        Endpoint::parse("ldaps://[directory.example]:3269", false),
+        Err("url parse error: invalid IPv6 address".to_string())
+    );
+}
+
+#[test]
 fn a_directory_read_stops_at_the_message_budget() {
     let stream = Directory::new(vec![done(1, 0), done(1, 0)]);
     let mut over = Over::new(stream, Security::Plain, false, Bound::Service);
