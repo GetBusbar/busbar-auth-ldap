@@ -333,9 +333,20 @@ fn search_then_bind_requires_service_password() {
     cfg.user_search_filter = Some("(sAMAccountName={username})".to_string());
     cfg.bind_service_dn = Some("cn=svc,dc=corp,dc=example".to_string());
 
-    assert!(
-        LdapModule::new(cfg).is_err(),
-        "search-then-bind without a service password must be rejected"
+    assert_eq!(
+        crate::check_settings(&cfg).err().as_deref(),
+        Some("settings.bind_service_password: is not set")
+    );
+    cfg.bind_service_dn = None;
+    let err = LdapModule::new(cfg)
+        .err()
+        .expect("both service fields are missing");
+    assert_eq!(
+        err.lines().collect::<Vec<_>>(),
+        [
+            "settings.bind_service_dn: is required with user_search_filter (search-then-bind binds as it first)",
+            "settings.bind_service_password: is not set",
+        ]
     );
 }
 

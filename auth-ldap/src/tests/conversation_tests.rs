@@ -643,7 +643,8 @@ fn a_connection_cut_off_mid_operation_is_never_reusable() {
 
 #[test]
 fn a_final_reply_with_eof_completes_the_search_and_retires_the_connection() {
-    let mut stream = Directory::new(vec![done(1, 0)]);
+    let response = [entry(1, ALICE, "dn", &[]), done(1, 0)].concat();
+    let mut stream = Directory::new(vec![response]);
     stream.eof_with_last_reply = true;
     let mut over = Over::new(stream, Security::Plain, false, Bound::Service);
     assert!(over.reusable());
@@ -651,9 +652,27 @@ fn a_final_reply_with_eof_completes_the_search_and_retires_the_connection() {
     let entries = block_on(over.search("dc=example", SearchScope::Base, "(uid=alice)", &[]))
         .expect("complete search reply");
 
-    assert!(entries.is_empty());
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].dn, ALICE);
+    assert_eq!(over.stream.read_max.len(), 1);
     assert_eq!(over.bound, Bound::Service);
     assert!(!over.reusable(), "EOF retires a service-bound connection");
+}
+
+#[test]
+fn an_incomplete_final_reply_reports_eof_after_one_read() {
+    let mut response = done(1, 0);
+    response.truncate(response.len() - 1);
+    let mut stream = Directory::new(vec![response]);
+    stream.eof_with_last_reply = true;
+    let mut over = Over::new(stream, Security::Plain, false, Bound::Service);
+
+    let result = block_on(over.search("dc=example", SearchScope::Base, "(uid=alice)", &[]));
+    assert!(
+        matches!(result, Err(Io::Failed(text)) if text == "the directory closed the connection")
+    );
+    assert_eq!(over.stream.read_max.len(), 1);
+    assert!(!over.reusable());
 }
 
 /// A search keeps at most two entries (the module needs only whether a second exists); the rest are read and
@@ -687,10 +706,9 @@ fn a_search_keeps_at_most_two_entries() {
     });
 
     let m = search_module("ldap://127.0.0.1");
-    assert_eq!(
-        login(&m, Directory::new(many(5)), "pw").login,
-        Login::BadCredential
-    );
+    let run = login(&m, Directory::new(many(5)), "pw");
+    assert_eq!(run.login, Login::BadCredential);
+    assert!(run.notes.contains("matched at least 2 entries"));
 }
 
 /// A SearchResultReference (RFC 4511 §4.5.3) is a referral the module does not chase: it is skipped, never read
@@ -875,6 +893,23 @@ fn a_bracketed_host_must_be_an_ipv6_literal() {
         Endpoint::parse("ldaps://[directory.example]:3269", false),
         Err("url parse error: invalid IPv6 address".to_string())
     );
+}
+
+#[test]
+fn a_host_cannot_contain_whitespace_or_control_characters() {
+    for url in [
+        "ldaps:// directory.example:636",
+        "ldaps://directory .example",
+        "ldaps://directory.example\u{a0}/",
+        "ldaps://directory\t.example",
+        "ldaps://directory\u{7f}.example",
+        "ldaps://[fe80::1%local scope]:636",
+    ] {
+        assert_eq!(
+            super::read_url(url, false),
+            Err("url parse error: whitespace or control character in host")
+        );
+    }
 }
 
 #[test]

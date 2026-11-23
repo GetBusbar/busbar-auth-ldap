@@ -5,7 +5,7 @@
 //! [`convert`] on every load path (boot, reload, admin install), keyed on the settings' own shape (current =
 //! nothing to convert, nothing returned). There is no `migrate` method, slot or entry: `open` converts what it
 //! is handed, serves, and answers the canonical settings and the core config its older settings held through
-//! `Open::settled` ([`Converted::settled`]). Runtime parsing stays strict ([`crate::parse_settings`],
+//! `Open::settled` ([`Converted::into_parts`]). Runtime parsing stays strict ([`crate::parse_settings`],
 //! `deny_unknown_fields`); only the three released 1.5.5 shapes below are converted, and nothing else is.
 //!
 //! - `timeout_secs` (seconds) is core's now (`limits.timeout_ms`): the key leaves the bag and
@@ -52,7 +52,8 @@ pub(crate) struct Converted {
 /// Converts `bag` (any shape this plugin supports) to the canonical one, validating it as it goes.
 ///
 /// # Errors
-/// The settings are refused: the first line is a `settings.<key>: <reason>` text naming the field (R_CONFIG).
+/// Deserialization errors start with `settings: `. Semantic errors have one
+/// `settings.<key>: <reason>` line per refusal. Both report R_CONFIG.
 pub(crate) fn convert(bag: &[u8]) -> Result<Converted, String> {
     let mut cfg = parse_settings(bag)?;
     let mut report = Vec::new();

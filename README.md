@@ -75,16 +75,17 @@ auth:
 | `base_dn` | yes | — | Search base for the search-then-bind user lookup. May be empty for a directory that serves a search from base `""` (the AD Global Catalog, OpenLDAP with `olcDefaultSearchBase`). (The group read is a base read of the bound user's own entry.) |
 | `group_attr` | no | `memberOf` | The attribute on the user entry listing group memberships. Each value is a group DN. Must not be empty. Name it as the directory returns it (`memberOf`, not its OID): the reply is matched by name, case-insensitively, options ignored. |
 | `role_from` | no | `cn` | How a group DN becomes a role string: `cn` takes the value of the first `CN=` RDN in the directory's own case (a value with no `CN=` RDN, an empty one, or one whose `\XX` escapes do not decode as UTF-8 is used whole, trimmed); `dn` uses the full DN, trimmed and lowercased. `role_bindings` keys must match that spelling exactly. |
-| `user_search_filter` | no | — | Enables search-then-bind. Must contain `{username}` in an assertion value and parse as a parenthesised RFC 4515 filter nested at most 32 levels deep (checked at boot); requires `bind_service_dn`. For example, use `(uid={username})`. |
-| `bind_service_dn` | no | — | Service-account DN used for the search-then-bind lookup. |
-| `bind_service_password` | no | — | Service-account password, a secret reference (`{ env: LDAP_BIND_PASSWORD }`). Resolved through the secret Need per search-then-bind login and wiped when the login ends; see [Limitations](#limitations). |
+| `user_search_filter` | no | — | Enables search-then-bind. Must contain `{username}` in an assertion value and parse as a parenthesised RFC 4515 filter nested at most 32 levels deep (checked at boot). For example, use `(uid={username})`. |
+| `bind_service_dn` | with `user_search_filter` | — | Service-account DN used for the search-then-bind lookup. |
+| `bind_service_password` | with `user_search_filter` | — | Service-account password, a secret reference (`{ env: LDAP_BIND_PASSWORD }`). Resolved through the secret Need per search-then-bind login and wiped when the login ends; see [Limitations](#limitations). |
 | `ca_cert_pem` | no | — | **Retired.** A value is refused (BUSBAR-3415): list the directory's CA in busbar's trust store (`advanced.tls.destinations`), which verifies every LDAPS and STARTTLS connection. |
 | `start_tls` | no | `false` | Use STARTTLS over an `ldap://` connection instead of implicit LDAPS. |
 | `allow_insecure_transport` | no | — | **1.5.5 only.** Dropped when the plugin opens (BUSBAR-3417): busbar decides transport security for every plugin. |
 | `timeout_secs` | no | — | **1.5.5 only.** Moved when the plugin opens to the instance's `limits.timeout_ms`: a deadline is core's. Must be at least 1 and at most 120 when present. |
 
-Unknown config fields are rejected (`deny_unknown_fields`) — a typo'd or
-stray key fails loudly at boot instead of being silently ignored.
+Settings that fail to deserialize, including bags with unknown fields, report
+a `settings:` error at boot. Parsed settings that fail validation report one
+`settings.<key>:` line per invalid setting.
 
 Every settings refusal, at `validate` and at boot alike, is one line per
 problem in the contract's instance-relative form, which busbar prints
@@ -119,10 +120,11 @@ declined login. Login notes use the format `ldap <reason>: <text>`.
 
 `range-truncated` and `empty-group-role` are logged at most once per login,
 counting the partial descriptions (`partial`) and the omitted values
-(`omitted`). `groups-capped` reports a lower bound on the number of values.
-Decoding keeps one value past the cap to detect truncation without allocating
-the remaining values. `over-cap` reports how many values were skipped past an
-attribute's decoding cap. One operation logs at most 64
+(`omitted`). `groups-capped` reports a lower bound on the number of values
+across the entry's matching attributes. The decoder retains up to 4097 values
+per attribute description, enough to detect truncation at the 4096-value
+mapping limit. `over-cap` counts values skipped past the per-attribute
+decoding limit. One operation logs at most 64
 `not-utf8-values` and `over-cap` lines; past that the values are still
 dropped the same way, unlogged, and the login is unchanged.
 
@@ -169,6 +171,8 @@ dropped the same way, unlogged, and the login is unchanged.
   messages and 16 MiB in all, and decodes at most 4 MiB of DNs, names and
   values into memory. Exceeding any limit is an outage. Core enforces the
   deadline through the connection Needs using the instance's `limits.timeout_ms`.
+  Unsupported optional reply controls are checked for BER structure and
+  otherwise ignored.
 - **Group DNs are normalized by the plugin, not the engine.** LDAP and
   AD groups are DNs (`CN=engineers,OU=Groups,DC=corp,DC=example`), which
   make hostile `role_bindings` keys: commas and `=` are awkward in YAML,
@@ -181,9 +185,8 @@ dropped the same way, unlogged, and the login is unchanged.
   A multi-valued RDN (`CN=admins+UID=g1`) yields its CN value, and an RDN
   with no `=` is skipped. The CN parser decodes backslash escapes but
   leaves the RFC 4514 `#`-prefixed BER hexstring form as text.
-- **Group collection is capped** at 4096 values per user entry, so a
-  hostile or misconfigured directory cannot drive unbounded memory use.
-  The plugin logs when it truncates.
+- **Group mapping uses up to 4096 values per user entry**, combined across
+  matching attribute descriptions. The plugin logs when it truncates.
 - **Only text values are read.** A directory value that is not UTF-8 is
   dropped on its own (the attribute keeps its other values) with a `warn`
   naming the attribute and how many values went; a user entry that
@@ -346,7 +349,8 @@ Two directory shapes are supported:
   that DN, then reads the groups off that same entry. The template must
   expand to a DN: one with no `=` (an AD UPN such as
   `{username}@corp.example`) is refused at boot.
-- **Search-then-bind** — set `user_search_filter` (e.g.
+- **Search-then-bind** — set `bind_service_dn`, `bind_service_password`, and
+  `user_search_filter` (e.g.
   `(sAMAccountName={username})`, or
   `(userPrincipalName={username}@corp.example)` for AD UPN logins, where
   users type the bare name as they did with 1.5.5's UPN template) and the

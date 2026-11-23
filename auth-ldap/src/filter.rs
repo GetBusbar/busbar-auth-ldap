@@ -257,7 +257,11 @@ fn attr_dn_mrule<'a>(i: &'a [u8], out: &mut Vec<u8>) -> Parsed<'a> {
 }
 
 fn dn_mrule<'a>(i: &'a [u8], out: &mut Vec<u8>) -> Parsed<'a> {
-    let (dn, i) = dnattrs(i);
+    // Without an attribute, the rule is required; a lone `:dn` is its name.
+    let (dn, i) = match dnattrs(i) {
+        (true, rest) if !rest.starts_with(b":=") => (true, rest),
+        _ => (false, i),
+    };
     let (mrule, i) = attributetype(i.strip_prefix(b":")?)?;
     let i = i.strip_prefix(b":=")?;
     let (value, i) = value(i)?;

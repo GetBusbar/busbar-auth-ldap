@@ -268,8 +268,22 @@ fn a_search_done_decodes_its_result() {
     assert_eq!(r.rc, 32);
     assert_eq!(r.matched, "dc=x");
     assert_eq!(r.text, "no such entry");
-    let reference = msg(3, &tlv(0x73, &tlv(0x04, b"ldap://elsewhere/")));
-    assert_eq!(decode(&reference).map(|m| m.reply), Ok(Reply::Reference));
+}
+
+#[test]
+fn a_search_reference_has_one_or_more_nonempty_uri_strings() {
+    let uris = [
+        tlv(0x04, b"ldap://example.org/dc=example"),
+        tlv(0x04, b"https://example.org/directory"),
+    ]
+    .concat();
+    let reference = |content: &[u8]| decode(&msg(3, &tlv(0x73, content))).map(|m| m.reply);
+    assert_eq!(reference(&uris), Ok(Reply::Reference));
+    assert!(matches!(reference(&[]), Err(BerError::Malformed(_))));
+    assert!(matches!(
+        reference(&tlv(0x04, b"")),
+        Err(BerError::Malformed(_))
+    ));
 }
 
 #[test]
@@ -302,6 +316,20 @@ fn an_extended_response_decodes_its_result() {
     );
     assert!(
         matches!(decode(&notice), Ok(Message { id: 0, reply: Reply::Extended { result, .. } }) if result.rc == 52)
+    );
+}
+
+#[test]
+fn a_who_am_i_response_has_its_own_extended_response_shape() {
+    // RFC 4532 §2.2 carries the authorization ID as its response value.
+    let body = [result(0, b"", b""), tlv(0x8b, b"u:alice")].concat();
+    let wire = msg(1, &tlv(0x78, &body));
+    assert_eq!(
+        decode(&wire).map(|m| m.reply),
+        Ok(Reply::Extended {
+            result: LdapResult::default(),
+            valid_start_tls_shape: false,
+        })
     );
 }
 
@@ -882,6 +910,7 @@ fn the_search_request_written_in_place_is_the_nested_one_byte_for_byte() {
     let filters = [
         "(objectClass=*)",
         "(sAMAccountName=alice)",
+        "(uid=al**ce)",
         "(&(objectClass=user)(|(uid=a*b*c)(cn~=x))(!(mail=\\2a)))",
     ];
     let attr_sets: [&[&str]; 4] = [&[], &["1.1"], &["memberOf", "cn"], &[long_attr.as_str(); 3]];
@@ -894,8 +923,7 @@ fn the_search_request_written_in_place_is_the_nested_one_byte_for_byte() {
                         let want =
                             super::search_nested(id, base, scope, filter, attrs).expect("encodes");
                         assert_eq!(got, want, "id={id} base={} {filter}", base.len());
-                        let fields: usize = attrs.iter().map(|a| ber::tlv_len(a.len())).sum();
-                        let reserved = 48 + ber::tlv_len(base.len()) + 2 * filter.len() + fields;
+                        let reserved = super::search_capacity(id, base, scope, filter, attrs);
                         assert!(got.len() <= reserved, "the one reservation holds it");
                     }
                 }
@@ -912,7 +940,7 @@ fn the_search_request_written_in_place_is_the_nested_one_byte_for_byte() {
 fn the_search_request_reserves_its_output_buffer() {
     let filter = format!("(cn={})", r"\61".repeat(128));
     let out = search(1, "", SCOPE_BASE, &filter, &[]).expect("encodes");
-    let reserved = 48 + ber::tlv_len(0) + 2 * filter.len();
+    let reserved = super::search_capacity(1, "", SCOPE_BASE, &filter, &[]);
 
     assert!(
         out.len() < filter.len(),

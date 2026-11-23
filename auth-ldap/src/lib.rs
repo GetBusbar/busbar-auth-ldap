@@ -525,12 +525,8 @@ pub(crate) struct LdapModule {
 
 impl LdapModule {
     /// Build the logic from settings [`check_settings`] has passed (`migrate::convert` runs it on every
-    /// load, so a misconfiguration fails at boot, not on the first login): the search-then-bind service
-    /// password rule, and the directory's address, read once for every login of the instance.
+    /// load). Read the directory's address once for every login of the instance.
     pub(crate) fn checked(cfg: LdapConfig) -> Result<Self, String> {
-        if cfg.user_search_filter.is_some() && cfg.bind_service_password.is_none() {
-            return Err("settings.bind_service_password: is not set".to_string());
-        }
         let url = conversation::read_url(&cfg.url, cfg.start_tls)
             .map_err(|why| error_text(&format_args!("settings.url: {why}")))?;
         let (host, port, security) = (owned(url.host), url.port, url.security);
@@ -564,10 +560,9 @@ impl LdapModule {
     }
 }
 
-/// The SETTINGS-ONLY checks: every refusal a settings blob earns on its own, with no secret in
-/// hand, one instance-relative line each (`settings.<key>: <reason>`, joined by `\n`; no line
-/// quotes a value). `migrate::convert` runs them on every load (`check`, `open`); [`LdapModule::checked`]
-/// adds the one rule that is not about a single key.
+/// Semantic checks on parsed settings, with no resolved secret in hand. Each refusal has an
+/// instance-relative line (`settings.<key>: <reason>`, joined by `\n`), with values omitted.
+/// `migrate::convert` runs them on every load after deserialization.
 pub(crate) fn check_settings(cfg: &LdapConfig) -> Result<(), String> {
     let mut lines: Vec<String> = Vec::new();
     let mut refuse = |key: &str, why: &str| lines.push(format!("settings.{key}: {why}"));
@@ -643,6 +638,9 @@ pub(crate) fn check_settings(cfg: &LdapConfig) -> Result<(), String> {
                 "bind_service_dn",
                 "is required with user_search_filter (search-then-bind binds as it first)",
             );
+        }
+        if cfg.bind_service_password.is_none() {
+            refuse("bind_service_password", "is not set");
         }
         // A 1.5.5 literal password is not judged here: `migrate::convert` names it for CORE_CFG(LIFT) and reports
         // an empty or control-character one with a TODO, and core lifts it to a secret file like any literal. Its
@@ -1175,7 +1173,7 @@ impl LdapModule {
                     ldap.note().info(
                         "ambiguous",
                         format_args!(
-                            "login refused: user_search_filter matched {} entries (ambiguous)",
+                            "login refused: user_search_filter matched at least {} entries (ambiguous)",
                             entries.len()
                         ),
                     );

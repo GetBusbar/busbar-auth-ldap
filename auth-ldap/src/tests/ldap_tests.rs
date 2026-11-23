@@ -5,13 +5,15 @@
 //! auth-ldap arm at unit level), reading the submitted credential off the login input, and the TLS mode each URL
 //! scheme states. The whole plugin through the host is `auth-ldap-plugin/tests/suite.rs`.
 
-use busbar_plugin_abi::auth::tag as auth_tag;
+use busbar_plugin_abi::auth::{tag as auth_tag, BAD_CREDENTIAL};
+use busbar_plugin_abi::fail::failed::F_UNAVAILABLE;
 use busbar_plugin_abi::need::need_flag;
 use busbar_plugin_abi::records::{tag, Reply, Writer};
+use busbar_plugin_abi::types::Status;
 
-use super::{read_submitted, tls_flag, Ldap, Pool, POOL_ENTRIES};
+use super::{login_reply, read_submitted, tls_flag, Ldap, Pool, POOL_ENTRIES};
 use crate::conversation::Security;
-use crate::{migrate, LdapModule, ServicePassword};
+use crate::{migrate, LdapModule, Login, ServicePassword};
 
 #[test]
 fn the_service_secret_resolver_borrows_a_legacy_literal() {
@@ -111,6 +113,21 @@ fn an_unreadable_field_is_marked() {
     let mut other = Reply::new();
     other.put_text(tag::TEXT, "ignored").unwrap();
     assert!(read_submitted(other.as_bytes()).unreadable.is_none());
+}
+
+#[test]
+fn the_host_can_distinguish_bad_credentials_from_a_directory_outage() {
+    let refused = login_reply(Login::BadCredential).err().expect("refusal");
+    assert_eq!(refused.status(), Status::REFUSED);
+    assert_eq!(refused.code(), BAD_CREDENTIAL);
+
+    let outage_text = "the directory closed the connection";
+    let unavailable = login_reply(Login::Outage(outage_text.to_string()))
+        .err()
+        .expect("directory unavailable");
+    assert_eq!(unavailable.status(), Status::FAILED);
+    assert_eq!(unavailable.code(), F_UNAVAILABLE);
+    assert_eq!(unavailable.text(), outage_text);
 }
 
 /// TRANSPORT-SECURITY-POLICY §5, auth-ldap row: `ldaps://` is TLS_REQUIRED, `ldap://` with `start_tls` is

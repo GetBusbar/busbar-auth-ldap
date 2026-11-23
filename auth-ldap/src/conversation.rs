@@ -106,7 +106,8 @@ impl Url<'_> {
 /// query are ignored). A URL that names no host is refused.
 ///
 /// # Errors
-/// Another scheme, no host, an invalid bracketed IPv6 literal, or a bad port.
+/// Another scheme, no host, whitespace or a control character in the host, an invalid
+/// bracketed IPv6 literal, or a bad port.
 pub(crate) fn read_url(url: &str, start_tls: bool) -> Result<Url<'_>, &'static str> {
     let url = url.trim();
     let (scheme, rest) = url
@@ -121,41 +122,39 @@ pub(crate) fn read_url(url: &str, start_tls: bool) -> Result<Url<'_>, &'static s
     };
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
     let hostport = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
-    let (host, port) = if let Some(v6) = hostport.strip_prefix('[') {
-        let (h, after) = v6
-            .split_once(']')
-            .ok_or("url parse error: invalid IPv6 address")?;
+    let bracketed = hostport.starts_with('[');
+    let (host, after) = if let Some(v6) = hostport.strip_prefix('[') {
+        v6.split_once(']')
+            .ok_or("url parse error: invalid IPv6 address")?
+    } else {
+        hostport.split_at(hostport.find(':').unwrap_or(hostport.len()))
+    };
+    if host.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("url parse error: whitespace or control character in host");
+    }
+    if bracketed {
         // Leave the scope's spelling intact for the host's connector.
-        let address = match h.split_once('%') {
+        let address = match host.split_once('%') {
             Some((_, "")) => return Err("url parse error: invalid IPv6 address"),
             Some((address, _)) => address,
-            None => h,
+            None => host,
         };
         if address.parse::<std::net::Ipv6Addr>().is_err() {
             return Err("url parse error: invalid IPv6 address");
         }
-        if !after.is_empty() && !after.starts_with(':') {
-            return Err("url parse error: invalid port number");
-        }
-        (h, after.strip_prefix(':'))
-    } else {
-        match hostport.split_once(':') {
-            Some((h, p)) => (h, Some(p)),
-            None => (hostport, None),
-        }
-    };
+    }
     if host.is_empty() {
         return Err("the URL names no host");
     }
-    let port = match port {
-        None | Some("") => default_port,
+    let port = match after {
+        "" | ":" => default_port,
         // Port 0 names no listener: no directory can answer on it.
-        Some(p) if p.bytes().all(|b| b.is_ascii_digit()) => p
-            .parse::<u16>()
-            .ok()
+        _ => after
+            .strip_prefix(':')
+            .filter(|p| p.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|p| p.parse::<u16>().ok())
             .filter(|port| *port != 0)
             .ok_or("url parse error: invalid port number")?,
-        Some(_) => return Err("url parse error: invalid port number"),
     };
     let security = match (implicit, start_tls) {
         (true, _) => Security::Implicit,
@@ -262,8 +261,10 @@ pub(crate) struct Over<S: Stream> {
     next_id: i32,
     bound: Bound,
     notes: Notes,
-    /// A step of the stream failed or the far end closed: the connection is never handed back.
+    /// A step of the stream failed or its replies are out of step.
     broken: bool,
+    /// The far end closed. Complete replies already buffered can still be read.
+    eof: bool,
 }
 
 impl<S: Stream> Over<S> {
@@ -280,12 +281,13 @@ impl<S: Stream> Over<S> {
             bound,
             notes: Notes::default(),
             broken: false,
+            eof: false,
         }
     }
 
     /// Whether CLOSE may hand back a healthy service-bound connection with no buffered input.
     pub(crate) fn reusable(&self) -> bool {
-        !self.broken && self.bound == Bound::Service && self.inbound.is_empty()
+        !self.broken && !self.eof && self.bound == Bound::Service && self.inbound.is_empty()
     }
 
     /// The lines the login produced, taken.
@@ -315,12 +317,12 @@ impl<S: Stream> Over<S> {
     }
 
     /// Reads what arrives into the inbound buffer; failure or EOF makes it ineligible for reuse.
-    async fn pull(&mut self, max: u32) -> Result<bool, Io> {
+    async fn pull(&mut self, max: u32) -> Result<(), Io> {
         self.stream
             .read(&mut self.inbound, max)
             .await
             .inspect_err(|_| self.broken = true)
-            .inspect(|eof| self.broken |= *eof)
+            .map(|eof| self.eof = eof)
     }
 
     /// A reply of the wrong kind: the stream is out of step, so the connection is never handed back.
@@ -377,16 +379,16 @@ impl<S: Stream> Over<S> {
                 }
                 Ok(None) => {}
             }
+            if self.eof {
+                return Err(Io::Failed("the directory closed the connection".into()));
+            }
             let remaining = OP_BYTES_CAP - op.read_bytes;
             if remaining == 0 {
                 break;
             }
             let before = self.inbound.len();
-            let eof = self.pull(READ_CHUNK.min(remaining as u32)).await?;
+            self.pull(READ_CHUNK.min(remaining as u32)).await?;
             let got = self.inbound.len().saturating_sub(before);
-            if eof && got == 0 {
-                return Err(Io::Failed("the directory closed the connection".into()));
-            }
             if got > remaining {
                 break;
             }

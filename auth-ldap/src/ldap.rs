@@ -272,19 +272,23 @@ impl Ldap {
         }
         notes.flush(h);
 
-        match login {
-            Login::Identity(identity) => {
-                let mut reply = Reply::new();
-                reply.put_text(tag::ID_SUBJECT, &identity.subject)?;
-                for role in &identity.roles {
-                    reply.put_text(tag::ID_GROUP, role)?;
-                }
-                Ok(reply)
+        login_reply(login)
+    }
+}
+
+fn login_reply(login: Login) -> Result<Reply, Fail> {
+    match login {
+        Login::Identity(identity) => {
+            let mut reply = Reply::new();
+            reply.put_text(tag::ID_SUBJECT, &identity.subject)?;
+            for role in &identity.roles {
+                reply.put_text(tag::ID_GROUP, role)?;
             }
-            Login::BadCredential => Err(Fail::refused(auth::BAD_CREDENTIAL)),
-            Login::Outage(text) => Err(Fail::failed_because(failed::F_UNAVAILABLE, text)),
-            Login::Need(e) => Err(Fail::from(e)),
+            Ok(reply)
         }
+        Login::BadCredential => Err(Fail::refused(auth::BAD_CREDENTIAL)),
+        Login::Outage(text) => Err(Fail::failed_because(failed::F_UNAVAILABLE, text)),
+        Login::Need(e) => Err(Fail::from(e)),
     }
 }
 

@@ -135,9 +135,7 @@ pub fn search_into(
     attrs: &[&str],
 ) -> Result<(), &'static str> {
     out.clear();
-    // A filter's BER is under twice its text; every other field is its text and a short header.
-    let fields: usize = attrs.iter().map(|a| ber::tlv_len(a.len())).sum();
-    out.reserve(48 + ber::tlv_len(base.len()) + 2 * filter.len() + fields);
+    out.reserve(search_capacity(id, base, scope, filter, attrs));
     let message = begin_message(out, id);
     let op = ber::open(out, SEARCH_REQUEST);
     ber::tlv(out, ber::OCTET_STRING, base.as_bytes());
@@ -158,6 +156,25 @@ pub fn search_into(
     ber::close(out, op);
     ber::close(out, message);
     Ok(())
+}
+
+fn search_capacity(id: i32, base: &str, scope: i64, filter: &str, attrs: &[&str]) -> usize {
+    const MAX_HEADER: usize = 2 + std::mem::size_of::<usize>();
+    // A string element costs at most twice its text bytes plus two. Item punctuation and
+    // wildcard bytes pay for those two bytes per string, including empty substring parts.
+    // Each item then needs at most two headers (the filter and substring sequence). For items
+    // under MAX_HEADER text bytes both headers are short; every item has at least four text
+    // bytes. Each logical wrapper has three text bytes for one header.
+    let filter_bound = 4 * filter.len();
+    let fields: usize = attrs.iter().map(|a| ber::tlv_len(a.len())).sum();
+    // Message, search operation and attribute-list headers; ID, scope and four one-byte fields.
+    3 * MAX_HEADER
+        + ber::int_len(i64::from(id))
+        + ber::int_len(scope)
+        + 4 * ber::tlv_len(1)
+        + ber::tlv_len(base.len())
+        + filter_bound
+        + fields
 }
 
 /// [`search_into`] into a buffer of its own (the tests' form).
@@ -503,6 +520,28 @@ fn extended_response(content: &[u8], budget: &mut usize) -> Result<Reply, BerErr
     })
 }
 
+/// Check the referral's URI list without retaining it. RFC 4511 §4.5.3 allows URI schemes
+/// other than LDAP, and this client ignores every continuation reference.
+fn search_reference(mut content: &[u8]) -> Result<Reply, BerError> {
+    if content.is_empty() {
+        return Err(BerError::Malformed("a search reference without URIs"));
+    }
+    while !content.is_empty() {
+        let (uri, rest) = ber::expect(
+            content,
+            ber::OCTET_STRING,
+            "a search reference URI that is not an OCTET STRING",
+        )?;
+        if uri.is_empty() || std::str::from_utf8(uri).is_err() {
+            return Err(BerError::Malformed(
+                "an empty or non-UTF-8 search reference URI",
+            ));
+        }
+        content = rest;
+    }
+    Ok(Reply::Reference)
+}
+
 /// An entry, decoded within `budget` ([`DECODE_BUDGET`]): every string it keeps is charged as it
 /// is made, and an attribute keeps at most [`MAX_VALUES_KEPT`] values, so what a hostile reply
 /// costs is bounded WHILE it decodes. `warned` counts the operation's value warn lines
@@ -664,7 +703,7 @@ pub fn decode_filtered(
     let reply = match op.tag {
         BIND_RESPONSE => Reply::Bind(ldap_result(op.content, budget)?.0),
         SEARCH_RESULT_ENTRY => Reply::Entry(entry(op.content, budget, warned, notes, wanted)?),
-        SEARCH_RESULT_REFERENCE => Reply::Reference,
+        SEARCH_RESULT_REFERENCE => search_reference(op.content)?,
         SEARCH_RESULT_DONE => Reply::Done(ldap_result(op.content, budget)?.0),
         EXTENDED_RESPONSE => extended_response(op.content, budget)?,
         _ => Reply::Other,

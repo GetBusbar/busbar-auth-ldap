@@ -167,6 +167,16 @@ fn a_matching_rule_starting_with_dn_is_not_the_dn_flag() {
 }
 
 #[test]
+fn a_lone_dn_token_without_an_attribute_names_the_matching_rule() {
+    let encoded = ber("(:dn:=example)");
+    let (content, tail) = crate::ber::expect(&encoded, 0xa9, "matching rule assertion").unwrap();
+    let (rule, content) = crate::ber::expect(content, 0x81, "rule").unwrap();
+    let (value, content) = crate::ber::expect(content, 0x83, "value").unwrap();
+    assert_eq!((rule, value), (&b"dn"[..], &b"example"[..]));
+    assert!(content.is_empty() && tail.is_empty());
+}
+
+#[test]
 fn a_numeric_oid_has_at_least_two_components() {
     assert_eq!(encode("(1=value)"), Err(PARSE_ERROR));
     assert!(encode("(1.2=value)").is_ok());
