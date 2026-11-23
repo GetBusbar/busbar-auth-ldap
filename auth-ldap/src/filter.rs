@@ -209,8 +209,8 @@ fn eq<'a>(i: &'a [u8], out: &mut Vec<u8>) -> Parsed<'a> {
             return Some(rest);
         }
     }
-    // Substrings: written as they are read. A part is ANY while another `*` follows it and FINAL
-    // when none does; an empty part is only allowed last (`a=b*`), where it is omitted.
+    // Another `*` makes this part ANY, including an empty part between adjacent wildcards.
+    // A nonempty part with no wildcard after it is FINAL.
     let outer = ber::open(out, SUBSTRINGS);
     ber::tlv(out, ber::OCTET_STRING, attr);
     let subs = ber::open(out, ber::SEQUENCE);
@@ -220,11 +220,7 @@ fn eq<'a>(i: &'a [u8], out: &mut Vec<u8>) -> Parsed<'a> {
     while let Some(rest) = i.strip_prefix(b"*") {
         let (part, rest) = value(rest)?;
         let more = rest.starts_with(b"*");
-        if part.is_empty() {
-            if more {
-                return None;
-            }
-        } else {
+        if more || !part.is_empty() {
             part.tlv(out, if more { SUB_ANY } else { SUB_FINAL });
         }
         i = rest;
