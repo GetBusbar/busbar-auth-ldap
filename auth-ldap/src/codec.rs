@@ -32,6 +32,10 @@ const EXTENDED_REQUEST: u8 = 0x77;
 const EXTENDED_RESPONSE: u8 = 0x78;
 /// ExtendedRequest's `requestName` [0] (RFC 4511 §4.12).
 const REQUEST_NAME: u8 = 0x80;
+/// ExtendedResponse's `responseName` [10] and `responseValue` [11] (RFC 4511 §4.12).
+const RESPONSE_NAME: u8 = 0x8a;
+const RESPONSE_VALUE: u8 = 0x8b;
+const CONSTRUCTED_BIT: u8 = 0x20;
 
 /// The most values one attribute keeps: one past the group cap, so the module still sees (and
 /// logs) a truncation; the rest are skipped, never turned into strings.
@@ -389,9 +393,11 @@ pub enum Reply {
     Reference,
     /// A SearchResultDone.
     Done(LdapResult),
-    /// An ExtendedResponse: its result (StartTLS and a Notice of Disconnection are judged on it
-    /// alone; the responseName is not read).
-    Extended(LdapResult),
+    /// An ExtendedResponse with its result and whether its optional fields are valid for StartTLS.
+    Extended {
+        result: LdapResult,
+        valid_start_tls_shape: bool,
+    },
     /// Any other protocol op.
     Other,
 }
@@ -438,20 +444,62 @@ fn lossy_text(bytes: &[u8], budget: &mut usize) -> Result<String, BerError> {
     })
 }
 
-/// An LDAPResult's three leading components; what follows them (a referral, an
-/// ExtendedResponse's name) is not read.
-fn ldap_result(content: &[u8], budget: &mut usize) -> Result<LdapResult, BerError> {
+/// An LDAPResult's three leading components and the remaining optional fields.
+fn ldap_result<'a>(
+    content: &'a [u8],
+    budget: &mut usize,
+) -> Result<(LdapResult, &'a [u8]), BerError> {
     let (code, rest) = ber::expect(content, ber::ENUMERATED, "a result without its code")?;
     let rc = u32::try_from(ber::int_value(code)?)
         .map_err(|_| BerError::Malformed("a result code out of range"))?;
     let (matched, rest) = ber::expect(rest, ber::OCTET_STRING, "a result without its matched DN")?;
-    let (diag, _) = ber::expect(rest, ber::OCTET_STRING, "a result without its diagnostic")?;
+    let (diag, rest) = ber::expect(rest, ber::OCTET_STRING, "a result without its diagnostic")?;
     let matched = lossy_text(matched, budget)?;
     let diag = lossy_text(diag, budget)?;
-    Ok(LdapResult {
-        rc,
-        matched,
-        text: diag,
+    Ok((
+        LdapResult {
+            rc,
+            matched,
+            text: diag,
+        },
+        rest,
+    ))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StartTlsShape {
+    Unnamed,
+    Named,
+    Invalid,
+}
+
+impl StartTlsShape {
+    fn observe(self, field: Tlv<'_>) -> Self {
+        match field.tag & !CONSTRUCTED_BIT {
+            RESPONSE_NAME
+                if self == Self::Unnamed
+                    && field.tag == RESPONSE_NAME
+                    && field.content == START_TLS_OID.as_bytes() =>
+            {
+                Self::Named
+            }
+            RESPONSE_NAME | RESPONSE_VALUE => Self::Invalid,
+            _ => self,
+        }
+    }
+}
+
+fn extended_response(content: &[u8], budget: &mut usize) -> Result<Reply, BerError> {
+    let (result, mut rest) = ldap_result(content, budget)?;
+    let mut shape = StartTlsShape::Unnamed;
+    while !rest.is_empty() {
+        let (field, remaining) = ber::read(rest)?;
+        shape = shape.observe(field);
+        rest = remaining;
+    }
+    Ok(Reply::Extended {
+        result,
+        valid_start_tls_shape: shape != StartTlsShape::Invalid,
     })
 }
 
@@ -614,11 +662,11 @@ pub fn decode_filtered(
 
     let (op, _) = ber::read(rest)?;
     let reply = match op.tag {
-        BIND_RESPONSE => Reply::Bind(ldap_result(op.content, budget)?),
+        BIND_RESPONSE => Reply::Bind(ldap_result(op.content, budget)?.0),
         SEARCH_RESULT_ENTRY => Reply::Entry(entry(op.content, budget, warned, notes, wanted)?),
         SEARCH_RESULT_REFERENCE => Reply::Reference,
-        SEARCH_RESULT_DONE => Reply::Done(ldap_result(op.content, budget)?),
-        EXTENDED_RESPONSE => Reply::Extended(ldap_result(op.content, budget)?),
+        SEARCH_RESULT_DONE => Reply::Done(ldap_result(op.content, budget)?.0),
+        EXTENDED_RESPONSE => extended_response(op.content, budget)?,
         _ => Reply::Other,
     };
     Ok(Message { id, reply })

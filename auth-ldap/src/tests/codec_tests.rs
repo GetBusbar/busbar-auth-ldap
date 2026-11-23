@@ -8,8 +8,9 @@
 use std::collections::BTreeMap;
 
 use super::{
-    decode_within, search, start_tls, unbind, Entry, LdapResult, Message, Reply, DECODE_BUDGET,
-    SCOPE_BASE, SCOPE_SUBTREE,
+    decode_within, search, start_tls, unbind, Entry, LdapResult, Message, Reply, StartTlsShape,
+    CONSTRUCTED_BIT, DECODE_BUDGET, RESPONSE_NAME, RESPONSE_VALUE, SCOPE_BASE, SCOPE_SUBTREE,
+    START_TLS_OID,
 };
 use crate::ber::{self, BerError};
 use crate::notes::Notes;
@@ -282,7 +283,10 @@ fn an_extended_response_decodes_its_result() {
     );
     assert_eq!(
         decode(&m).map(|m| m.reply),
-        Ok(Reply::Extended(LdapResult::default()))
+        Ok(Reply::Extended {
+            result: LdapResult::default(),
+            valid_start_tls_shape: true,
+        })
     );
 
     let notice = msg(
@@ -297,8 +301,46 @@ fn an_extended_response_decodes_its_result() {
         ),
     );
     assert!(
-        matches!(decode(&notice), Ok(Message { id: 0, reply: Reply::Extended(r) }) if r.rc == 52)
+        matches!(decode(&notice), Ok(Message { id: 0, reply: Reply::Extended { result, .. } }) if result.rc == 52)
     );
+}
+
+#[test]
+fn start_tls_allows_no_response_name_or_a_single_exact_name() {
+    let initial = StartTlsShape::Unnamed;
+    let name = ber::Tlv {
+        tag: RESPONSE_NAME,
+        content: START_TLS_OID.as_bytes(),
+    };
+    let unrelated = ber::Tlv {
+        tag: 0x8c,
+        content: b"example",
+    };
+    assert_eq!(initial.observe(unrelated), initial);
+    let named = initial.observe(name);
+    assert_eq!(named, StartTlsShape::Named);
+    assert_eq!(named.observe(unrelated), named);
+    assert_eq!(named.observe(name), StartTlsShape::Invalid);
+
+    let other_name = ber::Tlv {
+        tag: RESPONSE_NAME,
+        content: b"1.3.6.1.4.1.32473.1",
+    };
+    let constructed_name = ber::Tlv {
+        tag: RESPONSE_NAME | CONSTRUCTED_BIT,
+        content: &[],
+    };
+    let value = ber::Tlv {
+        tag: RESPONSE_VALUE,
+        content: &[],
+    };
+    let constructed_value = ber::Tlv {
+        tag: RESPONSE_VALUE | CONSTRUCTED_BIT,
+        content: &[],
+    };
+    for optional in [other_name, constructed_name, value, constructed_value] {
+        assert_eq!(initial.observe(optional), StartTlsShape::Invalid);
+    }
 }
 
 #[test]

@@ -331,6 +331,20 @@ impl<S: Stream> Over<S> {
         ))))
     }
 
+    fn check_start_tls_reply(&mut self, reply: Reply) -> Result<(), Io> {
+        match reply {
+            Reply::Extended { result, .. } if result.rc != 0 => {
+                Err(Io::Failed(error_text(&result)))
+            }
+            Reply::Extended {
+                valid_start_tls_shape: true,
+                ..
+            } => Ok(()),
+            Reply::Extended { .. } => self.malformed("invalid StartTLS response fields"),
+            _ => self.malformed("not an extended response"),
+        }
+    }
+
     fn next_id(&mut self) -> i32 {
         self.next_id = if self.next_id == i32::MAX {
             1
@@ -415,8 +429,8 @@ impl<S: Stream> Over<S> {
             }
             if m.id == 0 {
                 return Err(Io::Failed(match m.reply {
-                    Reply::Extended(r) => {
-                        error_text(&format_args!("the directory ended the session: {r}"))
+                    Reply::Extended { result, .. } => {
+                        error_text(&format_args!("the directory ended the session: {result}"))
                     }
                     _ => "the directory ended the session: an unsolicited notification".into(),
                 }));
@@ -450,16 +464,12 @@ impl<S: Stream> LdapBackend for Over<S> {
         self.request.clear();
         codec::start_tls_into(&mut self.request, id);
         self.put_request().await?;
-        match self.reply(&mut op, &any_attribute).await? {
-            Reply::Extended(r) if r.rc == 0 => {
-                if !self.inbound.is_empty() {
-                    return Err(Io::Failed(
-                        "the directory sent data after the StartTLS response, before TLS".into(),
-                    ));
-                }
-            }
-            Reply::Extended(r) => return Err(Io::Failed(error_text(&r))),
-            _ => return self.malformed("not an extended response"),
+        let reply = self.reply(&mut op, &any_attribute).await?;
+        self.check_start_tls_reply(reply)?;
+        if !self.inbound.is_empty() {
+            return Err(Io::Failed(
+                "the directory sent data after the StartTLS response, before TLS".into(),
+            ));
         }
         self.stream
             .secure()
