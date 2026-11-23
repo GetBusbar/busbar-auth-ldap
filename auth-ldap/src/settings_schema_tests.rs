@@ -92,6 +92,17 @@ fn settings_schema_matches_the_settings_reader() {
 }
 
 #[test]
+fn legacy_null_options_are_treated_as_absent() {
+    let validator = validator();
+    for key in ["allow_insecure_transport", "timeout_secs"] {
+        let mut settings = json!({"url":"ldaps://directory.example","bind_dn_template":"uid={username},dc=example","base_dn":"dc=example"});
+        settings[key] = Value::Null;
+        assert!(reader_accepts(&settings), "reader rejects {key}: null");
+        assert!(validator.is_valid(&settings), "schema rejects {key}: null");
+    }
+}
+
+#[test]
 fn search_then_bind_needs_its_service_account() {
     let mut search = json!({
         "url": "ldaps://directory.example",
