@@ -60,16 +60,11 @@ pub(crate) fn convert(bag: &[u8]) -> Result<Converted, String> {
     let mut changed = false;
 
     if let Some(template) = cfg.user_search_filter.as_mut() {
-        if template.contains("{username}") {
+        // Parenthesized filters go straight to the runtime checks below. The released bare-item
+        // syntax can be wrapped if the sample parses and puts the username in an assertion value.
+        if !template.starts_with(['(', '&', '|', '!']) && template.contains("{username}") {
             let sample = template.replace("{username}", &escape_filter_value(SAMPLE_USERNAME));
-            // Already current syntax: retain spelling and make reruns a no-op. A bare item (never an AND, OR
-            // or NOT) was the old parser's only alternative to a parenthesised filter; the strict parser
-            // validates the equivalent wrapped item, the hostile sample ensuring the placeholder is an
-            // assertion value.
-            if !filter_parses(&sample)
-                && !template.starts_with(['(', '&', '|', '!'])
-                && filter_parses(&format!("({sample})"))
-            {
+            if filter_parses(&format!("({sample})")) {
                 *template = format!("({template})");
                 changed = true;
                 report.push(
