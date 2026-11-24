@@ -5,7 +5,7 @@
 //! [`convert`] on every load path (boot, reload, admin install), keyed on the settings' own shape (current =
 //! nothing to convert, nothing returned). There is no `migrate` method, slot or entry: `open` converts what it
 //! is handed, serves, and answers the canonical settings and the core config its older settings held through
-//! `Open::settled` ([`Converted::settled`]). Runtime parsing stays strict ([`crate::parse_settings`],
+//! `Open::settled` ([`Converted::into_parts`]). Runtime parsing stays strict ([`crate::parse_settings`],
 //! `deny_unknown_fields`); only the three released 1.5.5 shapes below are converted, and nothing else is.
 //!
 //! - `timeout_secs` (seconds) is core's now (`limits.timeout_ms`): the key leaves the bag and
@@ -20,8 +20,8 @@
 use busbar_plugin_abi::records::{core_cfg, settled, Full, Out};
 
 use crate::{
-    check_settings, escape_filter_value, filter_parses, json_words, parse_settings, LdapConfig,
-    ServicePassword, SAMPLE_USERNAME, USERNAME_PLACEHOLDER,
+    check_settings, escape_filter_value, filter_parses, json_words, parse_settings,
+    validate_service_password, LdapConfig, ServicePassword, SAMPLE_USERNAME,
 };
 use busbar_plugin_abi::secure::SecureVec;
 
@@ -52,19 +52,24 @@ pub(crate) struct Converted {
 /// Converts `bag` (any shape this plugin supports) to the canonical one, validating it as it goes.
 ///
 /// # Errors
-/// The settings are refused: the first line is a `settings.<key>: <reason>` text naming the field (R_CONFIG).
+/// Deserialization errors start with `settings: `. Semantic errors have one
+/// `settings.<key>: <reason>` line per refusal. Both report R_CONFIG.
 pub(crate) fn convert(bag: &[u8]) -> Result<Converted, String> {
     let mut cfg = parse_settings(bag)?;
     let mut report = Vec::new();
     let mut changed = false;
 
     if let Some(template) = cfg.user_search_filter.as_mut() {
-        // Parenthesized filters go straight to the runtime checks below. The released bare-item
-        // syntax can be wrapped if the sample parses and puts the username in an assertion value.
-        if !template.starts_with(['(', '&', '|', '!']) && template.contains(USERNAME_PLACEHOLDER) {
-            let sample =
-                template.replace(USERNAME_PLACEHOLDER, &escape_filter_value(SAMPLE_USERNAME));
-            if filter_parses(&format!("({sample})")) {
+        if template.contains("{username}") {
+            let sample = template.replace("{username}", &escape_filter_value(SAMPLE_USERNAME));
+            // Already current syntax: retain spelling and make reruns a no-op. A bare item (never an AND, OR
+            // or NOT) was the old parser's only alternative to a parenthesised filter; the strict parser
+            // validates the equivalent wrapped item, the hostile sample ensuring the placeholder is an
+            // assertion value.
+            if !filter_parses(&sample)
+                && !template.starts_with(['(', '&', '|', '!'])
+                && filter_parses(&format!("({sample})"))
+            {
                 *template = format!("({template})");
                 changed = true;
                 report.push(
@@ -102,11 +107,7 @@ pub(crate) fn convert(bag: &[u8]) -> Result<Converted, String> {
             "settings.bind_service_password: a literal password was named for secure externalization \
              (the host replaces it with a secret reference)",
         );
-        // A literal is read off a JSON string, so it is text.
-        let unusable = std::str::from_utf8(password).map_or(true, |text| {
-            text.is_empty() || text.chars().any(char::is_control)
-        });
-        if unusable {
+        if validate_service_password(password).is_err() {
             report.push(
                 "TODO settings.bind_service_password: current LDAP authentication requires a \
                  non-empty password without control characters; update the directory credential \

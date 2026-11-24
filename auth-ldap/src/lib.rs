@@ -231,6 +231,18 @@ pub(crate) enum ServicePassword {
     Literal(#[serde(serialize_with = "literal_text")] SecureVec),
 }
 
+fn validate_service_password(password: &[u8]) -> Result<(), &'static str> {
+    if password.is_empty() {
+        return Err("service bind: the service account's password was not resolved");
+    }
+    let text = std::str::from_utf8(password)
+        .map_err(|_| "service bind: the service account's password is not UTF-8")?;
+    if text.chars().any(char::is_control) {
+        return Err("service bind: the service account's password contains a control character");
+    }
+    Ok(())
+}
+
 /// A literal password as the JSON string it was read from.
 fn literal_text<S: serde::Serializer>(
     literal: &SecureVec,
@@ -516,12 +528,8 @@ pub(crate) struct LdapModule {
 
 impl LdapModule {
     /// Build the logic from settings [`check_settings`] has passed (`migrate::convert` runs it on every
-    /// load, so a misconfiguration fails at boot, not on the first login): the search-then-bind service
-    /// password rule, and the directory's address, read once for every login of the instance.
+    /// load). Read the directory's address once for every login of the instance.
     pub(crate) fn checked(cfg: LdapConfig) -> Result<Self, String> {
-        if cfg.user_search_filter.is_some() && cfg.bind_service_password.is_none() {
-            return Err("settings.bind_service_password: is not set".to_string());
-        }
         let url = conversation::read_url(&cfg.url, cfg.start_tls)
             .map_err(|why| error_text(&format_args!("settings.url: {why}")))?;
         let (host, port, security) = (owned(url.host), url.port, url.security);
@@ -558,10 +566,9 @@ impl LdapModule {
     }
 }
 
-/// The SETTINGS-ONLY checks: every refusal a settings blob earns on its own, with no secret in
-/// hand, one instance-relative line each (`settings.<key>: <reason>`, joined by `\n`; no line
-/// quotes a value). `migrate::convert` runs them on every load (`check`, `open`); [`LdapModule::checked`]
-/// adds the one rule that is not about a single key.
+/// Semantic checks on parsed settings, with no resolved secret in hand. Each refusal has an
+/// instance-relative line (`settings.<key>: <reason>`, joined by `\n`), with values omitted.
+/// `migrate::convert` runs them on every load after deserialization.
 pub(crate) fn check_settings(cfg: &LdapConfig) -> Result<(), String> {
     let mut lines: Vec<String> = Vec::new();
     let mut refuse = |key: &str, why: &str| lines.push(format!("settings.{key}: {why}"));
@@ -640,6 +647,9 @@ pub(crate) fn check_settings(cfg: &LdapConfig) -> Result<(), String> {
                 "is required with user_search_filter (search-then-bind binds as it first)",
             );
         }
+        if cfg.bind_service_password.is_none() {
+            refuse("bind_service_password", "is not set");
+        }
         // A 1.5.5 literal password is not judged here: `migrate::convert` names it for CORE_CFG(LIFT) and reports
         // an empty or control-character one with a TODO, and core lifts it to a secret file like any literal. Its
         // value is then judged where a handle's is, at login: an empty service password never binds
@@ -668,11 +678,21 @@ pub(crate) fn parse_settings(settings: &[u8]) -> Result<LdapConfig, String> {
         .map_err(|e| format!("settings: {}", json_words(&e)))
 }
 
-/// sonic-rs's words for `e` on one line, without the ` at line L column C` and input fragment its `Display`
-/// appends: the fragment is up to eight bytes of the bag either side of the error, and the bag can carry
-/// `bind_service_password` (busbar-auth-ldap#4).
+/// The settings parser's or migration serializer's diagnostic, safe to return to the host. Serde can
+/// include the actual value in type, value, and variant errors. The parser's input fragment can also
+/// contain the value of a nearby field, including `bind_service_password` (busbar-auth-ldap#4).
 pub(crate) fn json_words(e: &sonic_rs::Error) -> String {
     let text = e.to_string();
+    for (prefix, diagnostic) in [
+        ("invalid type: ", "invalid type"),
+        ("invalid value: ", "invalid value"),
+        // RoleFrom is the settings' only enum.
+        ("unknown variant ", "unknown variant, expected `cn` or `dn`"),
+    ] {
+        if text.starts_with(prefix) {
+            return diagnostic.to_string();
+        }
+    }
     let words = if e.line() == 0 {
         text.as_str()
     } else {
@@ -780,9 +800,9 @@ impl LdapModule {
         Some((plan, password))
     }
 
-    /// One planned login over `ldap`. `service` is the search-then-bind service account's password (empty in
-    /// direct-bind mode). The directory is already open ([`conversation::Stream`]); a host step that answers
-    /// later parks the chain and resumes here.
+    /// One planned login over `ldap`. The directory is already open ([`conversation::Stream`]). The caller
+    /// validated `service` for search-then-bind before opening it. A host step that answers later parks the
+    /// chain and resumes here.
     pub(crate) async fn login_over<B: LdapBackend>(
         &self,
         ldap: &mut B,
@@ -811,7 +831,11 @@ impl LdapModule {
                 );
                 Login::Outage(e)
             }
-            Err(BindError::Need(e)) => Login::Need(e),
+            Err(BindError::Need { operation, error }) => {
+                ldap.note()
+                    .warn("host-step-failed", format_args!("{operation}: {error:?}"));
+                Login::Need(error)
+            }
         }
     }
 }
@@ -886,7 +910,10 @@ pub(crate) enum BindError {
     Directory(String),
     /// A host step (OPEN, WRITE, READ, STARTTLS) was refused or failed: core's refusal (the transport policy)
     /// or the step's error, kept whole so the entry point maps it (IF §6.3).
-    Need(busbar_plugin_abi::need::need::NeedErr),
+    Need {
+        operation: &'static str,
+        error: busbar_plugin_abi::need::need::NeedErr,
+    },
 }
 
 /// A directory operation that did not answer: it failed (with its text), or a host step failed.
@@ -903,12 +930,26 @@ pub(crate) enum Io {
 }
 
 /// `<ctx>: <text>` for a failed operation; a directory-refused search is its result code and name.
-fn at(ctx: &str) -> impl FnOnce(Io) -> BindError + '_ {
-    move |e| match e {
-        Io::Need(e) => BindError::Need(e),
+fn at(operation: &'static str) -> impl FnOnce(Io) -> BindError {
+    move |e| operation_error(e, operation, operation)
+}
+
+fn operation_error(e: Io, operation: &'static str, ctx: impl fmt::Display) -> BindError {
+    match e {
+        Io::Need(error) => BindError::Need { operation, error },
         Io::Failed(e) => BindError::Directory(format!("{ctx}: {e}")),
         Io::Refused(rc) => BindError::Directory(format!("{ctx}: rc={rc} ({})", codec::rc_name(rc))),
     }
+}
+
+fn group_read_entries(read: Result<Found, Io>) -> Result<Found, BindError> {
+    let entries = read.map_err(at("group read"))?;
+    if entries.len() > 1 {
+        return Err(BindError::Directory(
+            "group read: base-scope search returned multiple entries".to_string(),
+        ));
+    }
+    Ok(entries)
 }
 
 /// Scope of an [`LdapBackend::search`] — the two the plugin uses.
@@ -1095,20 +1136,19 @@ impl LdapModule {
         password: &SecureVec,
         service: &SecureVec,
     ) -> Result<Identity, BindError> {
-        ldap.connect()
-            .await
-            .map_err(|e| at(&format!("connect {}", shown_url(&self.cfg.url)))(e))?;
+        ldap.connect().await.map_err(|e| {
+            operation_error(
+                e,
+                "connect",
+                format_args!("connect {}", shown_url(&self.cfg.url)),
+            )
+        })?;
 
         let found_user: Found;
         let service_dn = self.cfg.bind_service_dn.as_deref().unwrap_or("");
         let user_dn: &str = match plan {
             LoginPlan::Direct(dn) => dn,
             LoginPlan::Search(filter) => {
-                if service.is_empty() {
-                    return Err(BindError::Directory(
-                        "service bind: the service account's password was not resolved".to_string(),
-                    ));
-                }
                 // A pooled connection left bound as this service account skips the bind (IF §6.1 (b)).
                 if !ldap.bound_as_service() {
                     let rc = ldap
@@ -1138,7 +1178,7 @@ impl LdapModule {
                     ldap.note().info(
                         "ambiguous",
                         format_args!(
-                            "login refused: user_search_filter matched {} entries (ambiguous)",
+                            "login refused: user_search_filter matched at least {} entries (ambiguous)",
                             entries.len()
                         ),
                     );
@@ -1201,7 +1241,7 @@ impl LdapModule {
                 refused = Some(rc);
                 Found::from([])
             }
-            read => read.map_err(at("group read"))?,
+            read => group_read_entries(read)?,
         };
 
         // The login is over: hand the connection back as the service account (search-then-bind) or

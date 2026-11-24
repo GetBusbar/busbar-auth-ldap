@@ -17,7 +17,7 @@ use std::sync::{Mutex, PoisonError};
 use busbar_plugin_abi::auth::{self, tag as auth_tag};
 use busbar_plugin_abi::fail::{failed, refused, Fail};
 use busbar_plugin_abi::host::{level, Host, HostExt};
-use busbar_plugin_abi::need::need::{self, Conn, Tls};
+use busbar_plugin_abi::need::need::{self, Conn, NeedErr, Tls};
 use busbar_plugin_abi::need::{egress, need_flag, ChainBytes, SecretHandle, TrustHandle};
 use busbar_plugin_abi::plugin::{Describe, Endpoints, Open};
 use busbar_plugin_abi::records::{tag, Full, Out, Records, Reply, Writer};
@@ -25,7 +25,9 @@ use busbar_plugin_abi::Auth;
 
 use crate::conversation::{Bound, Over, Security, Stream};
 use crate::notes::Notes;
-use crate::{migrate, Io, LdapModule, Login, LoginPlan, ServicePassword};
+use crate::{
+    migrate, validate_service_password, Io, LdapModule, Login, LoginPlan, ServicePassword,
+};
 use busbar_plugin_abi::secure::SecureVec;
 
 /// The settings schema `describe` hands core (IF §7.2: it covers every shape `check` accepts, the 1.5.5 ones
@@ -73,15 +75,15 @@ fn config_refusal(text: String) -> Fail {
 }
 
 /// The credential a login submitted.
-struct Submitted<'a> {
-    username: Option<&'a str>,
-    password: Option<&'a [u8]>,
+struct Submitted {
+    username: Option<String>,
+    password: Option<SecureVec>,
     /// A field was present but not text.
     unreadable: Option<&'static str>,
 }
 
 /// Reads the login input's `L_USERNAME` and `L_PASSWORD`; every other record is ignored.
-fn read_submitted(bytes: &[u8]) -> Submitted<'_> {
+fn read_submitted(bytes: &[u8]) -> Submitted {
     let mut submitted = Submitted {
         username: None,
         password: None,
@@ -94,14 +96,14 @@ fn read_submitted(bytes: &[u8]) -> Submitted<'_> {
         };
         match rec.tag {
             auth_tag::L_USERNAME => match rec.text() {
-                Ok(text) => submitted.username = Some(text),
+                Ok(text) => submitted.username = Some(crate::owned(text)),
                 Err(_) => submitted.unreadable = Some("the username field is not UTF-8"),
             },
             auth_tag::L_PASSWORD => match rec.text() {
                 Ok(text) if text.chars().any(char::is_control) => {
                     submitted.unreadable = Some("the password field contains a control character");
                 }
-                Ok(text) => submitted.password = Some(text.as_bytes()),
+                Ok(text) => submitted.password = Some(SecureVec::from(text.as_bytes())),
                 Err(_) => submitted.unreadable = Some("the password field is not UTF-8"),
             },
             _ => {}
@@ -151,14 +153,13 @@ const fn tls_flag(security: Security) -> u32 {
 
 impl Ldap {
     /// The service account's password, resolved for one search-then-bind login.
-    async fn service_secret(&self) -> Result<Cow<'_, SecureVec>, Fail> {
+    async fn service_secret(&self) -> Result<Cow<'_, SecureVec>, NeedErr> {
         match &self.module.config().bind_service_password {
             None => Ok(Cow::Owned(SecureVec::new())),
             Some(ServicePassword::Literal(text)) => Ok(Cow::Borrowed(text)),
-            Some(ServicePassword::Handle(slot)) => need::secret(SecretHandle(slot.n))
-                .await
-                .map(Cow::Owned)
-                .map_err(Fail::from),
+            Some(ServicePassword::Handle(slot)) => {
+                need::secret(SecretHandle(slot.n)).await.map(Cow::Owned)
+            }
         }
     }
 
@@ -168,30 +169,44 @@ impl Ldap {
 
     /// One credential submission: what the plugin refuses on its own, then OPEN, the conversation, CLOSE.
     async fn credential(&self, h: &'static Host, input: ChainBytes) -> Result<Reply, Fail> {
+        let submitted = input.with(read_submitted);
         let mut notes = Notes::default();
         // A submission the plugin refuses itself costs no secret step and no directory connection.
-        // Borrow both fields while the input is available. Only the accepted password needs its
-        // own secure buffer for the directory operations.
-        let plan = input.with(|bytes| {
-            let submitted = read_submitted(bytes);
-            if let Some(why) = submitted.unreadable {
-                notes.info("invalid-field", format_args!("login refused: {why}"));
-                return None;
-            }
-            self.module
-                .plan(&mut notes, submitted.username, submitted.password)
-                .map(|(plan, password)| (plan, SecureVec::from(password)))
-        });
+        let plan = if let Some(why) = submitted.unreadable {
+            notes.info("invalid-field", format_args!("login refused: {why}"));
+            None
+        } else {
+            self.module.plan(
+                &mut notes,
+                submitted.username.as_deref(),
+                submitted.password.as_ref(),
+            )
+        };
         let Some((plan, password)) = plan else {
             notes.flush(h);
             return Err(Fail::refused(auth::BAD_CREDENTIAL));
         };
-        let url = self.module.url();
-        let service = match plan {
-            LoginPlan::Search(_) => self.service_secret().await?,
+        let service = match &plan {
+            LoginPlan::Search(_) => {
+                let service = self.service_secret().await.map_err(|error| {
+                    notes.warn(
+                        "host-step-failed",
+                        format_args!("service secret: {error:?}"),
+                    );
+                    notes.flush(h);
+                    Fail::from(error)
+                })?;
+                if let Err(why) = validate_service_password(&service) {
+                    notes.warn("directory-error", format_args!("{why}"));
+                    notes.flush(h);
+                    return Err(Fail::failed_because(failed::F_UNAVAILABLE, why));
+                }
+                service
+            }
             LoginPlan::Direct(_) => Cow::Owned(SecureVec::new()),
         };
 
+        let url = self.module.url();
         let sni = url.host;
         let tls = match url.security {
             Security::Plain => Tls::None,
@@ -239,10 +254,8 @@ impl Ldap {
 
         let login = self
             .module
-            .login_over(&mut over, &plan, &password, service.as_ref())
+            .login_over(&mut over, &plan, password, &service)
             .await;
-        drop(password);
-        drop(service);
 
         // IF §6.1 (d): hand the connection back only bound as the service account, healthy: the state
         // CLOSE(REUSABLE) asserts and the plugin remembers.
@@ -259,19 +272,23 @@ impl Ldap {
         }
         notes.flush(h);
 
-        match login {
-            Login::Identity(identity) => {
-                let mut reply = Reply::new();
-                reply.put_text(tag::ID_SUBJECT, &identity.subject)?;
-                for role in &identity.roles {
-                    reply.put_text(tag::ID_GROUP, role)?;
-                }
-                Ok(reply)
+        login_reply(login)
+    }
+}
+
+fn login_reply(login: Login) -> Result<Reply, Fail> {
+    match login {
+        Login::Identity(identity) => {
+            let mut reply = Reply::new();
+            reply.put_text(tag::ID_SUBJECT, &identity.subject)?;
+            for role in &identity.roles {
+                reply.put_text(tag::ID_GROUP, role)?;
             }
-            Login::BadCredential => Err(Fail::refused(auth::BAD_CREDENTIAL)),
-            Login::Outage(text) => Err(Fail::failed_because(failed::F_UNAVAILABLE, text)),
-            Login::Need(e) => Err(Fail::from(e)),
+            Ok(reply)
         }
+        Login::BadCredential => Err(Fail::refused(auth::BAD_CREDENTIAL)),
+        Login::Outage(text) => Err(Fail::failed_because(failed::F_UNAVAILABLE, text)),
+        Login::Need(e) => Err(Fail::from(e)),
     }
 }
 

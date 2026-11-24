@@ -8,12 +8,13 @@
 use std::collections::BTreeMap;
 
 use super::{
-    decode_within, search, start_tls, unbind, LdapResult, Message, Reply, DECODE_BUDGET,
-    SCOPE_BASE, SCOPE_SUBTREE,
+    decode_within, search, start_tls, unbind, Entry, LdapResult, Message, Reply, StartTlsShape,
+    CONSTRUCTED_BIT, DECODE_BUDGET, RESPONSE_NAME, RESPONSE_VALUE, SCOPE_BASE, SCOPE_SUBTREE,
+    START_TLS_OID,
 };
 use crate::ber::{self, BerError};
 use crate::notes::Notes;
-use busbar_plugin_abi::secure::SecureVec;
+use busbar_plugin_abi::secure::{Overflow, SecureVec};
 
 /// Decode one whole message within a fresh [`DECODE_BUDGET`], as the first message of an operation.
 fn decode(bytes: &[u8]) -> Result<Message, BerError> {
@@ -52,6 +53,18 @@ fn a_simple_bind_carries_version_3_the_dn_and_the_password() {
     .concat();
     let want = tlv(0x30, &[tlv(0x02, &[2]), tlv(0x60, &op)].concat());
     assert_eq!(bind(2, "cn=a,dc=x", "s3cret")[..], want[..]);
+}
+
+#[test]
+fn simple_bind_returns_a_reservation_error() {
+    fn reject_reservation(_: usize) -> Result<SecureVec, Overflow> {
+        Err(Overflow)
+    }
+
+    assert!(matches!(
+        super::simple_bind_with_allocator(1, "", &SecureVec::new(), reject_reservation),
+        Err(Overflow)
+    ));
 }
 
 #[test]
@@ -213,7 +226,7 @@ fn a_search_entry_keeps_its_text_values_and_warns_of_the_rest() {
         got,
         Ok(Message {
             id: 2,
-            reply: Reply::Entry(crate::DirEntry {
+            reply: Reply::Entry(Entry {
                 dn: "uid=alice,dc=x".into(),
                 attrs: want
             })
@@ -227,11 +240,23 @@ fn a_search_entry_keeps_its_text_values_and_warns_of_the_rest() {
         notes.lines()
     );
     assert!(!notes.contains("attribute memberOf"), "{:?}", notes.lines());
+    let Ok(Message {
+        reply: Reply::Entry(entry),
+        ..
+    }) = got
+    else {
+        panic!("a search entry");
+    };
+    assert_eq!(
+        entry.attrs["jpegPhoto"].capacity(),
+        0,
+        "discarded values should leave no reserved slots"
+    );
 }
 
-/// A failed search reads in 1.5.5's words (`LdapError::LdapResult`'s Display).
+/// A failed search decodes the result code and the directory's text.
 #[test]
-fn a_search_done_decodes_and_reads_in_1_5_5s_words() {
+fn a_search_done_decodes_its_result() {
     let m = msg(3, &tlv(0x65, &result(32, b"dc=x", b"no such entry")));
     let Ok(Message {
         id: 3,
@@ -240,12 +265,25 @@ fn a_search_done_decodes_and_reads_in_1_5_5s_words() {
     else {
         panic!("a done");
     };
-    assert_eq!(
-        r.to_string(),
-        "LDAP operation result: rc=32 (noSuchObject), dn: \"dc=x\", text: \"no such entry\""
-    );
-    let reference = msg(3, &tlv(0x73, &tlv(0x04, b"ldap://elsewhere/")));
-    assert_eq!(decode(&reference).map(|m| m.reply), Ok(Reply::Reference));
+    assert_eq!(r.rc, 32);
+    assert_eq!(r.matched, "dc=x");
+    assert_eq!(r.text, "no such entry");
+}
+
+#[test]
+fn a_search_reference_has_one_or_more_nonempty_uri_strings() {
+    let uris = [
+        tlv(0x04, b"ldap://example.org/dc=example"),
+        tlv(0x04, b"https://example.org/directory"),
+    ]
+    .concat();
+    let reference = |content: &[u8]| decode(&msg(3, &tlv(0x73, content))).map(|m| m.reply);
+    assert_eq!(reference(&uris), Ok(Reply::Reference));
+    assert!(matches!(reference(&[]), Err(BerError::Malformed(_))));
+    assert!(matches!(
+        reference(&tlv(0x04, b"")),
+        Err(BerError::Malformed(_))
+    ));
 }
 
 #[test]
@@ -259,7 +297,10 @@ fn an_extended_response_decodes_its_result() {
     );
     assert_eq!(
         decode(&m).map(|m| m.reply),
-        Ok(Reply::Extended(LdapResult::default()))
+        Ok(Reply::Extended {
+            result: LdapResult::default(),
+            valid_start_tls_shape: true,
+        })
     );
 
     let notice = msg(
@@ -274,8 +315,60 @@ fn an_extended_response_decodes_its_result() {
         ),
     );
     assert!(
-        matches!(decode(&notice), Ok(Message { id: 0, reply: Reply::Extended(r) }) if r.rc == 52)
+        matches!(decode(&notice), Ok(Message { id: 0, reply: Reply::Extended { result, .. } }) if result.rc == 52)
     );
+}
+
+#[test]
+fn a_who_am_i_response_has_its_own_extended_response_shape() {
+    // RFC 4532 §2.2 carries the authorization ID as its response value.
+    let body = [result(0, b"", b""), tlv(0x8b, b"u:alice")].concat();
+    let wire = msg(1, &tlv(0x78, &body));
+    assert_eq!(
+        decode(&wire).map(|m| m.reply),
+        Ok(Reply::Extended {
+            result: LdapResult::default(),
+            valid_start_tls_shape: false,
+        })
+    );
+}
+
+#[test]
+fn start_tls_allows_no_response_name_or_a_single_exact_name() {
+    let initial = StartTlsShape::Unnamed;
+    let name = ber::Tlv {
+        tag: RESPONSE_NAME,
+        content: START_TLS_OID.as_bytes(),
+    };
+    let unrelated = ber::Tlv {
+        tag: 0x8c,
+        content: b"example",
+    };
+    assert_eq!(initial.observe(unrelated), initial);
+    let named = initial.observe(name);
+    assert_eq!(named, StartTlsShape::Named);
+    assert_eq!(named.observe(unrelated), named);
+    assert_eq!(named.observe(name), StartTlsShape::Invalid);
+
+    let other_name = ber::Tlv {
+        tag: RESPONSE_NAME,
+        content: b"1.3.6.1.4.1.32473.1",
+    };
+    let constructed_name = ber::Tlv {
+        tag: RESPONSE_NAME | CONSTRUCTED_BIT,
+        content: &[],
+    };
+    let value = ber::Tlv {
+        tag: RESPONSE_VALUE,
+        content: &[],
+    };
+    let constructed_value = ber::Tlv {
+        tag: RESPONSE_VALUE | CONSTRUCTED_BIT,
+        content: &[],
+    };
+    for optional in [other_name, constructed_name, value, constructed_value] {
+        assert_eq!(initial.observe(optional), StartTlsShape::Invalid);
+    }
 }
 
 #[test]
@@ -366,6 +459,7 @@ fn an_overrunning_nested_length_fails_fast() {
 /// The BIND message as the wire carries it: the bytes above are 1.5.5's, so this BIND is held to them.
 fn bind(id: i32, dn: &str, password: &str) -> Vec<u8> {
     super::simple_bind(id, dn, &SecureVec::from(password.as_bytes()))
+        .expect("encodes bind")
         .as_slice()
         .to_vec()
 }
@@ -414,32 +508,15 @@ fn decoded_values_past_the_budget_are_an_error() {
 }
 
 #[test]
-fn a_results_far_end_text_is_escaped_and_capped() {
-    let r = LdapResult {
+fn a_result_display_omits_the_far_end_text() {
+    let result = LdapResult {
         rc: 32,
-        matched: "m".repeat(10_000),
-        text: "forged\nlevel=ERROR injected\r\u{1b}[31m".repeat(50),
+        matched: "cn=example".to_string(),
+        text: "sample directory message".to_string(),
     };
-    let shown = r.to_string();
-    assert!(!shown.contains('\n') && !shown.contains('\r'), "{shown}");
-    assert!(!shown.contains('\u{1b}'), "{shown}");
-    assert!(
-        shown.contains("\\n"),
-        "the newline is shown escaped: {shown}"
-    );
-    let text: String = r
-        .text
-        .chars()
-        .take(128)
-        .flat_map(char::escape_debug)
-        .collect();
-    assert!(
-        shown.ends_with(&format!("text: \"{text}...\"")),
-        "the text is its first 128 characters, escaped: {shown}"
-    );
-    assert!(
-        shown.contains(&format!("dn: \"{}...\"", "m".repeat(128))),
-        "the DN is its first 128 characters: {shown}"
+    assert_eq!(
+        result.to_string(),
+        "LDAP operation result: rc=32 (noSuchObject)"
     );
 }
 
@@ -833,6 +910,7 @@ fn the_search_request_written_in_place_is_the_nested_one_byte_for_byte() {
     let filters = [
         "(objectClass=*)",
         "(sAMAccountName=alice)",
+        "(uid=al**ce)",
         "(&(objectClass=user)(|(uid=a*b*c)(cn~=x))(!(mail=\\2a)))",
     ];
     let attr_sets: [&[&str]; 4] = [&[], &["1.1"], &["memberOf", "cn"], &[long_attr.as_str(); 3]];
@@ -845,8 +923,7 @@ fn the_search_request_written_in_place_is_the_nested_one_byte_for_byte() {
                         let want =
                             super::search_nested(id, base, scope, filter, attrs).expect("encodes");
                         assert_eq!(got, want, "id={id} base={} {filter}", base.len());
-                        let fields: usize = attrs.iter().map(|a| ber::tlv_len(a.len())).sum();
-                        let reserved = 48 + ber::tlv_len(base.len()) + 2 * filter.len() + fields;
+                        let reserved = super::search_capacity(id, base, scope, filter.len(), attrs);
                         assert!(got.len() <= reserved, "the one reservation holds it");
                     }
                 }
@@ -859,12 +936,47 @@ fn the_search_request_written_in_place_is_the_nested_one_byte_for_byte() {
     );
 }
 
+#[test]
+fn the_search_request_reserves_its_output_buffer() {
+    let filter = format!("(cn={})", r"\61".repeat(128));
+    let out = search(1, "", SCOPE_BASE, &filter, &[]).expect("encodes");
+    let reserved = super::search_capacity(1, "", SCOPE_BASE, filter.len(), &[]);
+
+    assert!(
+        out.len() < filter.len(),
+        "escapes shrink in the encoded filter"
+    );
+    assert!(
+        out.capacity() >= reserved,
+        "buffer capacity {} falls short of the {reserved}-byte reservation",
+        out.capacity()
+    );
+}
+
+#[test]
+fn the_search_reservation_covers_expansion_of_substring_items() {
+    let wildcards = 130;
+    let items = 128;
+    let item_text_len = "(a=)".len() + wildcards;
+    // Adjacent wildcards produce one empty ANY between each pair. The substring
+    // item wraps the attribute and the sequence of ANY elements.
+    let parts = ber::tlv_len((wildcards - 1) * ber::tlv_len(0));
+    let item_ber_len = ber::tlv_len(ber::tlv_len(1) + parts);
+    let filter_len = "(&)".len() + items * item_text_len;
+    let filter_ber_len = ber::tlv_len(items * item_ber_len);
+
+    let previous_capacity = 48 + ber::tlv_len(0) + 2 * filter_len;
+    assert!(previous_capacity < filter_ber_len);
+    assert!(super::search_capacity(1, "", SCOPE_BASE, filter_len, &[]) >= filter_ber_len);
+}
+
 /// BIND owns shared SDK custody even when a password crosses the growth threshold.
 #[test]
 fn a_long_bind_message_uses_shared_secure_custody() {
     let password = "p".repeat(4097);
     let message: busbar_plugin_abi::secure::SecureVec =
-        super::simple_bind(17, "cn=long,dc=x", &SecureVec::from(password.as_bytes()));
+        super::simple_bind(17, "cn=long,dc=x", &SecureVec::from(password.as_bytes()))
+            .expect("encodes bind");
     let (outer, rest) = ber::expect(&message, ber::SEQUENCE, "message").expect("message");
     assert!(rest.is_empty());
     let (_, after_id) = ber::expect(outer, ber::INTEGER, "id").expect("id");

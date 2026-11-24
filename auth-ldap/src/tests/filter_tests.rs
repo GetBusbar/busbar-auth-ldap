@@ -51,13 +51,27 @@ fn standard_filter_vectors_encode_as_ldap_ber() {
 }
 
 #[test]
+fn adjacent_wildcards_encode_empty_substring_any() {
+    let vectors: [(&str, &[u8]); 3] = [
+        ("(a=f**)", b"\xa4\x0a\x04\x01a\x30\x05\x80\x01f\x81\x00"),
+        ("(a=**)", b"\xa4\x07\x04\x01a\x30\x02\x81\x00"),
+        (
+            "(a=x**y)",
+            b"\xa4\x0d\x04\x01a\x30\x08\x80\x01x\x81\x00\x82\x01y",
+        ),
+    ];
+    for (filter, bytes) in vectors {
+        assert_eq!(ber(filter), bytes, "{filter}");
+    }
+}
+
+#[test]
 fn malformed_filters_are_refused() {
     for filter in [
         "(&)",
         "(|)",
         "(&(|))",
         "(a=v)garbage",
-        "(a=f**)",
         "(a=v\\2)",
         "(a=v\\0x)",
         "(2.5.04.0=top)",
@@ -150,6 +164,16 @@ fn a_matching_rule_starting_with_dn_is_not_the_dn_flag() {
     crate::ber::tlv(&mut content, 0x81, b"dnMatch");
     crate::ber::tlv(&mut content, 0x83, b"value");
     assert_eq!(no_attr, crate::ber::element(0xa9, &content));
+}
+
+#[test]
+fn a_lone_dn_token_without_an_attribute_names_the_matching_rule() {
+    let encoded = ber("(:dn:=example)");
+    let (content, tail) = crate::ber::expect(&encoded, 0xa9, "matching rule assertion").unwrap();
+    let (rule, content) = crate::ber::expect(content, 0x81, "rule").unwrap();
+    let (value, content) = crate::ber::expect(content, 0x83, "value").unwrap();
+    assert_eq!((rule, value), (&b"dn"[..], &b"example"[..]));
+    assert!(content.is_empty() && tail.is_empty());
 }
 
 #[test]

@@ -14,14 +14,14 @@
 use std::borrow::Cow;
 
 use crate::ber::{self, BerError, Tlv};
+use crate::filter;
 use crate::notes::Notes;
-use crate::{filter, DirEntry};
-use busbar_plugin_abi::secure::SecureVec;
+pub(crate) use crate::Entry;
+use busbar_plugin_abi::secure::{Overflow, SecureVec};
 
 /// The StartTLS extended operation's name (RFC 4511 §4.14.1).
 const START_TLS_OID: &str = "1.3.6.1.4.1.1466.20037";
 
-const BIND_REQUEST: u8 = 0x60;
 const BIND_RESPONSE: u8 = 0x61;
 const UNBIND_REQUEST: u8 = 0x42;
 const SEARCH_REQUEST: u8 = 0x63;
@@ -32,15 +32,14 @@ const EXTENDED_REQUEST: u8 = 0x77;
 const EXTENDED_RESPONSE: u8 = 0x78;
 /// ExtendedRequest's `requestName` [0] (RFC 4511 §4.12).
 const REQUEST_NAME: u8 = 0x80;
-/// BindRequest's simple authentication choice [0] (RFC 4511 §4.2).
-const SIMPLE_AUTHENTICATION: u8 = 0x80;
-
-/// Active Directory's diagnostic data code for a locked account.
-pub(crate) const AD_LOCKOUT_CODE: &str = "775";
+/// ExtendedResponse's `responseName` [10] and `responseValue` [11] (RFC 4511 §4.12).
+const RESPONSE_NAME: u8 = 0x8a;
+const RESPONSE_VALUE: u8 = 0x8b;
+const CONSTRUCTED_BIT: u8 = 0x20;
 
 /// The most values one attribute keeps: one past the group cap, so the module still sees (and
 /// logs) a truncation; the rest are skipped, never turned into strings.
-const MAX_VALUES_KEPT: usize = crate::MAX_GROUP_VALUES + 1;
+pub(crate) const MAX_VALUES_KEPT: usize = crate::MAX_GROUP_VALUES + 1;
 
 /// What one operation's replies may decode into memory (DNs, attribute names, values): 4 MiB. A
 /// 16 MiB message of tiny values would otherwise become millions of strings.
@@ -91,23 +90,33 @@ fn begin_message(out: &mut Vec<u8>, id: i32) -> usize {
 /// password, so it is held like one. Every length is known before a byte is written, so the block is
 /// reserved to exactly the message's size and written once, front to back (a regrowth would leave a
 /// copy of the password behind, unwiped).
-pub(crate) fn simple_bind(id: i32, dn: &str, password: &SecureVec) -> SecureVec {
-    const LDAP_VERSION: i64 = 3;
+///
+/// # Errors
+/// The secure buffer could not reserve enough space for the message.
+pub(crate) fn simple_bind(id: i32, dn: &str, password: &SecureVec) -> Result<SecureVec, Overflow> {
+    simple_bind_with_allocator(id, dn, password, SecureVec::with_capacity)
+}
+
+fn simple_bind_with_allocator(
+    id: i32,
+    dn: &str,
+    password: &SecureVec,
+    allocate: impl FnOnce(usize) -> Result<SecureVec, Overflow>,
+) -> Result<SecureVec, Overflow> {
     let head = |n: usize| ber::tlv_len(n) - n;
-    let bind_public = ber::int_len(LDAP_VERSION) + ber::tlv_len(dn.len()) + head(password.len());
+    let bind_public = ber::int_len(3) + ber::tlv_len(dn.len()) + head(password.len());
     let op_len = bind_public + password.len();
     let content_len = ber::int_len(i64::from(id)) + head(op_len) + op_len;
-    let mut message =
-        SecureVec::with_capacity(ber::tlv_len(content_len)).expect("BIND message allocation");
+    let mut message = allocate(ber::tlv_len(content_len))?;
     let out = &mut message;
     ber::push_header(out, ber::SEQUENCE, content_len);
     ber::int(out, ber::INTEGER, i64::from(id));
-    ber::push_header(out, BIND_REQUEST, op_len);
-    ber::int(out, ber::INTEGER, LDAP_VERSION);
+    ber::push_header(out, 0x60, op_len); // BindRequest
+    ber::int(out, ber::INTEGER, 3);
     ber::tlv(out, ber::OCTET_STRING, dn.as_bytes());
-    ber::push_header(out, SIMPLE_AUTHENTICATION, password.len());
+    ber::push_header(out, 0x80, password.len()); // authentication: simple [0]
     out.extend_from_slice(password.as_slice());
-    message
+    Ok(message)
 }
 
 /// A SEARCH under `base` at `scope` (`SCOPE_*`) for `filter`, asking for `attrs`, written into the
@@ -126,9 +135,7 @@ pub fn search_into(
     attrs: &[&str],
 ) -> Result<(), &'static str> {
     out.clear();
-    // A filter's BER is under twice its text; every other field is its text and a short header.
-    let fields: usize = attrs.iter().map(|a| ber::tlv_len(a.len())).sum();
-    out.reserve(48 + ber::tlv_len(base.len()) + 2 * filter.len() + fields);
+    out.reserve(search_capacity(id, base, scope, filter.len(), attrs));
     let message = begin_message(out, id);
     let op = ber::open(out, SEARCH_REQUEST);
     ber::tlv(out, ber::OCTET_STRING, base.as_bytes());
@@ -149,6 +156,25 @@ pub fn search_into(
     ber::close(out, op);
     ber::close(out, message);
     Ok(())
+}
+
+fn search_capacity(id: i32, base: &str, scope: i64, filter_len: usize, attrs: &[&str]) -> usize {
+    const MAX_HEADER: usize = 2 + std::mem::size_of::<usize>();
+    // A string element costs at most twice its text bytes plus two. Item punctuation and
+    // wildcard bytes pay for those two bytes per string, including empty substring parts.
+    // Each item then needs at most two headers (the filter and substring sequence). For items
+    // under MAX_HEADER text bytes both headers are short; every item has at least four text
+    // bytes. Each logical wrapper has three text bytes for one header.
+    let filter_bound = 4 * filter_len;
+    let fields: usize = attrs.iter().map(|a| ber::tlv_len(a.len())).sum();
+    // Message, search operation and attribute-list headers; ID, scope and four one-byte fields.
+    3 * MAX_HEADER
+        + ber::int_len(i64::from(id))
+        + ber::int_len(scope)
+        + 4 * ber::tlv_len(1)
+        + ber::tlv_len(base.len())
+        + filter_bound
+        + fields
 }
 
 /// [`search_into`] into a buffer of its own (the tests' form).
@@ -264,24 +290,22 @@ impl LdapResult {
         {
             return false;
         }
+        let mut fields = text.split(',').skip(1).map(str::trim);
+        let context =
+            fields.any(|field| field.eq_ignore_ascii_case("comment: AcceptSecurityContext error"));
+        if !context {
+            return false;
+        }
         // Only an entire data field matches, never 7750, x775 or text containing "data 775".
         // Conflicting/duplicate data fields are not a trustworthy diagnostic classification.
-        const DATA_PREFIX: &str = "data ";
-        let (mut context, mut locked) = (false, false);
-        for field in text.split(',').skip(1).map(str::trim) {
-            context |= field.eq_ignore_ascii_case("comment: AcceptSecurityContext error");
-            let Some((_, value)) = field
-                .split_at_checked(DATA_PREFIX.len())
-                .filter(|(prefix, _)| prefix.eq_ignore_ascii_case(DATA_PREFIX))
-            else {
-                continue;
-            };
-            if locked || value != AD_LOCKOUT_CODE {
-                return false;
-            }
-            locked = true;
-        }
-        context && locked
+        let mut data = text.split(',').skip(1).map(str::trim).filter(|field| {
+            field
+                .get(..5)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("data "))
+        });
+        data.next()
+            .is_some_and(|field| field.eq_ignore_ascii_case("data 775"))
+            && data.next().is_none()
     }
 }
 
@@ -309,13 +333,13 @@ pub const fn rc_name(rc: u32) -> &'static str {
         19 => "constraintViolation",
         20 => "attributeOrValueExists",
         21 => "invalidAttributeSyntax",
-        crate::LDAP_NO_SUCH_OBJECT => "noSuchObject",
+        32 => "noSuchObject",
         33 => "aliasProblem",
         34 => "invalidDNSyntax",
         36 => "aliasDereferencingProblem",
         48 => "inappropriateAuthentication",
-        crate::LDAP_INVALID_CREDENTIALS => "invalidCredentials",
-        crate::LDAP_INSUFFICIENT_ACCESS => "insufficientAccessRights",
+        49 => "invalidCredentials",
+        50 => "insufficientAccessRights",
         51 => "busy",
         52 => "unavailable",
         53 => "unwillingToPerform",
@@ -334,10 +358,10 @@ pub const fn rc_name(rc: u32) -> &'static str {
     }
 }
 
-/// The most characters of the directory's own text (a matched DN, a diagnostic) a result shows.
+/// The most characters of a directory-supplied field name shown in a note.
 const SHOWN_TEXT: usize = 128;
 
-/// The directory's text `t` as a result shows it: its first [`SHOWN_TEXT`] characters (then `...`),
+/// The directory's text `t` as a note shows it: its first [`SHOWN_TEXT`] characters (then `...`),
 /// escaped (`\n`, `\u{1b}`, ...) so no newline or control character reaches a log line raw.
 pub(crate) fn shown(t: &str) -> Shown<'_> {
     Shown(t)
@@ -363,16 +387,13 @@ impl std::fmt::Display for Shown<'_> {
 }
 
 impl std::fmt::Display for LdapResult {
-    /// The words for an operation that did not succeed (as `LdapError::LdapResult` words it), the
-    /// directory's matched DN and diagnostic escaped and capped ([`shown`]): they are far-end text.
+    /// An operation failure as reported to the host: its code and the static name for that code.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "LDAP operation result: rc={} ({}), dn: \"{}\", text: \"{}\"",
+            "LDAP operation result: rc={} ({})",
             self.rc,
-            rc_name(self.rc),
-            shown(&self.matched),
-            shown(&self.text)
+            rc_name(self.rc)
         )
     }
 }
@@ -384,14 +405,16 @@ pub enum Reply {
     /// A BindResponse.
     Bind(LdapResult),
     /// A SearchResultEntry.
-    Entry(DirEntry),
+    Entry(Entry),
     /// A SearchResultReference (a referral the module does not follow).
     Reference,
     /// A SearchResultDone.
     Done(LdapResult),
-    /// An ExtendedResponse: its result (StartTLS and a Notice of Disconnection are judged on it
-    /// alone; the responseName is not read).
-    Extended(LdapResult),
+    /// An ExtendedResponse with its result and whether its optional fields are valid for StartTLS.
+    Extended {
+        result: LdapResult,
+        valid_start_tls_shape: bool,
+    },
     /// Any other protocol op.
     Other,
 }
@@ -413,48 +436,110 @@ fn text(bytes: &[u8], what: &'static str) -> Result<String, BerError> {
 }
 
 fn lossy_text(bytes: &[u8], budget: &mut usize) -> Result<String, BerError> {
-    let first_invalid = match std::str::from_utf8(bytes) {
-        Ok(valid) => {
-            charge(budget, valid.len())?;
-            return Ok(crate::owned(valid));
+    let mut remaining = bytes;
+    let mut len = 0;
+    loop {
+        match std::str::from_utf8(remaining) {
+            Ok(valid) => {
+                len += valid.len();
+                break;
+            }
+            Err(error) => {
+                len += error.valid_up_to() + '\u{fffd}'.len_utf8();
+                match error.error_len() {
+                    Some(n) => remaining = &remaining[error.valid_up_to() + n..],
+                    None => break,
+                }
+            }
         }
-        Err(error) => error.valid_up_to(),
-    };
-    // Count the replacement characters before allocating the repaired text.
-    let len = first_invalid
-        + bytes[first_invalid..]
-            .utf8_chunks()
-            .map(|chunk| {
-                let replacement_len = if chunk.invalid().is_empty() {
-                    0
-                } else {
-                    '\u{fffd}'.len_utf8()
-                };
-                chunk.valid().len() + replacement_len
-            })
-            .sum::<usize>();
+    }
     charge(budget, len)?;
+    // Text that is UTF-8 already is copied once; repaired text is the one String the repair made.
     Ok(match String::from_utf8_lossy(bytes) {
         Cow::Borrowed(valid) => crate::owned(valid),
         Cow::Owned(repaired) => repaired,
     })
 }
 
-/// An LDAPResult's three leading components; what follows them (a referral, an
-/// ExtendedResponse's name) is not read.
-fn ldap_result(content: &[u8], budget: &mut usize) -> Result<LdapResult, BerError> {
+/// An LDAPResult's three leading components and the remaining optional fields.
+fn ldap_result<'a>(
+    content: &'a [u8],
+    budget: &mut usize,
+) -> Result<(LdapResult, &'a [u8]), BerError> {
     let (code, rest) = ber::expect(content, ber::ENUMERATED, "a result without its code")?;
     let rc = u32::try_from(ber::int_value(code)?)
         .map_err(|_| BerError::Malformed("a result code out of range"))?;
     let (matched, rest) = ber::expect(rest, ber::OCTET_STRING, "a result without its matched DN")?;
-    let (diag, _) = ber::expect(rest, ber::OCTET_STRING, "a result without its diagnostic")?;
+    let (diag, rest) = ber::expect(rest, ber::OCTET_STRING, "a result without its diagnostic")?;
     let matched = lossy_text(matched, budget)?;
     let diag = lossy_text(diag, budget)?;
-    Ok(LdapResult {
-        rc,
-        matched,
-        text: diag,
+    Ok((
+        LdapResult {
+            rc,
+            matched,
+            text: diag,
+        },
+        rest,
+    ))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StartTlsShape {
+    Unnamed,
+    Named,
+    Invalid,
+}
+
+impl StartTlsShape {
+    fn observe(self, field: Tlv<'_>) -> Self {
+        match field.tag & !CONSTRUCTED_BIT {
+            RESPONSE_NAME
+                if self == Self::Unnamed
+                    && field.tag == RESPONSE_NAME
+                    && field.content == START_TLS_OID.as_bytes() =>
+            {
+                Self::Named
+            }
+            RESPONSE_NAME | RESPONSE_VALUE => Self::Invalid,
+            _ => self,
+        }
+    }
+}
+
+fn extended_response(content: &[u8], budget: &mut usize) -> Result<Reply, BerError> {
+    let (result, mut rest) = ldap_result(content, budget)?;
+    let mut shape = StartTlsShape::Unnamed;
+    while !rest.is_empty() {
+        let (field, remaining) = ber::read(rest)?;
+        shape = shape.observe(field);
+        rest = remaining;
+    }
+    Ok(Reply::Extended {
+        result,
+        valid_start_tls_shape: shape != StartTlsShape::Invalid,
     })
+}
+
+/// Check the referral's URI list without retaining it. RFC 4511 §4.5.3 allows URI schemes
+/// other than LDAP, and this client ignores every continuation reference.
+fn search_reference(mut content: &[u8]) -> Result<Reply, BerError> {
+    if content.is_empty() {
+        return Err(BerError::Malformed("a search reference without URIs"));
+    }
+    while !content.is_empty() {
+        let (uri, rest) = ber::expect(
+            content,
+            ber::OCTET_STRING,
+            "a search reference URI that is not an OCTET STRING",
+        )?;
+        if uri.is_empty() || std::str::from_utf8(uri).is_err() {
+            return Err(BerError::Malformed(
+                "an empty or non-UTF-8 search reference URI",
+            ));
+        }
+        content = rest;
+    }
+    Ok(Reply::Reference)
 }
 
 /// An entry, decoded within `budget` ([`DECODE_BUDGET`]): every string it keeps is charged as it
@@ -468,14 +553,14 @@ fn entry(
     warned: &mut u32,
     notes: &mut Notes,
     wanted: &dyn Fn(&str) -> bool,
-) -> Result<DirEntry, BerError> {
+) -> Result<Entry, BerError> {
     let (dn, rest) = ber::expect(content, ber::OCTET_STRING, "an entry without its DN")?;
     charge(budget, dn.len())?;
     let dn = text(dn, "an entry DN that is not UTF-8")?;
     let (mut list, _) = ber::expect(rest, ber::SEQUENCE, "an entry without its attributes")?;
-    let mut found = DirEntry {
+    let mut found = Entry {
         dn,
-        ..DirEntry::default()
+        ..Entry::default()
     };
     while !list.is_empty() {
         let (Tlv { tag, content }, next) = ber::read(list)?;
@@ -507,10 +592,14 @@ fn entry(
         // How many values the attribute keeps (or, unwanted, would keep): the cap counts them.
         let mut held = values.as_ref().map_or(0, |v| v.len());
         if let Some(values) = values.as_mut() {
-            // Sized once for the values it can keep (the elements were validated whole already):
-            // no regrowth while a 4096-value group list decodes.
             let room = MAX_VALUES_KEPT.saturating_sub(held);
-            values.reserve(count_elements(vals, room));
+            let retained = count_retained_values(vals, room, *budget);
+            if values.capacity() == 0 {
+                values.reserve_exact(retained);
+            } else {
+                // Repeated attribute descriptions grow the same vector amortized.
+                values.reserve(retained);
+            }
         }
         let mut dropped = 0_usize;
         let mut skipped = 0_usize;
@@ -557,17 +646,28 @@ fn entry(
     Ok(found)
 }
 
-/// How many elements `content` holds, up to the requested reservation limit.
-fn count_elements(mut content: &[u8], limit: usize) -> usize {
-    let mut n = 0;
-    while n < limit && !content.is_empty() {
-        let Ok((_, rest)) = ber::read(content) else {
+/// Count values that fit the remaining attribute slots and decoding budget.
+/// The decoding walk reports errors and warnings using the operation's actual budget.
+fn count_retained_values(mut content: &[u8], room: usize, mut budget: usize) -> usize {
+    let mut retained = 0;
+    while retained < room && !content.is_empty() {
+        let Ok((value, rest)) = ber::expect(
+            content,
+            ber::OCTET_STRING,
+            "a value that is not an OCTET STRING",
+        ) else {
             break;
         };
-        n += 1;
         content = rest;
+        let Ok(value) = std::str::from_utf8(value) else {
+            continue;
+        };
+        if charge(&mut budget, value.len()).is_err() {
+            break;
+        }
+        retained += 1;
     }
-    n
+    retained
 }
 
 /// Decode one whole message (exactly the bytes [`ber::frame`] measured), charging what it decodes
@@ -601,11 +701,11 @@ pub fn decode_filtered(
 
     let (op, _) = ber::read(rest)?;
     let reply = match op.tag {
-        BIND_RESPONSE => Reply::Bind(ldap_result(op.content, budget)?),
+        BIND_RESPONSE => Reply::Bind(ldap_result(op.content, budget)?.0),
         SEARCH_RESULT_ENTRY => Reply::Entry(entry(op.content, budget, warned, notes, wanted)?),
-        SEARCH_RESULT_REFERENCE => Reply::Reference,
-        SEARCH_RESULT_DONE => Reply::Done(ldap_result(op.content, budget)?),
-        EXTENDED_RESPONSE => Reply::Extended(ldap_result(op.content, budget)?),
+        SEARCH_RESULT_REFERENCE => search_reference(op.content)?,
+        SEARCH_RESULT_DONE => Reply::Done(ldap_result(op.content, budget)?.0),
+        EXTENDED_RESPONSE => extended_response(op.content, budget)?,
         _ => Reply::Other,
     };
     Ok(Message { id, reply })

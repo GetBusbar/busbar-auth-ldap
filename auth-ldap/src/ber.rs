@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (C) 2026 Busbar Inc and contributors
 
-//! BER, the subset LDAP speaks (RFC 4511 §5.1: definite lengths, one-byte tags), as pure functions
-//! over bytes. No I/O: the LDAP codec ([`crate::codec`]) builds and reads its messages with these.
+//! Pure byte helpers for LDAP's BER encoding. RFC 4511 §5.1 requires definite lengths.
+//! This reader supports one-octet tags and at most eight length octets in the long form.
+//! The LDAP codec ([`crate::codec`]) builds and reads its messages with these helpers.
 //!
 //! Reading is fail-closed:
 //!
@@ -167,14 +168,17 @@ pub fn close(out: &mut Vec<u8>, at: usize) {
     out.splice(at..=at, head[..=used].iter().copied());
 }
 
+fn redundant_sign_octet(first: u8, second: u8) -> bool {
+    (first == 0x00 && second & 0x80 == 0) || (first == 0xff && second & 0x80 != 0)
+}
+
 /// An integer's big-endian octets and where its minimal two's complement begins in them.
 fn int_octets(v: i64) -> ([u8; 8], usize) {
     let bytes = v.to_be_bytes();
     let mut start = 0;
     while start < bytes.len() - 1 {
         let (b, next) = (bytes[start], bytes[start + 1]);
-        let redundant = (b == 0x00 && next & 0x80 == 0) || (b == 0xff && next & 0x80 != 0);
-        if !redundant {
+        if !redundant_sign_octet(b, next) {
             break;
         }
         start += 1;
@@ -341,13 +345,18 @@ pub(crate) fn validate_elements(mut input: &[u8]) -> Result<(), BerError> {
 /// An INTEGER-shaped content as an `i64`.
 ///
 /// # Errors
-/// Empty, or more than eight octets: malformed.
+/// Empty, more than eight octets, or a redundant sign octet.
 pub fn int_value(content: &[u8]) -> Result<i64, BerError> {
     if content.is_empty() {
         return Err(BerError::Malformed("an empty integer"));
     }
     if content.len() > 8 {
         return Err(BerError::Malformed("an integer of more than eight octets"));
+    }
+    if content.len() > 1 && redundant_sign_octet(content[0], content[1]) {
+        return Err(BerError::Malformed(
+            "an integer with a redundant sign octet",
+        ));
     }
     let negative = content[0] & 0x80 != 0;
     let mut v: i64 = if negative { -1 } else { 0 };

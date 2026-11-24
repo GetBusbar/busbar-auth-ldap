@@ -56,6 +56,22 @@ fn integers_take_their_minimal_twos_complement() {
 }
 
 #[test]
+fn integers_reject_redundant_sign_octets() {
+    let cases: [&[u8]; 4] = [
+        &[0x00, 0x7f],
+        &[0x00, 0x00, 0x80],
+        &[0xff, 0x80],
+        &[0xff, 0xff, 0x7f],
+    ];
+    for content in cases {
+        assert!(
+            matches!(int_value(content), Err(BerError::Malformed(_))),
+            "{content:02x?}"
+        );
+    }
+}
+
+#[test]
 fn a_whole_element_reads_back_with_what_follows_it() {
     let mut bytes = element(OCTET_STRING, b"abc");
     bytes.extend_from_slice(&[0x05, 0x00]);

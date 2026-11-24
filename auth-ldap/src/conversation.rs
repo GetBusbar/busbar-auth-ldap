@@ -106,7 +106,8 @@ impl Url<'_> {
 /// query are ignored). A URL that names no host is refused.
 ///
 /// # Errors
-/// Another scheme, no host, or a bad port.
+/// Another scheme, no host, whitespace or a control character in the host, an invalid
+/// bracketed IPv6 literal, or a bad port.
 pub(crate) fn read_url(url: &str, start_tls: bool) -> Result<Url<'_>, &'static str> {
     let url = url.trim();
     let (scheme, rest) = url
@@ -121,32 +122,39 @@ pub(crate) fn read_url(url: &str, start_tls: bool) -> Result<Url<'_>, &'static s
     };
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
     let hostport = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
-    let (host, port) = if let Some(v6) = hostport.strip_prefix('[') {
-        let (h, after) = v6
-            .split_once(']')
-            .ok_or("url parse error: invalid IPv6 address")?;
-        if !after.is_empty() && !after.starts_with(':') {
-            return Err("url parse error: invalid port number");
-        }
-        (h, after.strip_prefix(':'))
+    let bracketed = hostport.starts_with('[');
+    let (host, after) = if let Some(v6) = hostport.strip_prefix('[') {
+        v6.split_once(']')
+            .ok_or("url parse error: invalid IPv6 address")?
     } else {
-        match hostport.split_once(':') {
-            Some((h, p)) => (h, Some(p)),
-            None => (hostport, None),
-        }
+        hostport.split_at(hostport.find(':').unwrap_or(hostport.len()))
     };
+    if host.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("url parse error: whitespace or control character in host");
+    }
+    if bracketed {
+        // Leave the scope's spelling intact for the host's connector.
+        let address = match host.split_once('%') {
+            Some((_, "")) => return Err("url parse error: invalid IPv6 address"),
+            Some((address, _)) => address,
+            None => host,
+        };
+        if address.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err("url parse error: invalid IPv6 address");
+        }
+    }
     if host.is_empty() {
         return Err("the URL names no host");
     }
-    let port = match port {
-        None | Some("") => default_port,
+    let port = match after {
+        "" | ":" => default_port,
         // Port 0 names no listener: no directory can answer on it.
-        Some(p) if p.bytes().all(|b| b.is_ascii_digit()) => p
-            .parse::<u16>()
-            .ok()
+        _ => after
+            .strip_prefix(':')
+            .filter(|p| p.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|p| p.parse::<u16>().ok())
             .filter(|port| *port != 0)
             .ok_or("url parse error: invalid port number")?,
-        Some(_) => return Err("url parse error: invalid port number"),
     };
     let security = match (implicit, start_tls) {
         (true, _) => Security::Implicit,
@@ -251,8 +259,10 @@ pub(crate) struct Over<S: Stream> {
     next_id: i32,
     bound: Bound,
     notes: Notes,
-    /// A step of the stream failed: the connection is never handed back.
+    /// A step of the stream failed or its replies are out of step.
     broken: bool,
+    /// The far end closed. Complete replies already buffered can still be read.
+    eof: bool,
 }
 
 impl<S: Stream> Over<S> {
@@ -269,12 +279,13 @@ impl<S: Stream> Over<S> {
             bound,
             notes: Notes::default(),
             broken: false,
+            eof: false,
         }
     }
 
-    /// The connection ended bound as the service account, healthy: it may be handed back (CLOSE reusable).
+    /// Whether CLOSE may hand back a healthy service-bound connection with no buffered input.
     pub(crate) fn reusable(&self) -> bool {
-        !self.broken && self.bound == Bound::Service
+        !self.broken && !self.eof && self.bound == Bound::Service && self.inbound.is_empty()
     }
 
     /// The lines the login produced, taken.
@@ -303,12 +314,13 @@ impl<S: Stream> Over<S> {
             .inspect_err(|_| self.broken = true)
     }
 
-    /// Reads what arrives into the inbound buffer; a failure breaks the connection.
-    async fn pull(&mut self) -> Result<bool, Io> {
+    /// Reads what arrives into the inbound buffer; failure or EOF makes it ineligible for reuse.
+    async fn pull(&mut self, max: u32) -> Result<(), Io> {
         self.stream
-            .read(&mut self.inbound, READ_CHUNK)
+            .read(&mut self.inbound, max)
             .await
             .inspect_err(|_| self.broken = true)
+            .map(|eof| self.eof = eof)
     }
 
     /// A reply of the wrong kind: the stream is out of step, so the connection is never handed back.
@@ -317,6 +329,20 @@ impl<S: Stream> Over<S> {
         Err(Io::Failed(error_text(&format_args!(
             "malformed reply: {what}"
         ))))
+    }
+
+    fn check_start_tls_reply(&mut self, reply: Reply) -> Result<(), Io> {
+        match reply {
+            Reply::Extended { result, .. } if result.rc != 0 => {
+                Err(Io::Failed(error_text(&result)))
+            }
+            Reply::Extended {
+                valid_start_tls_shape: true,
+                ..
+            } => Ok(()),
+            Reply::Extended { .. } => self.malformed("invalid StartTLS response fields"),
+            _ => self.malformed("not an extended response"),
+        }
     }
 
     fn next_id(&mut self) -> i32 {
@@ -351,20 +377,25 @@ impl<S: Stream> Over<S> {
                 }
                 Ok(None) => {}
             }
-            let before = self.inbound.len();
-            let eof = self.pull().await?;
-            let got = self.inbound.len().saturating_sub(before);
-            if eof && got == 0 {
+            if self.eof {
                 return Err(Io::Failed("the directory closed the connection".into()));
             }
-            op.read_bytes = op.read_bytes.saturating_add(got);
-            if op.read_bytes > OP_BYTES_CAP {
-                return Err(Io::Failed(error_text(&format_args!(
-                    "the directory sent more than {} MiB for one operation",
-                    OP_BYTES_CAP / (1024 * 1024)
-                ))));
+            let remaining = OP_BYTES_CAP - op.read_bytes;
+            if remaining == 0 {
+                break;
             }
+            let before = self.inbound.len();
+            self.pull(READ_CHUNK.min(remaining as u32)).await?;
+            let got = self.inbound.len().saturating_sub(before);
+            if got > remaining {
+                break;
+            }
+            op.read_bytes += got;
         }
+        Err(Io::Failed(error_text(&format_args!(
+            "the directory sent more than {} MiB for one operation",
+            OP_BYTES_CAP / (1024 * 1024)
+        ))))
     }
 
     /// The next message for the operation in progress: an unsolicited notice (id 0) ends it, a message for
@@ -386,20 +417,20 @@ impl<S: Stream> Over<S> {
         wanted: &(dyn Fn(&str) -> bool + Sync),
     ) -> Result<Reply, Io> {
         loop {
-            let m = self.receive_wanted(op, wanted).await?;
-            op.received += 1;
-            if op.received > MAX_MESSAGES {
+            if op.received >= MAX_MESSAGES {
                 return Err(Io::Failed(error_text(&format_args!(
                     "the directory sent more than {MAX_MESSAGES} messages for one operation"
                 ))));
             }
+            let m = self.receive_wanted(op, wanted).await?;
+            op.received += 1;
             if m.id == op.id {
                 return Ok(m.reply);
             }
             if m.id == 0 {
                 return Err(Io::Failed(match m.reply {
-                    Reply::Extended(r) => {
-                        error_text(&format_args!("the directory ended the session: {r}"))
+                    Reply::Extended { result, .. } => {
+                        error_text(&format_args!("the directory ended the session: {result}"))
                     }
                     _ => "the directory ended the session: an unsolicited notification".into(),
                 }));
@@ -432,16 +463,12 @@ impl<S: Stream> LdapBackend for Over<S> {
         let mut op = Op::new(id);
         codec::start_tls_into(&mut self.request, id);
         self.put_request().await?;
-        match self.reply(&mut op, &any_attribute).await? {
-            Reply::Extended(r) if r.rc == 0 => {
-                if !self.inbound.is_empty() {
-                    return Err(Io::Failed(
-                        "the directory sent data after the StartTLS response, before TLS".into(),
-                    ));
-                }
-            }
-            Reply::Extended(r) => return Err(Io::Failed(error_text(&r))),
-            _ => return self.malformed("not an extended response"),
+        let reply = self.reply(&mut op, &any_attribute).await?;
+        self.check_start_tls_reply(reply)?;
+        if !self.inbound.is_empty() {
+            return Err(Io::Failed(
+                "the directory sent data after the StartTLS response, before TLS".into(),
+            ));
         }
         self.stream
             .secure()
@@ -457,7 +484,8 @@ impl<S: Stream> LdapBackend for Over<S> {
         self.bound = Bound::Unknown;
         let id = self.next_id();
         let mut op = Op::new(id);
-        let message = codec::simple_bind(id, dn, password);
+        let message = codec::simple_bind(id, dn, password)
+            .map_err(|_| Io::Failed("could not allocate the BIND message".into()))?;
         self.put(message.as_slice()).await?;
         drop(message);
         match self.reply(&mut op, &any_attribute).await? {
@@ -547,9 +575,23 @@ impl<S: Stream> LdapBackend for Over<S> {
         // Search-then-bind: re-bind as the service account so the connection goes back to the pool in the
         // state the plugin records (IF §6.1 rule (d)); a failed re-bind closes it instead.
         if let Some((dn, password)) = service {
-            if matches!(self.simple_bind(dn, password).await, Ok(0)) {
-                self.serving();
-                return Ok(());
+            match self.simple_bind(dn, password).await {
+                Ok(0) => {
+                    self.serving();
+                    return Ok(());
+                }
+                Ok(rc) | Err(Io::Refused(rc)) => self.notes.debug(
+                    "service-rebind-failed",
+                    format_args!("rc={rc} ({})", codec::rc_name(rc)),
+                ),
+                Err(Io::Need(error)) => self.notes.debug(
+                    "service-rebind-failed",
+                    format_args!("host step failed: {error:?}"),
+                ),
+                Err(Io::Failed(_)) => self.notes.debug(
+                    "service-rebind-failed",
+                    format_args!("directory operation failed"),
+                ),
             }
         }
         // Direct bind (or a failed re-bind): the session stays bound as a user, so it is never handed back.

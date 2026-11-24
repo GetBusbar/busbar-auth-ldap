@@ -11,7 +11,9 @@ use std::collections::VecDeque;
 
 use futures::executor::block_on;
 
-use super::{Bound, Endpoint, Over, Security, Stream};
+use super::{
+    any_attribute, Bound, Endpoint, Op, Over, Security, Stream, MAX_MESSAGES, OP_BYTES_CAP,
+};
 use crate::notes::Notes;
 use crate::{ber, codec, Io, LdapBackend, LdapConfig, LdapModule, Login, SearchScope};
 use busbar_plugin_abi::secure::SecureVec;
@@ -22,10 +24,14 @@ use busbar_plugin_abi::secure::SecureVec;
 struct Directory {
     replies: VecDeque<Vec<u8>>,
     written: Vec<u8>,
+    written_at_first_read: Option<usize>,
     secured: u32,
     chunk: Option<usize>,
+    read_max: Vec<u32>,
     secure_error: Option<Io>,
     write_error: Option<Io>,
+    eof_with_last_reply: bool,
+    read_error: Option<Io>,
 }
 
 impl Directory {
@@ -47,8 +53,10 @@ impl Stream for Directory {
     }
 
     async fn read(&mut self, buf: &mut SecureVec, max: u32) -> Result<bool, Io> {
+        self.written_at_first_read.get_or_insert(self.written.len());
+        self.read_max.push(max);
         let Some(mut next) = self.replies.pop_front() else {
-            return Ok(true);
+            return self.read_error.take().map_or(Ok(true), Err);
         };
         let n = next
             .len()
@@ -59,7 +67,7 @@ impl Stream for Directory {
             next.drain(..n);
             self.replies.push_front(next);
         }
-        Ok(false)
+        Ok(self.eof_with_last_reply && self.replies.is_empty())
     }
 
     async fn secure(&mut self) -> Result<(), Io> {
@@ -117,6 +125,7 @@ const ALICE: &str = "uid=alice,ou=people,dc=corp,dc=example";
 /// The BIND message as the wire carries it.
 fn bind(id: i32, dn: &str, password: &str) -> Vec<u8> {
     codec::simple_bind(id, dn, &SecureVec::from(password.as_bytes()))
+        .expect("encodes bind")
         .as_slice()
         .to_vec()
 }
@@ -310,6 +319,33 @@ fn ldaps_is_the_hosts_and_the_stream_is_never_asked_to_secure() {
 }
 
 #[test]
+fn a_start_tls_success_requires_valid_response_fields() {
+    let mut over = Over::new(
+        Directory::default(),
+        Security::StartTls,
+        false,
+        Bound::Unknown,
+    );
+    assert_eq!(
+        over.check_start_tls_reply(codec::Reply::Extended {
+            result: codec::LdapResult::default(),
+            valid_start_tls_shape: true,
+        }),
+        Ok(())
+    );
+    assert_eq!(
+        over.check_start_tls_reply(codec::Reply::Extended {
+            result: codec::LdapResult::default(),
+            valid_start_tls_shape: false,
+        }),
+        Err(Io::Failed(
+            "malformed reply: invalid StartTLS response fields".into()
+        ))
+    );
+    assert!(over.broken);
+}
+
+#[test]
 fn start_tls_sends_the_extended_request_then_secures() {
     let m = module(
         "ldap://ad.corp.example",
@@ -319,8 +355,14 @@ fn start_tls_sends_the_extended_request_then_secures() {
     let run = login(&m, dir, "pw");
     assert!(matches!(run.login, Login::Identity(_)), "{:?}", run.login);
     assert_eq!(run.dir.secured, 1);
+    let start_tls = codec::start_tls(1);
+    assert_eq!(
+        run.dir.written_at_first_read,
+        Some(start_tls.len()),
+        "the full StartTLS request was written before reading its response"
+    );
     let want = [
-        codec::start_tls(1),
+        start_tls,
         bind(2, ALICE, "pw"),
         codec::search(
             3,
@@ -423,6 +465,10 @@ fn a_refused_host_step_surfaces_as_the_step() {
     let run = login(&m, dir, "pw");
     assert_eq!(run.login, Login::Need(NeedErr::Denied));
     assert!(!run.reusable);
+    assert!(run.notes.lines().iter().any(|note| {
+        note.level == busbar_plugin_abi::host::level::WARN
+            && note.text == "ldap host-step-failed: bind: Denied"
+    }));
 }
 
 #[test]
@@ -510,6 +556,15 @@ fn a_pooled_connection_bound_as_the_service_skips_the_service_bind() {
     assert!(run.reusable);
 }
 
+#[test]
+fn a_service_connection_with_buffered_input_is_never_reusable() {
+    let mut over = Over::new(Directory::default(), Security::Plain, false, Bound::Service);
+    assert!(over.reusable());
+
+    over.inbound.extend_from_slice(b"pending");
+    assert!(!over.reusable());
+}
+
 /// IF §6.1 (d): a connection left bound as a user is never handed back, and a failed re-bind as the service
 /// account closes it instead.
 #[test]
@@ -528,6 +583,38 @@ fn a_connection_left_bound_as_a_user_is_never_reusable() {
     assert!(matches!(run.login, Login::Identity(_)), "{:?}", run.login);
     assert!(!run.reusable);
     assert_eq!(run.bound, Bound::Unknown);
+    assert!(run.dir.written.ends_with(&codec::unbind(6)));
+    assert!(
+        run.notes.lines().iter().any(|note| {
+            note.level == busbar_plugin_abi::host::level::DEBUG
+                && note.text.contains("service-rebind-failed")
+                && note.text.contains("rc=49 (invalidCredentials)")
+        }),
+        "{:?}",
+        run.notes.lines()
+    );
+}
+
+#[test]
+fn a_host_failure_during_service_rebind_keeps_the_login() {
+    use busbar_plugin_abi::need::need::NeedErr;
+
+    let module = search_module("ldaps://directory.example");
+    let mut directory = Directory::new(vec![
+        entry(1, ALICE, "dn", &[]),
+        done(1, 0),
+        bind_response(2, 0),
+        done(3, 0),
+    ]);
+    directory.read_error = Some(Io::Need(NeedErr::Timeout));
+    let run = login_bound(&module, directory, "pw", Bound::Service);
+    assert!(matches!(run.login, Login::Identity(_)));
+    assert!(!run.reusable);
+    assert!(run.dir.written.ends_with(&codec::unbind(5)));
+    assert!(run.notes.lines().iter().any(|note| {
+        note.level == busbar_plugin_abi::host::level::DEBUG
+            && note.text == "ldap service-rebind-failed: host step failed: Timeout"
+    }));
 }
 
 /// IF §6.1 (d): a connection is handed back only in step. An operation cut off before its answer (a flood of
@@ -552,6 +639,40 @@ fn a_connection_cut_off_mid_operation_is_never_reusable() {
     );
     assert!(matches!(run.login, Login::Outage(_)), "{:?}", run.login);
     assert!(!run.reusable, "the directory ended the session");
+}
+
+#[test]
+fn a_final_reply_with_eof_completes_the_search_and_retires_the_connection() {
+    let response = [entry(1, ALICE, "dn", &[]), done(1, 0)].concat();
+    let mut stream = Directory::new(vec![response]);
+    stream.eof_with_last_reply = true;
+    let mut over = Over::new(stream, Security::Plain, false, Bound::Service);
+    assert!(over.reusable());
+
+    let entries = block_on(over.search("dc=example", SearchScope::Base, "(uid=alice)", &[]))
+        .expect("complete search reply");
+
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].dn, ALICE);
+    assert_eq!(over.stream.read_max.len(), 1);
+    assert_eq!(over.bound, Bound::Service);
+    assert!(!over.reusable(), "EOF retires a service-bound connection");
+}
+
+#[test]
+fn an_incomplete_final_reply_reports_eof_after_one_read() {
+    let mut response = done(1, 0);
+    response.truncate(response.len() - 1);
+    let mut stream = Directory::new(vec![response]);
+    stream.eof_with_last_reply = true;
+    let mut over = Over::new(stream, Security::Plain, false, Bound::Service);
+
+    let result = block_on(over.search("dc=example", SearchScope::Base, "(uid=alice)", &[]));
+    assert!(
+        matches!(result, Err(Io::Failed(text)) if text == "the directory closed the connection")
+    );
+    assert_eq!(over.stream.read_max.len(), 1);
+    assert!(!over.reusable());
 }
 
 /// A search keeps at most two entries (the module needs only whether a second exists); the rest are read and
@@ -585,10 +706,9 @@ fn a_search_keeps_at_most_two_entries() {
     });
 
     let m = search_module("ldap://127.0.0.1");
-    assert_eq!(
-        login(&m, Directory::new(many(5)), "pw").login,
-        Login::BadCredential
-    );
+    let run = login(&m, Directory::new(many(5)), "pw");
+    assert_eq!(run.login, Login::BadCredential);
+    assert!(run.notes.contains("matched at least 2 entries"));
 }
 
 /// A SearchResultReference (RFC 4511 §4.5.3) is a referral the module does not chase: it is skipped, never read
@@ -762,6 +882,64 @@ fn a_bracketed_ipv6_host_followed_by_junk_is_refused() {
 }
 
 #[test]
+fn a_bracketed_host_must_be_an_ipv6_literal() {
+    assert!(Endpoint::parse("ldaps://[2001:db8::7]:3269", false).is_ok());
+    for host in ["fe80::1%3", "fe80::1%eth0", "fe80::1%25eth0"] {
+        let target = format!("[{host}]:3269");
+        let endpoint = Endpoint::parse(&format!("ldaps://{target}"), false).unwrap();
+        assert_eq!(endpoint.target, target);
+    }
+    assert_eq!(
+        Endpoint::parse("ldaps://[directory.example]:3269", false),
+        Err("url parse error: invalid IPv6 address".to_string())
+    );
+}
+
+#[test]
+fn a_host_cannot_contain_whitespace_or_control_characters() {
+    for url in [
+        "ldaps:// directory.example:636",
+        "ldaps://directory .example",
+        "ldaps://directory.example\u{a0}/",
+        "ldaps://directory\t.example",
+        "ldaps://directory\u{7f}.example",
+        "ldaps://[fe80::1%local scope]:636",
+    ] {
+        assert_eq!(
+            super::read_url(url, false),
+            Err("url parse error: whitespace or control character in host")
+        );
+    }
+}
+
+#[test]
+fn a_directory_read_stops_at_the_message_budget() {
+    let stream = Directory::new(vec![done(1, 0), done(1, 0)]);
+    let mut over = Over::new(stream, Security::Plain, false, Bound::Service);
+    let mut op = Op::new(1);
+    op.received = MAX_MESSAGES - 1;
+
+    let last = block_on(over.reply(&mut op, &any_attribute));
+    assert!(matches!(last, Ok(codec::Reply::Done(result)) if result.rc == 0));
+    assert_eq!(op.received, MAX_MESSAGES);
+    assert_eq!(over.stream.replies.len(), 1);
+
+    let refused = block_on(over.reply(&mut op, &any_attribute));
+    assert_eq!(
+        over.stream.replies.len(),
+        1,
+        "the next read was left pending"
+    );
+    assert_eq!(op.received, MAX_MESSAGES);
+    assert_eq!(
+        refused.unwrap_err(),
+        Io::Failed(format!(
+            "the directory sent more than {MAX_MESSAGES} messages for one operation"
+        ))
+    );
+}
+
+#[test]
 fn an_operation_that_never_ends_its_messages_is_cut_off() {
     let flood = |entries: bool| -> Vec<Vec<u8>> {
         let mut r = vec![bind_response(1, 0)];
@@ -795,6 +973,29 @@ fn an_operation_that_never_ends_its_messages_is_cut_off() {
                 r => panic!("entries={entries}: a flood must be cut off, got {r:?}"),
             }
         });
+    }
+}
+
+#[test]
+fn a_directory_read_uses_only_the_remaining_byte_budget() {
+    let response = done(1, 0);
+    for remaining in [response.len(), response.len() - 1] {
+        let stream = Directory::new(vec![response.clone()]);
+        let mut over = Over::new(stream, Security::Plain, false, Bound::Service);
+        let mut op = Op::new(1);
+        op.read_bytes = OP_BYTES_CAP - remaining;
+
+        let reply = block_on(over.reply(&mut op, &any_attribute));
+        assert_eq!(over.stream.read_max, [remaining as u32]);
+        assert_eq!(op.read_bytes, OP_BYTES_CAP);
+        if remaining == response.len() {
+            assert!(matches!(reply, Ok(codec::Reply::Done(result)) if result.rc == 0));
+        } else {
+            assert_eq!(
+                reply.unwrap_err(),
+                Io::Failed("the directory sent more than 16 MiB for one operation".into())
+            );
+        }
     }
 }
 
@@ -857,6 +1058,30 @@ fn a_search_keeps_only_the_attributes_it_asked_for() {
         p.roles,
         ["ops", "eng"],
         "the group attribute maps in any case and with options"
+    );
+}
+
+#[test]
+fn a_search_returns_only_requested_attributes() {
+    let dir = Directory::new(vec![
+        entries(
+            1,
+            ALICE,
+            &[("memberOf", "CN=eng,DC=x"), ("description", "a note")],
+        ),
+        done(1, 0),
+    ]);
+    let mut over = Over::new(dir, Security::Plain, false, Bound::Service);
+    let found = block_on(over.search(ALICE, SearchScope::Base, "(objectClass=*)", &["memberOf"]))
+        .expect("search succeeds");
+
+    assert_eq!(found.len(), 1);
+    assert_eq!(
+        found[0].attrs,
+        std::collections::BTreeMap::from([(
+            "memberOf".to_string(),
+            vec!["CN=eng,DC=x".to_string()]
+        )])
     );
 }
 

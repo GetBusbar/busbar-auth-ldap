@@ -54,6 +54,10 @@ impl LdapModule {
         let Some((plan, password)) = self.plan(ldap.note(), Some(username), Some(&password)) else {
             return Err(BindError::InvalidCredentials);
         };
+        if matches!(&plan, crate::LoginPlan::Search(_)) {
+            crate::validate_service_password(&service)
+                .map_err(|why| BindError::Directory(why.to_string()))?;
+        }
         block_on(self.identify(ldap, &plan, password, &service))
     }
 
@@ -66,10 +70,15 @@ impl LdapModule {
         password: Option<&SecureVec>,
         service: &SecureVec,
     ) -> Login {
-        match self.plan(ldap.note(), username, password) {
-            Some((plan, password)) => self.login_over(ldap, &plan, password, service).await,
-            None => Login::BadCredential,
+        let Some((plan, password)) = self.plan(ldap.note(), username, password) else {
+            return Login::BadCredential;
+        };
+        if matches!(&plan, crate::LoginPlan::Search(_)) {
+            if let Err(why) = crate::validate_service_password(service) {
+                return Login::Outage(why.to_string());
+            }
         }
+        self.login_over(ldap, &plan, password, service).await
     }
 }
 
@@ -132,6 +141,49 @@ fn a_malformed_bag_is_refused_without_echoing_it() {
         assert!(!e.contains(" at line "), "{bag:?}: {e:?}");
         assert!(!e.contains(['\n', '\r', '\t']), "one line: {e:?}");
     }
+}
+
+#[test]
+fn a_wrong_setting_value_is_refused_without_echoing_it() {
+    for (key, value, sample, expected) in [
+        (
+            "role_from",
+            serde_json::json!("sample-mode"),
+            "sample-mode",
+            "`cn` or `dn`",
+        ),
+        (
+            "start_tls",
+            serde_json::json!("sample-flag"),
+            "sample-flag",
+            "invalid type",
+        ),
+        (
+            "bind_service_password",
+            serde_json::json!({"$secret": "sample-number"}),
+            "sample-number",
+            "invalid type",
+        ),
+        (
+            "bind_service_password",
+            serde_json::json!({"$secret": 5_368_709_120_u64}),
+            "5368709120",
+            "invalid value",
+        ),
+    ] {
+        let mut settings = serde_json::json!({
+            "url": "ldaps://directory.example",
+            "bind_dn_template": "uid={username},dc=example",
+            "base_dn": "dc=example"
+        });
+        settings[key] = value;
+        let error = crate::parse_settings(&serde_json::to_vec(&settings).unwrap()).unwrap_err();
+        assert!(!error.contains(sample), "{error}");
+        assert!(error.contains(expected), "{error}");
+    }
+
+    let missing = crate::parse_settings(b"{}").unwrap_err();
+    assert_eq!(missing, "settings: missing field `url`");
 }
 
 #[test]
@@ -281,9 +333,20 @@ fn search_then_bind_requires_service_password() {
     cfg.user_search_filter = Some("(sAMAccountName={username})".to_string());
     cfg.bind_service_dn = Some("cn=svc,dc=corp,dc=example".to_string());
 
-    assert!(
-        LdapModule::new(cfg).is_err(),
-        "search-then-bind without a service password must be rejected"
+    assert_eq!(
+        crate::check_settings(&cfg).err().as_deref(),
+        Some("settings.bind_service_password: is not set")
+    );
+    cfg.bind_service_dn = None;
+    let err = LdapModule::new(cfg)
+        .err()
+        .expect("both service fields are missing");
+    assert_eq!(
+        err.lines().collect::<Vec<_>>(),
+        [
+            "settings.bind_service_dn: is required with user_search_filter (search-then-bind binds as it first)",
+            "settings.bind_service_password: is not set",
+        ]
     );
 }
 
@@ -298,6 +361,29 @@ fn search_then_bind_never_binds_with_an_empty_service_password() {
     let r = m.bind_and_identify_on(&mut fake, "alice", "pw");
     assert!(matches!(r, Err(BindError::Directory(_))), "{r:?}");
     assert!(fake.binds.is_empty(), "no bind went out: {:?}", fake.binds);
+}
+
+#[test]
+fn search_then_bind_validates_service_password_before_connecting() {
+    for (bytes, reason) in [
+        (b"sample\ntext".as_slice(), "contains a control character"),
+        (b"\xff".as_slice(), "is not UTF-8"),
+        (b"".as_slice(), "was not resolved"),
+    ] {
+        let mut cfg = search_cfg();
+        cfg.bind_service_password = Some(crate::ServicePassword::Literal(SecureVec::from(bytes)));
+        let module = LdapModule::new(cfg).unwrap();
+        let mut backend = FakeLdap {
+            connect_err: true,
+            ..Default::default()
+        };
+        let result = module.bind_and_identify_on(&mut backend, "test-user", "test-text");
+        assert!(
+            matches!(&result, Err(BindError::Directory(message)) if message.contains(reason)),
+            "expected a service password validation error ({reason}), got {result:?}"
+        );
+        assert_eq!(backend.connects, 0);
+    }
 }
 
 /// The service-account password must never appear in a `Debug` dump of the config: `LdapConfig`'s
@@ -462,7 +548,7 @@ fn first_cn_unescapes_hex_pairs() {
     );
 }
 
-/// RFC 4514: an escaped trailing space is part of the value; only unescaped whitespace is trimmed.
+/// An escaped trailing space is part of the value. Unescaped ASCII spaces at the ends are trimmed.
 #[test]
 fn first_cn_keeps_an_escaped_trailing_space() {
     assert_eq!(
@@ -480,6 +566,15 @@ fn first_cn_keeps_an_escaped_trailing_space() {
     assert_eq!(first_cn("CN=a\\\\ ,DC=x").as_deref(), Some("a\\"));
     assert_eq!(first_cn(r"CN=Ops\20,OU=Groups").as_deref(), Some("Ops "));
     assert_eq!(first_cn("CN=  eng  ,DC=x").as_deref(), Some("eng"));
+}
+
+#[test]
+fn first_cn_keeps_literal_unicode_whitespace() {
+    let literal = first_cn("CN=\u{a0}ops\u{2003},DC=x");
+    let hex = first_cn(r"CN=\C2\A0ops\E2\80\83,DC=x");
+
+    assert_eq!(hex.as_deref(), Some("\u{a0}ops\u{2003}"));
+    assert_eq!(literal, hex);
 }
 
 /// A group DN whose CN is empty falls back to the whole trimmed DN, never silently dropped.
@@ -580,6 +675,7 @@ fn config_rejects_client_secret() {
 #[derive(Default)]
 struct FakeLdap {
     connects: usize,
+    connect_err: bool,
     /// A bind whose password equals this string returns `reject_rc` (49, invalidCredentials, when
     /// unset); all others 0.
     reject_password: Option<String>,
@@ -634,6 +730,9 @@ struct FakeLdap {
 impl LdapBackend for FakeLdap {
     async fn connect(&mut self) -> Result<(), Io> {
         self.connects += 1;
+        if self.connect_err {
+            return Err(Io::Failed("test connection is unavailable".to_string()));
+        }
         Ok(())
     }
     async fn simple_bind(&mut self, dn: &str, password: &SecureVec) -> Result<u32, Io> {
@@ -1244,6 +1343,23 @@ fn group_read_error_rejects() {
     };
     let r = m.bind_and_identify_on(&mut fake, "alice", "pw");
     assert!(matches!(r, Err(BindError::Directory(_))), "got {r:?}");
+}
+
+#[test]
+fn group_read_accepts_at_most_one_entry() {
+    let empty = Vec::new();
+    assert_eq!(crate::group_read_entries(Ok(empty)).unwrap().len(), 0);
+    let single = vec![DirEntry::default()];
+    assert_eq!(crate::group_read_entries(Ok(single)).unwrap().len(), 1);
+
+    let extra = vec![DirEntry::default(), DirEntry::default()];
+    assert!(
+        matches!(
+            crate::group_read_entries(Ok(extra)),
+            Err(BindError::Directory(_))
+        ),
+        "a base-scope group read with multiple entries is a directory error"
+    );
 }
 
 /// An EMPTY username in the search path must be rejected — even when an entry would otherwise match
