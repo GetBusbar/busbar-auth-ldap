@@ -14,8 +14,8 @@
 //!    StartTLS extended operation), and performs a **BIND** with the user's DN and password over it
 //!    ([`codec`], [`conversation`]).
 //! 4. On a successful bind it reads the user's group memberships (the `group_attr` attribute, `memberOf` by
-//!    default) and answers `ID_SUBJECT` (`ldap-v2:<directory>:<immutable id>`, keyed on `subject_attribute`,
-//!    `entryUUID` by default, never the DN) and one `ID_GROUP` per role, the group names, which the
+//!    default) and answers `ID_SUBJECT` (`ldap-v2:<directory>:<tag>:<immutable id>`, keyed on `subject_attribute`,
+//!    `auto` by default, never the DN) and one `ID_GROUP` per role, the group names, which the
 //!    operator's `auth.role_bindings.<provider name>` maps to policy.
 //!
 //! What core owns, so the plugin does not: every timeout (`limits.timeout_ms`), the transport policy (a
@@ -432,11 +432,12 @@ pub(crate) struct LdapConfig {
     #[serde(default, skip_serializing_if = "is_role_from_cn")]
     pub role_from: RoleFrom,
 
-    /// The operational attribute whose value is the user's IMMUTABLE id, the key of the subject
-    /// (`ldap-v2:<directory>:<id>`): `entryUUID` (RFC 4530; OpenLDAP, 389-ds and most servers, the default),
-    /// `objectGUID` (Active Directory; binary, named as its GUID string) or `nsUniqueId` (389-ds). Never the DN:
-    /// a rename or a move changes it, and a deleted user's DN can be reused by someone else. A user whose entry
-    /// does not answer it is refused.
+    /// Which operational attribute holds the user's IMMUTABLE id, the key of the subject
+    /// (`ldap-v2:<directory>:<tag>:<id>`, the tag naming the attribute): `auto` (the default) reads
+    /// `entryUUID`, `objectGUID` and `nsUniqueId` in one operation and keys on the first present in that order;
+    /// an explicit `entryUUID` (RFC 4530), `objectGUID` (Active Directory; binary, named as its GUID string) or
+    /// `nsUniqueId` (389-ds) reads that one alone. Never the DN: a rename or a move changes it, and a deleted
+    /// user's DN can be reused by someone else. A user whose entry answers none is refused.
     #[serde(
         default = "default_subject_attribute",
         skip_serializing_if = "is_default_subject_attribute"
@@ -493,21 +494,36 @@ fn is_default_group_attr(attr: &str) -> bool {
     attr == DEFAULT_GROUP_ATTR
 }
 
-/// The default `subject_attribute`.
-const DEFAULT_SUBJECT_ATTRIBUTE: &str = "entryUUID";
+/// The default `subject_attribute`: read every id [`SUBJECT_IDS`] names and key on the first present, so a
+/// 1.5.5 instance of any directory signs in after the image bump with no new setting (MIGRATOR-AT-BOOT).
+const AUTO: &str = "auto";
 
 /// Active Directory's immutable id: 16 raw bytes, not text ([`is_binary_attribute`]).
 const OBJECT_GUID: &str = "objectGUID";
 
-/// The attributes `subject_attribute` may name: operational ids a directory assigns once and never changes.
-const SUBJECT_ATTRIBUTES: [&str; 3] = [DEFAULT_SUBJECT_ATTRIBUTE, OBJECT_GUID, "nsUniqueId"];
+/// How many ids [`SUBJECT_IDS`] names.
+const SUBJECT_ID_COUNT: usize = 3;
+
+/// The ids a subject may be keyed on, in the order `auto` prefers them: operational attributes a directory
+/// assigns once and never changes. `entryUUID` first (RFC 4530: OpenLDAP, 389-ds with its plugin, most
+/// servers), then `objectGUID` (Active Directory), then `nsUniqueId` (every 389-ds entry).
+static SUBJECT_IDS: [&str; SUBJECT_ID_COUNT] = ["entryUUID", OBJECT_GUID, "nsUniqueId"];
 
 fn default_subject_attribute() -> String {
-    String::from(DEFAULT_SUBJECT_ATTRIBUTE)
+    String::from(AUTO)
 }
 
 fn is_default_subject_attribute(attr: &str) -> bool {
-    attr == DEFAULT_SUBJECT_ATTRIBUTE
+    attr == AUTO
+}
+
+/// The ids a `subject_attribute` setting reads, in preference order: all of them for `auto`, else the one
+/// named ([`check_settings`] refused any other value).
+fn subject_ids(setting: &str) -> &'static [&'static str] {
+    match SUBJECT_IDS.iter().position(|id| *id == setting) {
+        Some(at) => &SUBJECT_IDS[at..=at],
+        None => &SUBJECT_IDS,
+    }
 }
 
 /// Whether the attribute description `description` names a binary attribute (`objectGUID`, options ignored):
@@ -656,11 +672,12 @@ pub(crate) fn check_settings(cfg: &LdapConfig) -> Result<(), String> {
     if cfg.group_attr.trim().is_empty() {
         refuse("group_attr", "must not be empty");
     }
-    if !SUBJECT_ATTRIBUTES.contains(&cfg.subject_attribute.as_str()) {
+    if cfg.subject_attribute != AUTO && !SUBJECT_IDS.contains(&cfg.subject_attribute.as_str()) {
         refuse(
             "subject_attribute",
-            "must be `entryUUID` (RFC 4530: OpenLDAP, 389-ds and most directories), `objectGUID` \
-             (Active Directory) or `nsUniqueId` (389-ds): an id the directory never changes or reuses",
+            "must be `auto` (the default: the first of entryUUID, objectGUID, nsUniqueId the entry has), \
+             `entryUUID`, `objectGUID` (Active Directory) or `nsUniqueId` (389-ds): an id the directory never \
+             changes or reuses",
         );
     }
     if let Some(f) = &cfg.user_search_filter {
@@ -770,7 +787,7 @@ pub(crate) enum Login {
 /// A verified identity: the subject core records and the roles (group names) mapped from the user's group DNs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Identity {
-    /// `ldap-v2:<base64url(directory)>:<immutable id>` ([`subject_prefix`], [`immutable_id_into`]).
+    /// `ldap-v2:<base64url(directory)>:<tag>:<immutable id>` ([`subject_prefix`], [`immutable_id_into`]).
     pub(crate) subject: String,
     /// The roles, in the directory's order, de-duplicated.
     pub(crate) roles: Vec<String>,
@@ -1199,22 +1216,34 @@ const MAX_ID_LEN: usize = 64;
 /// little-endian on the wire (the Windows `GUID` layout), the last two are bytes in order.
 const GUID_ORDER: [usize; 16] = [3, 2, 1, 0, 5, 4, 7, 6, 8, 9, 10, 11, 12, 13, 14, 15];
 
-/// The user's IMMUTABLE id in its canonical form, appended to `out`: the one value of `attribute` on `entry`
-/// (its descriptions matched by type, case-insensitively, options ignored). A text id (`entryUUID`,
-/// `nsUniqueId`) is trimmed and lowercased, and must be hex digits and dashes; an `objectGUID` (the codec's
-/// lowercase hex of its 16 raw bytes, [`is_binary_attribute`]) is named in the standard GUID string form,
-/// lowercased, as `Get-ADUser` prints it: `xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`. Why there is none, otherwise:
-/// the login is then refused, never keyed on the DN.
-fn immutable_id_into(
-    out: &mut String,
-    entry: &DirEntry,
-    attribute: &str,
-) -> Result<(), &'static str> {
-    let mut values = entry
+/// The values of `attribute` on `entry`, across its descriptions (matched by type, case-insensitively, options
+/// ignored), in the order of their names.
+fn values_of<'a>(entry: &'a DirEntry, attribute: &'a str) -> impl Iterator<Item = &'a String> + 'a {
+    entry
         .attrs
         .iter()
-        .filter(|(description, _)| attribute_type(description).eq_ignore_ascii_case(attribute))
-        .flat_map(|(_, values)| values);
+        .filter(move |(description, _)| attribute_type(description).eq_ignore_ascii_case(attribute))
+        .flat_map(|(_, values)| values)
+}
+
+/// The user's IMMUTABLE id as the subject names it, appended to `out`: `<tag>:<id>`. The attribute is the first
+/// of `ids` ([`subject_ids`], in preference order) the entry holds a value of, its descriptions matched by type,
+/// case-insensitively, options ignored; the tag is its name lowercased (`entryuuid`, `objectguid`,
+/// `nsuniqueid`), so ids of two attributes never collide and `auto` names the subject an explicit setting
+/// would. A text id (`entryUUID`, `nsUniqueId`) is trimmed and lowercased, and must be hex digits and dashes; an
+/// `objectGUID` (the codec's lowercase hex of its 16 raw bytes, [`is_binary_attribute`]) is named in the
+/// standard GUID string form, lowercased, as `Get-ADUser` prints it: `xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`.
+/// The chosen attribute is never passed over for the next: a malformed, empty or multi-valued one refuses.
+/// Why there is none, otherwise: the login is then refused, never keyed on the DN.
+fn immutable_id_into(out: &mut String, entry: &DirEntry, ids: &[&str]) -> Result<(), &'static str> {
+    let Some(attribute) = ids
+        .iter()
+        .copied()
+        .find(|id| values_of(entry, id).next().is_some())
+    else {
+        return Err("absent from the user's entry (or hidden from the reader by an ACL)");
+    };
+    let mut values = values_of(entry, attribute);
     let Some(value) = values.next() else {
         return Err("absent from the user's entry (or hidden from the reader by an ACL)");
     };
@@ -1225,11 +1254,18 @@ fn immutable_id_into(
     if value.is_empty() {
         return Err("is empty on the user's entry");
     }
+    let tag = |out: &mut String| {
+        attribute
+            .bytes()
+            .for_each(|b| out.push(char::from(b.to_ascii_lowercase())));
+        out.push(':');
+    };
     if is_binary_attribute(attribute) {
         let hex = value.as_bytes();
         if hex.len() != 32 || !hex.iter().all(u8::is_ascii_hexdigit) {
             return Err("is not a 16-byte objectGUID on the user's entry");
         }
+        tag(out);
         for (i, &byte) in GUID_ORDER.iter().enumerate() {
             if matches!(i, 4 | 6 | 8 | 10) {
                 out.push('-');
@@ -1243,6 +1279,7 @@ fn immutable_id_into(
     if value.len() > MAX_ID_LEN || !value.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') {
         return Err("is not an id of hex digits and dashes on the user's entry");
     }
+    tag(out);
     value
         .bytes()
         .for_each(|b| out.push(char::from(b.to_ascii_lowercase())));
@@ -1293,7 +1330,8 @@ impl LdapModule {
         // The subject: the instance's prefix, then the user's immutable id once it is read (in the user search,
         // or direct bind's read of the bound entry). Until then, why there is none.
         let attribute = self.cfg.subject_attribute.as_str();
-        let mut subject = String::with_capacity(self.subject_prefix.len() + 36);
+        let ids = subject_ids(attribute);
+        let mut subject = String::with_capacity(self.subject_prefix.len() + 48);
         subject.push_str(&self.subject_prefix);
         let mut id: Result<(), &'static str> =
             Err("absent: the read of the user's entry answered no entry");
@@ -1318,19 +1356,14 @@ impl LdapModule {
                 // The search that resolves the user also reads its immutable id: no operation of its own, so
                 // an unknown user still costs exactly what a wrong password does.
                 found_user = ldap
-                    .search(
-                        &self.cfg.base_dn,
-                        SearchScope::Subtree,
-                        filter,
-                        &[attribute],
-                    )
+                    .search(&self.cfg.base_dn, SearchScope::Subtree, filter, ids)
                     .await
                     .map_err(at("user search"))?;
                 let entries = &*found_user;
 
                 match entries {
                     [entry] if !entry.dn.trim().is_empty() => {
-                        id = immutable_id_into(&mut subject, entry, attribute);
+                        id = immutable_id_into(&mut subject, entry, ids);
                         &entry.dn
                     }
                     _ => {
@@ -1399,16 +1432,21 @@ impl LdapModule {
         }
 
         // Direct bind resolved the user with no search, so its one read of the bound entry asks for the
-        // immutable id beside the groups; search-then-bind read it in the user search.
+        // immutable id (each `auto` may key on) beside the groups; search-then-bind read it in the user search.
         let direct = matches!(plan, LoginPlan::Direct(_));
-        let asked = [self.cfg.group_attr.as_str(), attribute];
+        let mut asked = [self.cfg.group_attr.as_str(); 1 + SUBJECT_ID_COUNT];
+        asked[1..=ids.len()].copy_from_slice(ids);
         let mut refused = None;
         let entries = match ldap
             .search(
                 user_dn,
                 SearchScope::Base,
                 "(objectClass=*)",
-                if direct { &asked[..] } else { &asked[..1] },
+                if direct {
+                    &asked[..=ids.len()]
+                } else {
+                    &asked[..1]
+                },
             )
             .await
         {
@@ -1450,7 +1488,7 @@ impl LdapModule {
         }
         if let Some(entry) = entries.first() {
             if direct {
-                id = immutable_id_into(&mut subject, entry, attribute);
+                id = immutable_id_into(&mut subject, entry, ids);
             }
 
             // The group attribute's descriptions (the directory may split it by `;range=`), in the order of

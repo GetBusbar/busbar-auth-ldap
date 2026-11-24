@@ -201,7 +201,7 @@ fn direct_bytes(group_attr: &str) -> Vec<u8> {
             ALICE,
             codec::SCOPE_BASE,
             "(objectClass=*)",
-            &[group_attr, "entryUUID"],
+            &[group_attr, "entryUUID", "objectGUID", "nsUniqueId"],
         )
         .unwrap(),
         codec::unbind(3),
@@ -253,7 +253,10 @@ fn a_direct_bind_identifies_with_its_groups() {
     let Login::Identity(p) = run.login else {
         panic!("alice binds: {:?}", run.login);
     };
-    assert_eq!(p.subject, format!("ldap-v2:{LOCAL_NAMESPACE}:{UUID}"));
+    assert_eq!(
+        p.subject,
+        format!("ldap-v2:{LOCAL_NAMESPACE}:entryuuid:{UUID}")
+    );
     assert_eq!(p.roles, vec!["Engineers".to_string(), "SRE".to_string()]);
     assert_eq!(run.dir.written, direct_bytes("memberOf"));
     assert_eq!(
@@ -315,7 +318,10 @@ fn a_group_read_refused_for_access_is_a_login_with_no_roles() {
             panic!("rc {rc}: the bound user logs in: {:?}", run.login);
         };
         assert!(p.roles.is_empty(), "rc {rc}: {:?}", p.roles);
-        assert_eq!(p.subject, format!("ldap-v2:{LOCAL_NAMESPACE}:{UUID}"));
+        assert_eq!(
+            p.subject,
+            format!("ldap-v2:{LOCAL_NAMESPACE}:entryuuid:{UUID}")
+        );
         assert!(
             run.notes.contains(&format!("rc={rc}")),
             "{:?}",
@@ -328,7 +334,7 @@ fn a_group_read_refused_for_access_is_a_login_with_no_roles() {
         let run = login(&m, dir, "pw");
         assert_eq!(run.login, Login::BadCredential, "rc {rc}");
         assert!(
-            run.notes.contains("subject_attribute=entryUUID"),
+            run.notes.contains("subject_attribute=auto"),
             "{:?}",
             run.notes.lines()
         );
@@ -427,7 +433,7 @@ fn start_tls_sends_the_extended_request_then_secures() {
             ALICE,
             codec::SCOPE_BASE,
             "(objectClass=*)",
-            &["memberOf", "entryUUID"],
+            &["memberOf", "entryUUID", "objectGUID", "nsUniqueId"],
         )
         .unwrap(),
         codec::unbind(4),
@@ -553,7 +559,7 @@ fn search_then_bind_speaks_in_1_5_5s_order() {
             "dc=corp,dc=example",
             codec::SCOPE_SUBTREE,
             "(uid=alice)",
-            &["entryUUID"],
+            &["entryUUID", "objectGUID", "nsUniqueId"],
         )
         .unwrap(),
         bind(3, ALICE, "pw"),
@@ -595,7 +601,7 @@ fn a_pooled_connection_bound_as_the_service_skips_the_service_bind() {
             "dc=corp,dc=example",
             codec::SCOPE_SUBTREE,
             "(uid=alice)",
-            &["entryUUID"],
+            &["entryUUID", "objectGUID", "nsUniqueId"],
         )
         .unwrap(),
         bind(2, ALICE, "pw"),
@@ -836,7 +842,10 @@ fn a_search_reference_is_skipped() {
     let Login::Identity(p) = run.login else {
         panic!("references are skipped: {:?}", run.login);
     };
-    assert_eq!(p.subject, format!("ldap-v2:{LOCAL_NAMESPACE}:{UUID}"));
+    assert_eq!(
+        p.subject,
+        format!("ldap-v2:{LOCAL_NAMESPACE}:entryuuid:{UUID}")
+    );
     assert_eq!(p.roles, vec!["admins".to_string()]);
     // One line per search, with its count: never one per reference.
     assert_eq!(
@@ -1340,7 +1349,7 @@ fn a_direct_bind_reads_the_entry_uuid_in_its_read_of_the_bound_entry() {
     };
     assert_eq!(
         p.subject,
-        format!("ldap-v2:{LOCAL_NAMESPACE}:0b5c1d2e-3f40-4a5b-8c6d-7e8f90a1b2c3")
+        format!("ldap-v2:{LOCAL_NAMESPACE}:entryuuid:0b5c1d2e-3f40-4a5b-8c6d-7e8f90a1b2c3")
     );
     assert_eq!(p.roles, vec!["admins".to_string()]);
     let want = [
@@ -1350,7 +1359,7 @@ fn a_direct_bind_reads_the_entry_uuid_in_its_read_of_the_bound_entry() {
             ALICE,
             codec::SCOPE_BASE,
             "(objectClass=*)",
-            &["memberOf", "entryUUID"],
+            &["memberOf", "entryUUID", "objectGUID", "nsUniqueId"],
         )
         .unwrap(),
         codec::unbind(3),
@@ -1397,7 +1406,10 @@ fn an_object_guid_is_read_as_binary_and_named_as_its_guid_string() {
         let Login::Identity(p) = run.login else {
             panic!("{guid}: {:?}", run.login);
         };
-        assert_eq!(p.subject, format!("ldap-v2:{LOCAL_NAMESPACE}:{guid}"));
+        assert_eq!(
+            p.subject,
+            format!("ldap-v2:{LOCAL_NAMESPACE}:objectguid:{guid}")
+        );
         let search = codec::search(
             2,
             "dc=corp,dc=example",
@@ -1437,7 +1449,7 @@ fn an_entry_without_its_subject_attribute_is_refused_on_the_wire() {
     let run = login(&m, dir, "pw");
     assert_eq!(run.login, Login::BadCredential);
     assert!(
-        run.notes.contains("subject_attribute=entryUUID"),
+        run.notes.contains("subject_attribute=auto"),
         "{:?}",
         run.notes.lines()
     );

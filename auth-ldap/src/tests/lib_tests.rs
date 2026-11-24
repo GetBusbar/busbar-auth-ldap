@@ -746,19 +746,27 @@ fn fake_subject_value(attr: &str) -> Option<&'static str> {
 }
 
 impl FakeLdap {
-    /// `entry` with each asked-for subject attribute it lacks, as a directory answers it.
+    /// `entry` with the first asked-for subject attribute, as a directory answers it, when the test gave it none
+    /// of the asked-for ones (a directory holds one kind of id: `auto`, asking for all three, gets the first).
     fn with_subject(&self, entry: &mut DirEntry, attrs: &[&str]) {
         if self.no_subject || entry.dn.is_empty() {
             return;
         }
-        for attr in attrs {
-            if let Some(value) = fake_subject_value(attr) {
-                if !entry.attrs.keys().any(|k| k.eq_ignore_ascii_case(attr)) {
-                    entry
-                        .attrs
-                        .insert(attr.to_string(), vec![value.to_string()]);
-                }
-            }
+        let mut asked = attrs
+            .iter()
+            .copied()
+            .filter(|a| fake_subject_value(a).is_some());
+        if asked
+            .clone()
+            .any(|a| entry.attrs.keys().any(|k| k.eq_ignore_ascii_case(a)))
+        {
+            return;
+        }
+        if let Some(attr) = asked.next() {
+            let value = fake_subject_value(attr).unwrap_or_default();
+            entry
+                .attrs
+                .insert(attr.to_string(), vec![value.to_string()]);
         }
     }
 }
@@ -1009,7 +1017,10 @@ fn successful_bind_identifies_with_roles_and_normalized_id() {
     let p = m
         .bind_and_identify_on(&mut fake, "Alice", "right-pw")
         .expect("bind should succeed");
-    assert_eq!(p.subject, format!("ldap-v2:{AD_NAMESPACE}:{FAKE_UUID}"));
+    assert_eq!(
+        p.subject,
+        format!("ldap-v2:{AD_NAMESPACE}:entryuuid:{FAKE_UUID}")
+    );
     assert_eq!(p.roles, vec!["engineers".to_string(), "sre".to_string()]);
     assert!(fake.unbound, "connection should be unbound on success");
 
@@ -1019,7 +1030,11 @@ fn successful_bind_identifies_with_roles_and_normalized_id() {
             (
                 "dc=corp,dc=example".to_string(),
                 "subtree",
-                vec!["entryUUID".to_string()],
+                vec![
+                    "entryUUID".to_string(),
+                    "objectGUID".to_string(),
+                    "nsUniqueId".to_string()
+                ],
             ),
             (
                 "CN=Alice,OU=People,DC=corp,DC=example".to_string(),
@@ -1049,7 +1064,12 @@ fn a_configured_group_attr_is_requested_and_read() {
         vec![(
             "uid=alice,ou=people,dc=corp,dc=example".to_string(),
             "base",
-            vec!["seeAlso".to_string(), "entryUUID".to_string()],
+            vec![
+                "seeAlso".to_string(),
+                "entryUUID".to_string(),
+                "objectGUID".to_string(),
+                "nsUniqueId".to_string()
+            ],
         )]
     );
 }
@@ -1204,7 +1224,7 @@ fn username_casing_yields_same_principal_id() {
     assert_eq!(id_for("Alice"), id_for("alice"));
     assert_eq!(
         id_for("alice"),
-        format!("ldap-v2:{AD_NAMESPACE}:{FAKE_UUID}")
+        format!("ldap-v2:{AD_NAMESPACE}:entryuuid:{FAKE_UUID}")
     );
 }
 
@@ -1224,7 +1244,7 @@ fn the_subject_names_neither_the_typed_username_nor_the_dn() {
         let subject = id_for(typed);
         assert_eq!(
             subject,
-            format!("ldap-v2:{AD_NAMESPACE}:{FAKE_UUID}"),
+            format!("ldap-v2:{AD_NAMESPACE}:entryuuid:{FAKE_UUID}"),
             "{typed:?}"
         );
         assert!(!subject.to_ascii_lowercase().contains("john"), "{subject}");
@@ -1255,7 +1275,10 @@ fn with_no_group_entry_only_search_then_bind_has_its_subject() {
         ..Default::default()
     };
     let p = m.bind_and_identify_on(&mut fake, "jsmith", "pw").unwrap();
-    assert_eq!(p.subject, format!("ldap-v2:{AD_NAMESPACE}:{FAKE_UUID}"));
+    assert_eq!(
+        p.subject,
+        format!("ldap-v2:{AD_NAMESPACE}:entryuuid:{FAKE_UUID}")
+    );
     assert!(p.roles.is_empty());
 }
 
@@ -1657,7 +1680,7 @@ fn login_over_maps_what_the_directory_said() {
     assert_eq!(
         run(&mut fine),
         Login::Identity(Identity {
-            subject: format!("ldap-v2:{AD_NAMESPACE}:{FAKE_UUID}"),
+            subject: format!("ldap-v2:{AD_NAMESPACE}:entryuuid:{FAKE_UUID}"),
             roles: vec!["engineers".to_string()],
         })
     );
@@ -2223,7 +2246,7 @@ fn the_subject_is_ldap_v2_keyed_on_the_entry_uuid() {
         .expect("alice binds");
     assert_eq!(
         p.subject,
-        format!("ldap-v2:{AD_NAMESPACE}:5b1d6e7a-0c2f-4e8b-9a3d-1f2e3d4c5b6a")
+        format!("ldap-v2:{AD_NAMESPACE}:entryuuid:5b1d6e7a-0c2f-4e8b-9a3d-1f2e3d4c5b6a")
     );
     assert!(!p.subject.contains("alice"), "{}", p.subject);
     assert_eq!(p.roles, vec!["sre".to_string()]);
@@ -2241,7 +2264,10 @@ fn direct_bind_reads_the_subject_attribute_from_the_bound_entry() {
     let p = m
         .bind_and_identify_on(&mut fake, "alice", "pw")
         .expect("alice binds");
-    assert_eq!(p.subject, format!("ldap-v2:{AD_NAMESPACE}:{FAKE_UUID}"));
+    assert_eq!(
+        p.subject,
+        format!("ldap-v2:{AD_NAMESPACE}:entryuuid:{FAKE_UUID}")
+    );
     assert_eq!(fake.binds.len(), 1);
     assert_eq!(fake.searches.len(), 1, "{:?}", fake.searches);
     let (base, scope, attrs) = &fake.searches[0];
@@ -2271,7 +2297,7 @@ fn search_then_bind_reads_the_subject_attribute_in_the_user_search() {
         .expect("alice binds");
     assert_eq!(
         p.subject,
-        format!("ldap-v2:{AD_NAMESPACE}:9f0e8d7c-6b5a-4938-a271-605f4e3d2c1b")
+        format!("ldap-v2:{AD_NAMESPACE}:entryuuid:9f0e8d7c-6b5a-4938-a271-605f4e3d2c1b")
     );
     assert_eq!(fake.searches.len(), 2, "{:?}", fake.searches);
     assert_eq!(
@@ -2279,7 +2305,11 @@ fn search_then_bind_reads_the_subject_attribute_in_the_user_search() {
         (
             "dc=corp,dc=example".to_string(),
             "subtree",
-            vec!["entryUUID".to_string()]
+            vec![
+                "entryUUID".to_string(),
+                "objectGUID".to_string(),
+                "nsUniqueId".to_string()
+            ]
         )
     );
 }
@@ -2339,7 +2369,7 @@ fn a_missing_or_empty_subject_attribute_refuses_the_login() {
         ));
         assert_eq!(login, Login::BadCredential);
         assert!(
-            fake.notes.contains("subject_attribute=entryUUID"),
+            fake.notes.contains("subject_attribute=auto"),
             "{:?}",
             fake.notes.lines()
         );
@@ -2406,7 +2436,7 @@ fn an_ad_object_guid_is_the_guid_string_form() {
         .expect("alice binds");
     assert_eq!(
         p.subject,
-        format!("ldap-v2:{AD_NAMESPACE}:33221100-5544-7766-8899-aabbccddeeff")
+        format!("ldap-v2:{AD_NAMESPACE}:objectguid:33221100-5544-7766-8899-aabbccddeeff")
     );
     assert_eq!(fake.searches[0].2, vec!["objectGUID".to_string()]);
 
@@ -2440,7 +2470,7 @@ fn an_ad_object_guid_is_the_guid_string_form() {
         .expect("alice binds");
     assert_eq!(
         p.subject,
-        format!("ldap-v2:{AD_NAMESPACE}:66446001-1dd211b2-80000000-00000001")
+        format!("ldap-v2:{AD_NAMESPACE}:nsuniqueid:66446001-1dd211b2-80000000-00000001")
     );
 }
 
