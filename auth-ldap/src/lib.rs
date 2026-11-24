@@ -174,9 +174,6 @@ mod settings_schema_tests;
 /// 4096 is far above any real-world group membership; the plugin notes it when it truncates.
 const MAX_GROUP_VALUES: usize = 4096;
 
-/// The username token shared by direct-bind DN and user-search templates.
-const USERNAME_PLACEHOLDER: &str = "{username}";
-
 /// `url` with any userinfo cut to `***`, safe for a refusal, a log line or `Debug`. The authority ends where the dialer ends it (`/`, `?` or `#`) and its
 /// userinfo is everything up to its LAST `@`, as [`conversation::read_url`] reads it. A URL
 /// with no userinfo is unchanged.
@@ -559,10 +556,7 @@ impl LdapModule {
     /// characters that would break out of a DN component (LDAP injection defense).
     pub(crate) fn bind_dn_for(&self, username: &str) -> Result<String, &'static str> {
         let safe = groups::validate_username(username)?;
-        Ok(self
-            .cfg
-            .bind_dn_template
-            .replace(USERNAME_PLACEHOLDER, safe))
+        Ok(self.cfg.bind_dn_template.replace("{username}", safe))
     }
 }
 
@@ -588,7 +582,7 @@ pub(crate) fn check_settings(cfg: &LdapConfig) -> Result<(), String> {
              (advanced.tls.destinations: [{match: <the directory host>, trust_anchors: [...]}])",
         );
     }
-    if !cfg.bind_dn_template.contains(USERNAME_PLACEHOLDER) {
+    if !cfg.bind_dn_template.contains("{username}") {
         refuse(
             "bind_dn_template",
             "must contain the `{username}` placeholder",
@@ -621,14 +615,12 @@ pub(crate) fn check_settings(cfg: &LdapConfig) -> Result<(), String> {
         refuse("group_attr", "must not be empty");
     }
     if let Some(f) = &cfg.user_search_filter {
-        if !f.contains(USERNAME_PLACEHOLDER) {
+        if !f.contains("{username}") {
             refuse(
                 "user_search_filter",
                 "must contain the `{username}` placeholder",
             );
-        } else if !filter_parses(
-            &f.replace(USERNAME_PLACEHOLDER, &escape_filter_value(SAMPLE_USERNAME)),
-        ) {
+        } else if !filter_parses(&f.replace("{username}", &escape_filter_value(SAMPLE_USERNAME))) {
             refuse(
                 "user_search_filter",
                 &format!(
@@ -741,12 +733,12 @@ impl LdapModule {
     /// directories) or a username the plugin never sends is refused here (`None`, noted), so no connection is
     /// opened and no secret resolved for it. Otherwise the login's plan, built once (WASTE-AUTH-SECRETS W6),
     /// and its password.
-    pub(crate) fn plan<'a, P: AsRef<[u8]> + ?Sized>(
+    pub(crate) fn plan<'a>(
         &self,
         notes: &mut notes::Notes,
         username: Option<&str>,
-        password: Option<&'a P>,
-    ) -> Option<(LoginPlan, &'a P)> {
+        password: Option<&'a SecureVec>,
+    ) -> Option<(LoginPlan, &'a SecureVec)> {
         let (Some(username), Some(password)) = (username, password) else {
             notes.info(
                 "missing-field",
@@ -754,7 +746,7 @@ impl LdapModule {
             );
             return None;
         };
-        if password.as_ref().is_empty() {
+        if password.is_empty() {
             notes.info(
                 "empty-password",
                 format_args!(
@@ -776,7 +768,7 @@ impl LdapModule {
             // The template with the username escaped into each placeholder, written once into the one
             // String the filter is: no escaped copy of the username is made apart.
             let mut filter = String::with_capacity(filter_tpl.len() + username.len());
-            let mut parts = filter_tpl.split(USERNAME_PLACEHOLDER);
+            let mut parts = filter_tpl.split("{username}");
             filter.push_str(parts.next().unwrap_or_default());
             for part in parts {
                 groups::escape_into(&mut filter, username);
@@ -845,14 +837,13 @@ fn attribute_type(description: &str) -> &str {
     description.split(';').next().unwrap_or(description)
 }
 
-/// The bounds of a `range=<low>-<high>` option with a high bound other than `*`.
+/// The `range=<low>-<high>` option of an attribute description, when it is a PARTIAL range (its
+/// high bound is not `*`): the directory returned only some of the attribute's values.
 fn partial_range(description: &str) -> Option<&str> {
-    const RANGE_PREFIX: &str = "range=";
-    description.split(';').skip(1).find_map(|option| {
-        let (prefix, bounds) = option.split_at_checked(RANGE_PREFIX.len())?;
-        (prefix.eq_ignore_ascii_case(RANGE_PREFIX)
-            && bounds.rsplit_once('-').is_some_and(|(_, high)| high != "*"))
-        .then_some(bounds)
+    description.split(';').skip(1).find(|option| {
+        option.len() > 6
+            && option.as_bytes()[..6].eq_ignore_ascii_case(b"range=")
+            && option.rsplit_once('-').is_some_and(|(_, high)| high != "*")
     })
 }
 
@@ -967,12 +958,15 @@ pub(crate) enum SearchScope {
 /// cannot be copied (WASTE-AUTH-SECRETS W6).
 #[derive(Debug, Default, PartialEq, Eq)]
 #[cfg_attr(test, derive(Clone))]
-pub(crate) struct DirEntry {
+pub(crate) struct Entry {
     /// The entry's DN.
     pub dn: String,
     /// Its attributes, by the server's spelling of their names, in the order of those names.
     pub attrs: std::collections::BTreeMap<String, Vec<String>>,
 }
+
+/// A directory entry reduced to what the plugin reads: its DN and requested attributes.
+pub(crate) use self::Entry as DirEntry;
 
 /// The words of a failure as the owned text an [`Io::Failed`] or a wire error carries:
 /// built once, when an operation has already failed, written straight into the one String it is
@@ -1077,8 +1071,9 @@ pub(crate) trait LdapBackend: Send {
     /// as the service account so the connection goes back to the pool in a known state.
     fn conclude(
         &mut self,
-        _service: Option<(&str, &SecureVec)>,
+        service: Option<(&str, &SecureVec)>,
     ) -> impl Future<Output = Result<(), Io>> + Send {
+        let _ = service;
         self.unbind()
     }
 
@@ -1297,7 +1292,7 @@ impl LdapModule {
                 count += values.len();
                 if let Some(range) = partial_range(description) {
                     partial += 1;
-                    first_partial.get_or_insert((description.as_str(), range));
+                    first_partial.get_or_insert((description.as_str(), &range["range=".len()..]));
                 }
             }
             if !found {

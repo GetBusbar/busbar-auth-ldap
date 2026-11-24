@@ -23,7 +23,7 @@ use std::future::Future;
 use crate::ber;
 use crate::codec::{self, Message, Reply};
 use crate::notes::Notes;
-use crate::{error_text, DirEntry, Found, Io, LdapBackend, SearchScope};
+use crate::{DirEntry, Found, Io, LdapBackend, SearchScope};
 use busbar_plugin_abi::secure::SecureVec;
 
 /// THE BYTE STREAM a conversation runs over: one host connection (or, in the tests, a script).
@@ -198,6 +198,8 @@ impl Endpoint {
         })
     }
 }
+
+pub(crate) use crate::error_text;
 
 /// How many entries of one search are kept: the module reads the first entry and needs to know
 /// only whether a second exists. Later entries are read and dropped.
@@ -461,6 +463,7 @@ impl<S: Stream> LdapBackend for Over<S> {
         }
         let id = self.next_id();
         let mut op = Op::new(id);
+        self.request.clear();
         codec::start_tls_into(&mut self.request, id);
         self.put_request().await?;
         let reply = self.reply(&mut op, &any_attribute).await?;
@@ -494,9 +497,8 @@ impl<S: Stream> LdapBackend for Over<S> {
                     self.notes.info(
                         "bind-account-locked",
                         format_args!(
-                            "rc={} ad_data={} the directory reports an account lockout",
-                            r.rc,
-                            codec::AD_LOCKOUT_CODE
+                            "rc={} ad_data=775 the directory reports an account lockout",
+                            r.rc
                         ),
                     );
                 }
@@ -520,6 +522,7 @@ impl<S: Stream> LdapBackend for Over<S> {
         };
         let id = self.next_id();
         let mut op = Op::new(id);
+        self.request.clear();
         codec::search_into(&mut self.request, id, base, scope, filter, attrs)
             .map_err(|e| Io::Failed(error_text(e)))?;
         self.put_request().await?;
@@ -559,6 +562,7 @@ impl<S: Stream> LdapBackend for Over<S> {
 
     async fn unbind(&mut self) -> Result<(), Io> {
         let id = self.next_id();
+        self.request.clear();
         codec::unbind_into(&mut self.request, id);
         self.put_request().await
     }
