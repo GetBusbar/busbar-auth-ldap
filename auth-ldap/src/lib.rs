@@ -171,7 +171,8 @@ mod settings_schema_tests;
 
 /// The maximum number of group values (`group_attr`, summed across its descriptions) read off a
 /// user entry. A hostile or misconfigured directory could list an unbounded number of groups;
-/// collection is capped here to bound memory. 4096 is far above any real-world group membership; the plugin notes it when it truncates.
+/// collection is capped here to bound memory. 4096 is far above any real-world group membership;
+/// the plugin notes it when it truncates.
 const MAX_GROUP_VALUES: usize = 4096;
 
 /// `url` with any userinfo cut to `***`, safe for a refusal, a log line or `Debug`. The authority ends where the dialer ends it (`/`, `?` or `#`) and its
