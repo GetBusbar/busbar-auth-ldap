@@ -1442,3 +1442,44 @@ fn an_entry_without_its_subject_attribute_is_refused_on_the_wire() {
         run.notes.lines()
     );
 }
+
+/// MIGRATOR-AT-BOOT, on the wire: a 1.5.5 Active Directory config (no subject_attribute) signs in after the
+/// image bump: `auto` asks the user search for all three ids and keys the subject on the binary objectGUID.
+#[test]
+fn a_1_5_5_ad_config_signs_in_under_auto() {
+    let m = search_module("ldap://127.0.0.1");
+    let raw: [u8; 16] = [
+        0x78, 0x56, 0x34, 0x12, 0xbc, 0x9a, 0xf0, 0xde, 0xff, 0xfe, 0x01, 0x02, 0x03, 0x04, 0x05,
+        0x06,
+    ];
+    let dir = Directory::new(vec![
+        bind_response(1, 0),
+        binary_entry(2, ALICE, "objectGUID", &[&raw[..]]),
+        done(2, 0),
+        bind_response(3, 0),
+        entry(4, ALICE, "memberOf", &["cn=admins,dc=corp"]),
+        done(4, 0),
+        bind_response(5, 0),
+    ]);
+    let run = login(&m, dir, "pw");
+    let Login::Identity(p) = run.login else {
+        panic!("{:?}", run.login);
+    };
+    assert_eq!(
+        p.subject,
+        format!("ldap-v2:{LOCAL_NAMESPACE}:objectguid:12345678-9abc-def0-fffe-010203040506")
+    );
+    let search = codec::search(
+        2,
+        "dc=corp,dc=example",
+        codec::SCOPE_SUBTREE,
+        "(uid=alice)",
+        &["entryUUID", "objectGUID", "nsUniqueId"],
+    )
+    .unwrap();
+    assert!(run
+        .dir
+        .written
+        .windows(search.len())
+        .any(|w| w == search.as_slice()));
+}

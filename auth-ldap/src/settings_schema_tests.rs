@@ -154,12 +154,13 @@ fn the_schema_defaults_are_the_readers() {
     assert_eq!(props["bind_service_password"]["writeOnly"], true);
 }
 
-/// `subject_attribute` names one of the immutable ids the plugin reads (default `entryUUID`); the schema and the
+/// `subject_attribute` is `auto` (the default) or one of the immutable ids the plugin reads; the schema and the
 /// reader agree on it, and on its default.
 #[test]
 fn subject_attribute_is_one_of_the_immutable_ids() {
     let minimal = json!({"url":"ldaps://directory.example","bind_dn_template":"uid={username},dc=example","base_dn":"dc=example"});
     for (value, accepted) in [
+        (json!("auto"), true),
         (json!("entryUUID"), true),
         (json!("objectGUID"), true),
         (json!("nsUniqueId"), true),
@@ -174,8 +175,5 @@ fn subject_attribute_is_one_of_the_immutable_ids() {
         agree(&[(settings, accepted)]);
     }
     let schema: Value = serde_json::from_str(SCHEMA).unwrap();
-    assert_eq!(
-        schema["properties"]["subject_attribute"]["default"],
-        "entryUUID"
-    );
+    assert_eq!(schema["properties"]["subject_attribute"]["default"], "auto");
 }

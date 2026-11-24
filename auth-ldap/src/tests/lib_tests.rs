@@ -2448,7 +2448,7 @@ fn an_ad_object_guid_is_the_guid_string_form() {
 /// id; anything else (a mutable attribute like `uid`, or the DN) is refused at boot by name.
 #[test]
 fn subject_attribute_is_one_of_the_immutable_ids() {
-    for good in ["entryUUID", "objectGUID", "nsUniqueId"] {
+    for good in ["auto", "entryUUID", "objectGUID", "nsUniqueId"] {
         assert!(
             LdapModule::new(with_subject_attribute(search_json(), good)).is_ok(),
             "{good}"
@@ -2563,5 +2563,119 @@ fn the_subject_namespace_is_the_host_and_the_base() {
     assert_ne!(
         prefix("ldaps://ad.corp.example", "dc=other,dc=example", false),
         canonical
+    );
+}
+
+/// MIGRATOR-AT-BOOT: the default `subject_attribute` is `auto`, so an image bump needs no new setting. `auto`
+/// asks for `entryUUID`, `objectGUID` and `nsUniqueId` in the one operation that resolves the user and keys the
+/// subject on the first present, in that fixed order. The subject names which one (`<tag>:<id>`), so ids of two
+/// attributes can never collide, and an explicit setting names the same subject `auto` chose.
+#[test]
+fn auto_reads_every_id_in_one_operation_and_takes_the_first_present() {
+    let cfg = base_cfg();
+    assert_eq!(cfg.subject_attribute, "auto", "the default");
+    let m = LdapModule::new(search_cfg()).unwrap();
+    let subject_of = |m: &LdapModule, attrs: &[(&str, &str)]| {
+        let mut entry = bare_entry("CN=Alice,OU=People,DC=corp,DC=example");
+        for (k, v) in attrs {
+            entry.attrs.insert(k.to_string(), vec![v.to_string()]);
+        }
+        let mut fake = FakeLdap {
+            search_entries: vec![entry],
+            no_subject: true,
+            group_attr: "memberOf".to_string(),
+            ..Default::default()
+        };
+        let p = m
+            .bind_and_identify_on(&mut fake, "alice", "pw")
+            .expect("alice binds");
+        assert_eq!(
+            fake.searches.len(),
+            2,
+            "no extra operation: {:?}",
+            fake.searches
+        );
+        assert_eq!(fake.searches[0].1, "subtree");
+        (p.subject, fake.searches[0].2.clone())
+    };
+
+    // Active Directory: only objectGUID (the codec's hex of its 16 bytes).
+    let (ad, asked) = subject_of(&m, &[("objectGUID", "00112233445566778899aabbccddeeff")]);
+    assert_eq!(
+        ad,
+        format!("ldap-v2:{AD_NAMESPACE}:objectguid:33221100-5544-7766-8899-aabbccddeeff")
+    );
+    assert_eq!(asked, ["entryUUID", "objectGUID", "nsUniqueId"]);
+    // OpenLDAP: entryUUID.
+    let (openldap, _) = subject_of(&m, &[("entryUUID", FAKE_UUID)]);
+    assert_eq!(
+        openldap,
+        format!("ldap-v2:{AD_NAMESPACE}:entryuuid:{FAKE_UUID}")
+    );
+    // 389-ds with its entryUUID plugin: entryUUID comes first; without it, nsUniqueId.
+    let (both, _) = subject_of(
+        &m,
+        &[
+            ("nsUniqueId", "66446001-1dd211b2-80000000-00000001"),
+            ("entryUUID", FAKE_UUID),
+        ],
+    );
+    assert_eq!(both, openldap);
+    let (ds, _) = subject_of(&m, &[("nsUniqueId", "66446001-1DD211B2-80000000-00000001")]);
+    assert_eq!(
+        ds,
+        format!("ldap-v2:{AD_NAMESPACE}:nsuniqueid:66446001-1dd211b2-80000000-00000001")
+    );
+
+    // An explicit setting names the same subject auto chose, asking for its attribute alone.
+    let explicit = LdapModule::new(with_subject_attribute(search_json(), "objectGUID")).unwrap();
+    let (pinned, asked) = subject_of(
+        &explicit,
+        &[("objectGUID", "00112233445566778899aabbccddeeff")],
+    );
+    assert_eq!(pinned, ad);
+    assert_eq!(asked, ["objectGUID"]);
+    // None present: refused, naming subject_attribute.
+    let mut fake = FakeLdap {
+        search_entries: vec![bare_entry("CN=Alice,OU=People,DC=corp,DC=example")],
+        no_subject: true,
+        group_attr: "memberOf".to_string(),
+        ..Default::default()
+    };
+    assert!(matches!(
+        m.bind_and_identify_on(&mut fake, "alice", "pw"),
+        Err(BindError::InvalidCredentials)
+    ));
+    assert!(
+        fake.notes.contains("subject_attribute=auto"),
+        "{:?}",
+        fake.notes.lines()
+    );
+}
+
+/// `auto` in direct bind: the read of the bound entry asks for the groups and all three ids at once.
+#[test]
+fn auto_direct_bind_asks_for_every_id_beside_the_groups() {
+    let m = LdapModule::new(base_cfg()).unwrap();
+    let mut fake = FakeLdap {
+        no_subject: true,
+        extra_attrs: vec![(
+            "objectGUID".to_string(),
+            vec!["00112233445566778899aabbccddeeff".to_string()],
+        )],
+        group_attr: "memberOf".to_string(),
+        ..Default::default()
+    };
+    let p = m
+        .bind_and_identify_on(&mut fake, "alice", "pw")
+        .expect("alice binds");
+    assert_eq!(
+        p.subject,
+        format!("ldap-v2:{AD_NAMESPACE}:objectguid:33221100-5544-7766-8899-aabbccddeeff")
+    );
+    assert_eq!(fake.searches.len(), 1);
+    assert_eq!(
+        fake.searches[0].2,
+        ["memberOf", "entryUUID", "objectGUID", "nsUniqueId"]
     );
 }
