@@ -1,7 +1,7 @@
 <!-- fleet:header:begin (rendered by `busbar-release plugin heal` from example-private/busbar-release template/ and busbar's plugins.yaml; edit it there) -->
 # busbar-auth-ldap
 
-The AD/LDAP auth module as a droppable busbar plugin: a cdylib exporting the auth C ABI. Drop it in the plugins folder, define it once under identity-providers.<name> (module: ldap, settings: url, bind_dn_template, base_dn, group_attr) and enable browser_login for that provider.
+The AD/LDAP auth module as a droppable busbar plugin: a cdylib exporting the auth C ABI. Drop it in the plugins folder, define it once under identity-providers.<name> (module: ldap, settings: url, bind_dn_template, base_dn, group_attr). In 1.6.0 it is a direct credential check through the plugin's `login` step; there is no hosted browser sign-in flow.
 
 | kind | alias | crate | busbar | license |
 |---|---|---|---|---|
@@ -37,15 +37,15 @@ and does no TLS.
 
 ## Config
 
-Configure an entry under `identity-providers:` with `browser_login: {}`
-to enable its hosted credential form. The issued key authenticates through
+Configure an entry under `identity-providers:` with `module: ldap` and its `settings`.
+1.6.0 offers no hosted browser sign-in or login page for it: the credential check runs through the
+plugin's `login` step, called with a username and password by the host or the client. The issued key authenticates through
 `keys` in `auth.chain`:
 
 ```yaml
 identity-providers:
   corp-ldap:                 # the NAME is the instance; `module:` is the plugin behind it
     module: ldap
-    browser_login: {}
     settings:
       url: "ldaps://ad.corp.example:636"
       bind_dn_template: "cn={username},cn=users,dc=corp,dc=example"
@@ -296,9 +296,9 @@ the R131 scan (`tests/abi_scan.rs`); no test holds `unsafe`.
 
 ### The login flow
 
-1. A user types a username and password on busbar's hosted login page.
-   The plugin declares `FB_LOGIN_CREDENTIAL`, so the method chooser renders a form rather than a redirect
-   button; core owns the page.
+1. A client submits a username and password to the host (1.6.0 has no hosted browser sign-in page).
+   The plugin declares `FB_LOGIN_CREDENTIAL`, the credential-form shape of login rather than a redirect
+   flow; core owns the host side.
 2. Core calls `login` (`LOGIN_CREDENTIAL`, step 3) with `L_USERNAME` and `L_PASSWORD`; the password is held in
    a block that is zeroed on drop and wiped when the login ends.
 3. The plugin OPENs a connection to the directory (egress class `operator-infrastructure`), secured by the
