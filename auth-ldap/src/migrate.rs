@@ -128,11 +128,7 @@ impl Converted {
     /// Splits the conversion into the settings the instance runs on, what `Open::settled` answers, and the report.
     pub(crate) fn into_parts(self) -> Result<(LdapConfig, Settled, Vec<&'static str>), String> {
         let bag = if self.changed {
-            // sonic-rs requires its WriteExt sink; secure first-byte serialization remains a
-            // shared producer gap. Adopt the existing completed serialization for custody.
-            let bytes =
-                sonic_rs::to_vec(&self.cfg).map_err(|e| format!("settings: {}", json_words(&e)))?;
-            Some(SecureVec::from(bytes))
+            Some(canonical_bytes(&self.cfg)?)
         } else {
             None
         };
@@ -143,6 +139,15 @@ impl Converted {
         };
         Ok((self.cfg, settled, self.report))
     }
+}
+
+/// The canonical settings as JSON, streamed straight into a wiped-on-drop block: the bag may carry
+/// a 1.5.5 literal password, and a plain `Vec` that regrew as it was written would free a block
+/// holding a copy of it unwiped. A [`SecureVec`] wipes each block it outgrows.
+pub(crate) fn canonical_bytes(cfg: &LdapConfig) -> Result<SecureVec, String> {
+    let mut bytes = SecureVec::new();
+    sonic_rs::to_writer_io(&mut bytes, cfg).map_err(|e| format!("settings: {}", json_words(&e)))?;
+    Ok(bytes)
 }
 
 /// What `Open::settled` answers: the canonical CONFIG (held wiped: it may carry a 1.5.5 literal password until

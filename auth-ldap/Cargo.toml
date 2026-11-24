@@ -19,7 +19,6 @@ serde = { workspace = true }
 # buffering arrives as the raw-number map `ServicePassword` reads by `sonic_rs::is_number_token`; on here too, so
 # the shipped cdylib reads settings exactly as the linked build does.
 sonic-rs = { workspace = true, features = ["arbitrary_precision"] }
-# Wipes the user's and the service account's password when the login that held it ends.
 
 [dev-dependencies]
 # The ONE busbar dev-dependency (rule 1b): the plugin conformance harness.

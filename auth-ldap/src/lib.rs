@@ -169,9 +169,9 @@ mod tests;
 #[cfg(test)]
 mod settings_schema_tests;
 
-/// The maximum number of `memberOf` group values read off a user entry. A hostile or misconfigured
-/// directory could list an unbounded number of groups; collection is capped here to bound memory.
-/// 4096 is far above any real-world group membership; the plugin notes it when it truncates.
+/// The maximum number of group values (`group_attr`, summed across its descriptions) read off a
+/// user entry. A hostile or misconfigured directory could list an unbounded number of groups;
+/// collection is capped here to bound memory. 4096 is far above any real-world group membership; the plugin notes it when it truncates.
 const MAX_GROUP_VALUES: usize = 4096;
 
 /// `url` with any userinfo cut to `***`, safe for a refusal, a log line or `Debug`. The authority ends where the dialer ends it (`/`, `?` or `#`) and its
@@ -406,7 +406,7 @@ pub(crate) struct LdapConfig {
     pub url: String,
 
     /// Template that turns a username into the BIND DN. `{username}` is substituted with the
-    /// (validated) username. It must be a DN (contain `=`); `LdapModule::new` refuses any other
+    /// (validated) username. It must be a DN (contain `=`); `check_settings` refuses any other
     /// template in direct-bind mode. Example: `uid={username},ou=people,dc=corp,dc=example`. An
     /// Active Directory UPN login (`{username}@corp.example`) goes through `user_search_filter`.
     ///
@@ -1187,7 +1187,7 @@ impl LdapModule {
                     return Err(BindError::InvalidCredentials);
                 };
 
-                if entry.dn.is_empty() {
+                if entry.dn.trim().is_empty() {
                     ldap.note().info(
                         "empty-dn",
                         format_args!("login refused: the search matched an entry with an empty DN"),

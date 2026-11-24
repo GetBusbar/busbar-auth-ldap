@@ -221,3 +221,27 @@ fn retired_setting_refusals_do_not_name_the_removed_flag() {
     assert!(!e.contains("--migrate-config"), "{e}");
     assert!(!e.contains("allow_insecure_transport"), "{e}");
 }
+
+/// The canonical bag that may carry a 1.5.5 literal password is written straight into a
+/// wiped-on-drop block, whole and exactly as the settings read it, however the password's
+/// characters must be escaped (a password long enough that its block grows as it is written).
+#[test]
+fn the_canonical_bag_is_written_into_a_wiped_block() {
+    for password in [
+        "MIGRATION_SECRET_CANARY".to_string(),
+        "\u{1}".repeat(300),
+        "\"".repeat(300),
+        "é".repeat(300),
+    ] {
+        let mut settings = old_settings();
+        settings["bind_service_password"] = json!(password);
+        settings["timeout_secs"] = json!(30);
+        let converted = convert(&bag(&settings)).expect("converts");
+        assert!(converted.changed);
+        let bytes: busbar_plugin_abi::secure::SecureVec =
+            super::canonical_bytes(&converted.cfg).expect("serializes");
+        let written: Value = serde_json::from_slice(bytes.as_slice()).expect("canonical JSON");
+        assert_eq!(written, serde_json::to_value(&converted.cfg).unwrap());
+        assert_eq!(written["bind_service_password"], json!(password));
+    }
+}

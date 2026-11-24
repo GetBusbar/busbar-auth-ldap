@@ -989,3 +989,20 @@ fn a_long_bind_message_uses_shared_secure_custody() {
     assert!(rest.is_empty());
     assert_eq!(encoded_password, password.as_bytes());
 }
+
+/// Directory text a note shows is cut to its first 128 characters (then `...`) and escaped, so a
+/// hostile attribute name or range option cannot write a megabyte, or a raw newline, into a log line.
+#[test]
+fn shown_directory_text_is_cut_to_128_characters_and_escaped() {
+    let exact = "é".repeat(super::SHOWN_TEXT);
+    assert_eq!(
+        super::shown(&exact).to_string(),
+        exact,
+        "128 characters are shown whole"
+    );
+    let long = format!("{exact}tail");
+    assert_eq!(super::shown(&long).to_string(), format!("{exact}..."));
+    let hostile = "\n".repeat(1 << 20);
+    let line = super::shown(&hostile).to_string();
+    assert_eq!(line, format!("{}...", "\\n".repeat(super::SHOWN_TEXT)));
+}

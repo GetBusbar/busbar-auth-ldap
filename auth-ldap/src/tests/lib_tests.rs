@@ -1759,6 +1759,72 @@ fn distinct_invalid_group_name_bytes_do_not_merge_into_one_role() {
     assert_eq!(roles, [r"CN=ops\FF,OU=Groups", r"CN=ops\FE,OU=Groups"]);
 }
 
+/// A CN whose hex escapes stop partway through a character (at the end of the value, or before
+/// literal text or a single-character escape) is not decoded: the whole DN is the role, so two
+/// such groups never merge into the CN text before the escape.
+#[test]
+fn a_cn_with_an_unfinished_hex_escape_run_falls_back_to_the_whole_dn() {
+    for dn in [
+        r"CN=ops\C3,OU=Groups",
+        r"CN=ops\C3x,OU=Groups",
+        r"CN=ops\C3\,,OU=Groups",
+        r"CN=ops\E2\82,OU=Groups",
+    ] {
+        assert_eq!(first_cn(dn), None, "{dn}");
+    }
+    let roles = roles_from_group_dns(
+        &[r"CN=ops\C3,OU=Groups".into(), r"CN=ops\C4,OU=Groups".into()],
+        RoleFrom::Cn,
+    );
+    assert_eq!(roles, [r"CN=ops\C3,OU=Groups", r"CN=ops\C4,OU=Groups"]);
+}
+
+/// De-duplication past the first 64 roles (the repeat bitmap's later words, up to the last
+/// mapped slot) keeps the first of each role, in order.
+#[test]
+fn roles_are_deduplicated_across_the_whole_bitmap() {
+    let mut dns: Vec<String> = (0..4200).map(|i| format!("CN=g{i},DC=x")).collect();
+    // Repeats in later words of the bitmap, and at the last slot the mapping reads.
+    for at in [64, 65, 127, 128, 1000, 4000] {
+        dns.insert(at, format!("CN=g{},DC=x", at % 50));
+    }
+    dns.truncate(crate::MAX_GROUP_VALUES + 1);
+    dns[crate::MAX_GROUP_VALUES] = "CN=g7,DC=x".into();
+    let roles = roles_from_group_dns(&dns, RoleFrom::Cn);
+    let mut expected: Vec<String> = Vec::new();
+    for dn in &dns {
+        let role = first_cn(dn).expect("a CN");
+        if !expected.contains(&role) {
+            expected.push(role);
+        }
+    }
+    assert_eq!(roles, expected);
+    assert_eq!(roles.len(), crate::MAX_GROUP_VALUES + 1 - 7);
+}
+
+/// A user search that answers an entry whose DN is only spaces is refused as an empty DN: no
+/// bind is sent with a blank name.
+#[test]
+fn a_user_search_entry_with_a_blank_dn_is_refused() {
+    let m = LdapModule::new(search_cfg()).unwrap();
+    let mut fake = FakeLdap {
+        search_entries: vec![DirEntry {
+            dn: "   ".to_string(),
+            attrs: BTreeMap::new(),
+        }],
+        group_attr: "memberOf".to_string(),
+        ..Default::default()
+    };
+    let r = m.bind_and_identify_on(&mut fake, "alice", "pw");
+    assert!(matches!(r, Err(BindError::InvalidCredentials)), "{r:?}");
+    assert!(fake.notes.contains("empty-dn"), "{:?}", fake.notes.lines());
+    assert!(
+        fake.binds.iter().all(|dn| !dn.trim().is_empty()),
+        "no bind with a blank name: {:?}",
+        fake.binds
+    );
+}
+
 /// Group values that map to an empty role are said once per mapping, with how many were omitted,
 /// never one line per value (up to the 4096-value cap per login).
 #[test]

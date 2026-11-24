@@ -1159,6 +1159,11 @@ fn a_4096_value_group_read_maps_every_group() {
         (p.roles[0].as_str(), p.roles[4095].as_str()),
         ("g0", "g4095")
     );
+    assert!(
+        !run.notes.contains("groups-capped"),
+        "exactly the cap is not a truncation: {:?}",
+        run.notes.lines()
+    );
 }
 
 #[test]
