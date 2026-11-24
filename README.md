@@ -54,6 +54,7 @@ identity-providers:
       bind_service_dn: "cn=busbar-svc,cn=users,dc=corp,dc=example"
       bind_service_password: { env: LDAP_BIND_PASSWORD }   # a secret reference, never a literal
       role_from: cn
+      subject_attribute: objectGUID                       # Active Directory; the default is entryUUID
 
 auth:
   chain: [keys]
@@ -75,6 +76,7 @@ auth:
 | `base_dn` | yes | — | Search base for the search-then-bind user lookup. May be empty for a directory that serves a search from base `""` (the AD Global Catalog, OpenLDAP with `olcDefaultSearchBase`). (The group read is a base read of the bound user's own entry.) |
 | `group_attr` | no | `memberOf` | The attribute on the user entry listing group memberships. Each value is a group DN. Must not be empty. Name it as the directory returns it (`memberOf`, not its OID): the reply is matched by name, case-insensitively, options ignored. |
 | `role_from` | no | `cn` | How a group DN becomes a role string: `cn` takes the value of the first `CN=` RDN in the directory's own case (a value with no `CN=` RDN, an empty one, or one whose `\XX` escapes do not decode as UTF-8 is used whole, trimmed); `dn` uses the full DN, trimmed and lowercased. `role_bindings` keys must match that spelling exactly. |
+| `subject_attribute` | no | `entryUUID` | The operational attribute holding the user's immutable id, the key of the login's subject (see [The subject](#the-subject)). One of `entryUUID` (RFC 4530: OpenLDAP, 389-ds and most directories), `objectGUID` (Active Directory) or `nsUniqueId` (389-ds). A user whose entry does not answer it is refused. |
 | `user_search_filter` | no | — | Enables search-then-bind. Must contain `{username}` in an assertion value and parse as a parenthesised RFC 4515 filter nested at most 32 levels deep (checked at boot). For example, use `(uid={username})`. |
 | `bind_service_dn` | with `user_search_filter` | — | Service-account DN used for the search-then-bind lookup. |
 | `bind_service_password` | with `user_search_filter` | — | Service-account password, a secret reference (`{ env: LDAP_BIND_PASSWORD }`). Resolved through the secret Need per search-then-bind login and wiped when the login ends; see [Limitations](#limitations). |
@@ -115,6 +117,43 @@ single entry, the plugin binds `cn=busbar-ldap-no-such-user,<base_dn>` with the 
 the result, so neither the answer, the number of binds nor the connection's reuse tells which usernames exist.
 A direct-bind login is one bind either way.
 
+### The subject
+
+A login's subject is `ldap-v2:<directory>:<id>`. `<directory>` is the base64url (no padding) of
+`<host>/<base_dn>`: the URL's host, lowercased, and `base_dn`, trimmed, lowercased and with runs of spaces
+collapsed. The port and the transport are not part of it, so moving from `ldap://` with `start_tls` to
+`ldaps://` re-keys no one; pointing the instance at another host name or base does, and every user then
+signs in as a new subject. `<id>` is the user's immutable id, read from `subject_attribute`:
+
+| `subject_attribute` | Directory | Canonical form in the subject |
+|---|---|---|
+| `entryUUID` (default) | OpenLDAP, 389-ds, most RFC 4530 servers | the UUID string, lowercased: `0b5c1d2e-3f40-4a5b-8c6d-7e8f90a1b2c3` |
+| `objectGUID` | Active Directory | the GUID string as `Get-ADUser` prints it, lowercased: the first three fields little-endian, so raw bytes `00112233445566778899aabbccddeeff` are `33221100-5544-7766-8899-aabbccddeeff` |
+| `nsUniqueId` | 389-ds, Red Hat Directory Server | the value lowercased: `66446001-1dd211b2-80000000-00000001` |
+
+The DN is never the subject. A DN changes when a user is renamed or moved, which would hand the same person a
+new identity, and a deleted user's DN can be given to a different person, who would then inherit the old
+person's key bindings, budgets and roles. An operational id is assigned once by the directory and never
+reused.
+
+The id is read in a directory operation the login already makes: in search-then-bind, the user search asks
+for it (with the service account's view of the entry); in direct bind, the read of the bound user's own entry
+after the bind asks for it beside `group_attr`. So the enumeration property above is unchanged: an unknown
+user and a wrong password still cost the same operations. If the attribute is absent from the user's entry,
+empty, multi-valued or malformed (an `objectGUID` that is not 16 bytes, a text id that is not hex digits and
+dashes), the login is refused BAD_CREDENTIAL and a `no-subject` warn line names `subject_attribute`; the
+plugin never falls back to the DN.
+
+**Active Directory.** Set `subject_attribute: objectGUID`. AD has no `entryUUID`, and `objectGUID` is
+binary: the plugin always reads it as its 16 raw bytes, never as text. The service account (search-then-bind)
+or the user (direct bind) must be able to read it, which default AD permissions allow. Use the same setting
+for AD LDS. **OpenLDAP** answers `entryUUID` when asked for it by name (an operational attribute is
+never returned for `*`), so the default works. **389-ds** answers it where its entryUUID plugin is enabled;
+otherwise set `nsUniqueId`, which every 389-ds entry carries.
+
+Subjects from 1.5.5 (`ldap:<dn>`) are not carried over: a binding keyed on one is a provider-less row, and
+hosted sign-in refuses to adopt such a row, so an `ldap-v2` subject never inherits a binding a DN subject held.
+
 ### Verdicts
 
 The plugin returns an identity for a successful login and reports bad
@@ -132,6 +171,7 @@ declined login. Login notes use the format `ldap <reason>: <text>`.
 | `directory-error` | warn | the directory exchange failed with an outage |
 | `host-step-failed` | warn | a host step failed during secret resolution or directory I/O |
 | `service-rebind-failed` | debug | the connection could not be restored to the service account for reuse |
+| `no-subject` | warn | the user's entry did not answer `subject_attribute` (absent, empty, multi-valued or malformed): the login is refused |
 | `no-entry`, `group-read-refused`, `no-group-attribute`, `range-truncated`, `groups-capped`, `over-cap`, `not-utf8-values`, `empty-group-role` | warn | the login stands with fewer (or no) roles |
 | `close-failed` | debug | the host returned an error while releasing the directory connection |
 | `reference-skipped` | debug | a search referral was ignored; referrals are not chased |
@@ -232,6 +272,9 @@ Unrecognized shapes are refused (R_CONFIG) with a line naming the field; empty o
 passwords are reported with a `TODO` and require a directory credential update. Report lines never include
 setting values or passwords, and conversion opens no directory connection.
 
+The subject changed: 1.5.5 answered `ldap:<dn>`, 1.6.0 answers `ldap-v2:<directory>:<immutable id>` keyed on
+`subject_attribute` (`entryUUID` by default; set `objectGUID` for Active Directory). See [The subject](#the-subject).
+
 The credential form rejects passwords containing Unicode control characters
 (including NUL, tab, CR/LF and DEL) before capturing them or opening a directory
 connection. Before opening a connection for search-then-bind, the plugin checks
@@ -328,13 +371,10 @@ the R131 scan (`tests/abi_scan.rs`); no test holds `unsafe`.
    check, no token, no redirect. A step the host answers later parks the chain and
    resumes it where it stopped; nothing is sent twice.
 4. On a successful bind it reads the user's group memberships
-   (`memberOf` by default) and answers the identity, subject
-   `ldap:<the user entry's DN>` and groups set from the mapped
-   group names. The DN is the one the directory returns for the bound
-   entry (falling back to the DN bound as when the group read returns no
-   entry). The subject mapping assumes case-insensitive DN values with
-   insignificant runs of ASCII spaces. It trims the DN, applies Unicode
-   lowercasing and collapses each run of ASCII spaces to one. A wrong credential is REFUSED BAD_CREDENTIAL; a
+   (`memberOf` by default) and answers the identity: subject
+   `ldap-v2:<directory>:<immutable id>` (the `subject_attribute` value, read in the user search or, in
+   direct bind, beside the groups; never the DN, see [The subject](#the-subject)) and groups set from the
+   mapped group names. A user with no immutable id is refused. A wrong credential is REFUSED BAD_CREDENTIAL; a
    directory that cannot answer (connect, TLS, timeout) is FAILED, which core renders as an outage and may
    retry. Every deadline is core's (`limits.timeout_ms`); the plugin has no timer.
 

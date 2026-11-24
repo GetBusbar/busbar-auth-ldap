@@ -14,7 +14,8 @@
 //!    StartTLS extended operation), and performs a **BIND** with the user's DN and password over it
 //!    ([`codec`], [`conversation`]).
 //! 4. On a successful bind it reads the user's group memberships (the `group_attr` attribute, `memberOf` by
-//!    default) and answers `ID_SUBJECT` (`ldap:<dn>`) and one `ID_GROUP` per role, the group names, which the
+//!    default) and answers `ID_SUBJECT` (`ldap-v2:<directory>:<immutable id>`, keyed on `subject_attribute`,
+//!    `entryUUID` by default, never the DN) and one `ID_GROUP` per role, the group names, which the
 //!    operator's `auth.role_bindings.<provider name>` maps to policy.
 //!
 //! What core owns, so the plugin does not: every timeout (`limits.timeout_ms`), the transport policy (a
@@ -431,6 +432,17 @@ pub(crate) struct LdapConfig {
     #[serde(default, skip_serializing_if = "is_role_from_cn")]
     pub role_from: RoleFrom,
 
+    /// The operational attribute whose value is the user's IMMUTABLE id, the key of the subject
+    /// (`ldap-v2:<directory>:<id>`): `entryUUID` (RFC 4530; OpenLDAP, 389-ds and most servers, the default),
+    /// `objectGUID` (Active Directory; binary, named as its GUID string) or `nsUniqueId` (389-ds). Never the DN:
+    /// a rename or a move changes it, and a deleted user's DN can be reused by someone else. A user whose entry
+    /// does not answer it is refused.
+    #[serde(
+        default = "default_subject_attribute",
+        skip_serializing_if = "is_default_subject_attribute"
+    )]
+    pub subject_attribute: String,
+
     /// Optional search-then-bind: an LDAP filter to locate the user entry BEFORE binding, e.g.
     /// `(sAMAccountName={username})`. When set, `bind_service_dn`/`bind_service_password` are used to
     /// bind for the search. When absent, the plugin binds directly with `bind_dn_template`.
@@ -481,6 +493,30 @@ fn is_default_group_attr(attr: &str) -> bool {
     attr == DEFAULT_GROUP_ATTR
 }
 
+/// The default `subject_attribute`.
+const DEFAULT_SUBJECT_ATTRIBUTE: &str = "entryUUID";
+
+/// Active Directory's immutable id: 16 raw bytes, not text ([`is_binary_attribute`]).
+const OBJECT_GUID: &str = "objectGUID";
+
+/// The attributes `subject_attribute` may name: operational ids a directory assigns once and never changes.
+const SUBJECT_ATTRIBUTES: [&str; 3] = [DEFAULT_SUBJECT_ATTRIBUTE, OBJECT_GUID, "nsUniqueId"];
+
+fn default_subject_attribute() -> String {
+    String::from(DEFAULT_SUBJECT_ATTRIBUTE)
+}
+
+fn is_default_subject_attribute(attr: &str) -> bool {
+    attr == DEFAULT_SUBJECT_ATTRIBUTE
+}
+
+/// Whether the attribute description `description` names a binary attribute (`objectGUID`, options ignored):
+/// the codec hands each of its values as the lowercase hex of the raw bytes, never as text, whether or not the
+/// bytes happen to be UTF-8.
+pub(crate) fn is_binary_attribute(description: &str) -> bool {
+    attribute_type(description).eq_ignore_ascii_case(OBJECT_GUID)
+}
+
 fn is_role_from_cn(role_from: &RoleFrom) -> bool {
     *role_from == RoleFrom::Cn
 }
@@ -500,6 +536,7 @@ impl fmt::Debug for LdapConfig {
             .field("base_dn", &self.base_dn)
             .field("group_attr", &self.group_attr)
             .field("role_from", &self.role_from)
+            .field("subject_attribute", &self.subject_attribute)
             .field("user_search_filter", &self.user_search_filter)
             .field("bind_service_dn", &self.bind_service_dn)
             .field(
@@ -522,6 +559,8 @@ pub(crate) struct LdapModule {
     host: String,
     port: u16,
     security: conversation::Security,
+    /// `ldap-v2:<b64url(directory)>:`, the prefix of every subject the instance answers ([`subject_prefix`]).
+    subject_prefix: String,
 }
 
 impl LdapModule {
@@ -531,11 +570,13 @@ impl LdapModule {
         let url = conversation::read_url(&cfg.url, cfg.start_tls)
             .map_err(|why| error_text(&format_args!("settings.url: {why}")))?;
         let (host, port, security) = (owned(url.host), url.port, url.security);
+        let subject_prefix = subject_prefix(&host, &cfg.base_dn);
         Ok(Self {
             cfg,
             host,
             port,
             security,
+            subject_prefix,
         })
     }
 
@@ -614,6 +655,13 @@ pub(crate) fn check_settings(cfg: &LdapConfig) -> Result<(), String> {
 
     if cfg.group_attr.trim().is_empty() {
         refuse("group_attr", "must not be empty");
+    }
+    if !SUBJECT_ATTRIBUTES.contains(&cfg.subject_attribute.as_str()) {
+        refuse(
+            "subject_attribute",
+            "must be `entryUUID` (RFC 4530: OpenLDAP, 389-ds and most directories), `objectGUID` \
+             (Active Directory) or `nsUniqueId` (389-ds): an id the directory never changes or reuses",
+        );
     }
     if let Some(f) = &cfg.user_search_filter {
         if !f.contains("{username}") {
@@ -722,7 +770,7 @@ pub(crate) enum Login {
 /// A verified identity: the subject core records and the roles (group names) mapped from the user's group DNs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Identity {
-    /// `ldap:<normalised DN>`.
+    /// `ldap-v2:<base64url(directory)>:<immutable id>` ([`subject_prefix`], [`immutable_id_into`]).
     pub(crate) subject: String,
     /// The roles, in the directory's order, de-duplicated.
     pub(crate) roles: Vec<String>,
@@ -848,8 +896,8 @@ fn partial_range(description: &str) -> Option<&str> {
     })
 }
 
-/// The attribute list that asks for no attributes (RFC 4511 §4.5.1.8): the user search needs only
-/// the entry's DN, which every SearchResultEntry carries.
+/// The attribute list that asks for no attributes (RFC 4511 §4.5.1.8): a search for it keeps none
+/// ([`conversation`] reads every reply by what was asked).
 const NO_ATTRIBUTES: &str = "1.1";
 
 /// LDAP result code 49, invalidCredentials (RFC 4511 §4.1.9).
@@ -953,8 +1001,9 @@ pub(crate) enum SearchScope {
     Subtree,
 }
 
-/// A directory entry as a search answers it: its DN and its text-valued attributes. A value that is
-/// not UTF-8 is left out of its attribute's values (and noted). The codec decodes it (keeping only
+/// A directory entry as a search answers it: its DN and its attributes. A text value that is not UTF-8
+/// is left out of its attribute's values (and noted); a binary attribute's values
+/// ([`is_binary_attribute`]) are the lowercase hex of their bytes. The codec decodes it (keeping only
 /// the attributes the search asked for) and the plugin reads it in place: outside the tests an entry
 /// cannot be copied (WASTE-AUTH-SECRETS W6).
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -1002,7 +1051,7 @@ pub(crate) fn owned(s: &str) -> String {
 
 /// `s` folded to lower case exactly as `str::to_lowercase` folds it (Unicode rules, final sigma
 /// included): an ASCII value is lowered in its one copy, any other takes the Unicode fold, which
-/// std offers only as that call (the crate root's, as [`principal_id`]'s fold is).
+/// std offers only as that call (the crate root's, as [`fold_dn_into`]'s fold is).
 pub(crate) fn folded(s: &str) -> String {
     if s.is_ascii() {
         let mut out = owned(s);
@@ -1082,31 +1131,20 @@ pub(crate) trait LdapBackend: Send {
     fn note(&mut self) -> &mut notes::Notes;
 }
 
-/// Build the STABLE principal id from the user entry's DN: the DN the directory RETURNED for the
-/// bound entry (the group read's objectName) when it returned one, else the DN bound as. The
-/// submitted username is user-controlled in its CASING (`Alice`/`alice`), its spacing
-/// (`John  Smith`/`John Smith`) and form (`DOMAIN\alice`); using it raw would mint DIFFERENT
-/// identities — and duplicate self-serve keys and budgets — for the SAME entry. The DN is normalised
-/// for case-ignore matching (RFC 4518 §2): case folded and every run of spaces collapsed to one, so
-/// there is exactly one canonical `ldap:<dn>` per directory identity, in both direct-template and
-/// search-then-bind modes. Lowercasing is Unicode-aware (`to_lowercase`, not
-/// `to_ascii_lowercase`) — `validate_username` allows non-ASCII names, so an ASCII-only fold would
-/// mint two distinct principals for two casings of a non-ASCII username. (RFC 4518's NFKC step
-/// needs a Unicode normalisation table this crate does not carry; the directory's own spelling of
-/// the DN is preferred for that reason.)
-fn principal_id(user_dn: &str) -> String {
-    let mut id = String::with_capacity(user_dn.len() + 5);
-    id.push_str("ldap:");
-    let dn = user_dn.trim();
+/// `dn` normalised for case-ignore matching (RFC 4518 §2), appended to `out`: trimmed, case folded
+/// (Unicode-aware, as `to_lowercase` folds) and every run of spaces collapsed to one. (RFC 4518's NFKC
+/// step needs a Unicode normalisation table this crate does not carry.)
+fn fold_dn_into(out: &mut String, dn: &str) {
+    let dn = dn.trim();
     let mut space = false;
     let mut push = |c: char| {
         if c == ' ' {
             if !space {
-                id.push(' ');
+                out.push(' ');
             }
             space = true;
         } else {
-            id.push(c);
+            out.push(c);
             space = false;
         }
     };
@@ -1117,7 +1155,98 @@ fn principal_id(user_dn: &str) -> String {
     } else {
         dn.to_lowercase().chars().for_each(push);
     }
-    id
+}
+
+/// The base64url alphabet (RFC 4648 §5).
+const BASE64URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+/// `bytes` as base64url with no padding (RFC 4648 §5), appended to `out`: the encoding the GitHub and OIDC
+/// plugins name their identity namespaces in.
+pub(crate) fn base64url_into(out: &mut String, bytes: &[u8]) {
+    for chunk in bytes.chunks(3) {
+        let at = |i: usize| u32::from(chunk.get(i).copied().unwrap_or(0));
+        let n = (at(0) << 16) | (at(1) << 8) | at(2);
+        // 1, 2 or 3 bytes are 2, 3 or 4 sextets.
+        for i in 0..=chunk.len() {
+            let sextet = (n >> (18 - 6 * i)) & 0x3f;
+            out.push(char::from(BASE64URL[sextet as usize]));
+        }
+    }
+}
+
+/// The prefix of every subject an instance answers: `ldap-v2:` + base64url (no padding) of the directory's
+/// identity + `:`. The directory's identity is the URL's host (lowercased) and the `base_dn` (normalised as
+/// [`fold_dn_into`] does), `<host>/<base_dn>`: the port and the transport (`ldaps://`, `start_tls`) are not part
+/// of it, so securing the connection differently re-keys no one; pointing the instance at another host or base
+/// does.
+fn subject_prefix(host: &str, base_dn: &str) -> String {
+    const PREFIX: &str = "ldap-v2:";
+    let mut directory = String::with_capacity(host.len() + 1 + base_dn.len());
+    fold_dn_into(&mut directory, host);
+    directory.push('/');
+    fold_dn_into(&mut directory, base_dn);
+    let mut prefix = String::with_capacity(PREFIX.len() + directory.len().div_ceil(3) * 4 + 1);
+    prefix.push_str(PREFIX);
+    base64url_into(&mut prefix, directory.as_bytes());
+    prefix.push(':');
+    prefix
+}
+
+/// The longest text id (`entryUUID`, `nsUniqueId`) read: both are 35 or 36 characters.
+const MAX_ID_LEN: usize = 64;
+
+/// The order the 16 bytes of an `objectGUID` are named in its GUID string: the first three fields are
+/// little-endian on the wire (the Windows `GUID` layout), the last two are bytes in order.
+const GUID_ORDER: [usize; 16] = [3, 2, 1, 0, 5, 4, 7, 6, 8, 9, 10, 11, 12, 13, 14, 15];
+
+/// The user's IMMUTABLE id in its canonical form, appended to `out`: the one value of `attribute` on `entry`
+/// (its descriptions matched by type, case-insensitively, options ignored). A text id (`entryUUID`,
+/// `nsUniqueId`) is trimmed and lowercased, and must be hex digits and dashes; an `objectGUID` (the codec's
+/// lowercase hex of its 16 raw bytes, [`is_binary_attribute`]) is named in the standard GUID string form,
+/// lowercased, as `Get-ADUser` prints it: `xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`. Why there is none, otherwise:
+/// the login is then refused, never keyed on the DN.
+fn immutable_id_into(
+    out: &mut String,
+    entry: &DirEntry,
+    attribute: &str,
+) -> Result<(), &'static str> {
+    let mut values = entry
+        .attrs
+        .iter()
+        .filter(|(description, _)| attribute_type(description).eq_ignore_ascii_case(attribute))
+        .flat_map(|(_, values)| values);
+    let Some(value) = values.next() else {
+        return Err("absent from the user's entry (or hidden from the reader by an ACL)");
+    };
+    if values.next().is_some() {
+        return Err("has more than one value on the user's entry");
+    }
+    let value = value.trim();
+    if value.is_empty() {
+        return Err("is empty on the user's entry");
+    }
+    if is_binary_attribute(attribute) {
+        let hex = value.as_bytes();
+        if hex.len() != 32 || !hex.iter().all(u8::is_ascii_hexdigit) {
+            return Err("is not a 16-byte objectGUID on the user's entry");
+        }
+        for (i, &byte) in GUID_ORDER.iter().enumerate() {
+            if matches!(i, 4 | 6 | 8 | 10) {
+                out.push('-');
+            }
+            for &digit in &hex[2 * byte..2 * byte + 2] {
+                out.push(char::from(digit.to_ascii_lowercase()));
+            }
+        }
+        return Ok(());
+    }
+    if value.len() > MAX_ID_LEN || !value.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') {
+        return Err("is not an id of hex digits and dashes on the user's entry");
+    }
+    value
+        .bytes()
+        .for_each(|b| out.push(char::from(b.to_ascii_lowercase())));
+    Ok(())
 }
 
 /// The RDN of the entry a search-then-bind login binds when its search found no single user.
@@ -1161,6 +1290,13 @@ impl LdapModule {
         // The search did not single out a user: the login is refused, after the same user bind a wrong
         // password costs (ENUMERATION: same answer, same directory work).
         let mut absent = false;
+        // The subject: the instance's prefix, then the user's immutable id once it is read (in the user search,
+        // or direct bind's read of the bound entry). Until then, why there is none.
+        let attribute = self.cfg.subject_attribute.as_str();
+        let mut subject = String::with_capacity(self.subject_prefix.len() + 36);
+        subject.push_str(&self.subject_prefix);
+        let mut id: Result<(), &'static str> =
+            Err("absent: the read of the user's entry answered no entry");
         let service_dn = self.cfg.bind_service_dn.as_deref().unwrap_or("");
         let user_dn: &str = match plan {
             LoginPlan::Direct(dn) => dn,
@@ -1179,19 +1315,24 @@ impl LdapModule {
                     }
                     ldap.serving();
                 }
+                // The search that resolves the user also reads its immutable id: no operation of its own, so
+                // an unknown user still costs exactly what a wrong password does.
                 found_user = ldap
                     .search(
                         &self.cfg.base_dn,
                         SearchScope::Subtree,
                         filter,
-                        &[NO_ATTRIBUTES],
+                        &[attribute],
                     )
                     .await
                     .map_err(at("user search"))?;
                 let entries = &*found_user;
 
                 match entries {
-                    [entry] if !entry.dn.trim().is_empty() => &entry.dn,
+                    [entry] if !entry.dn.trim().is_empty() => {
+                        id = immutable_id_into(&mut subject, entry, attribute);
+                        &entry.dn
+                    }
                     _ => {
                         if entries.len() > 1 {
                             ldap.note().info(
@@ -1257,13 +1398,17 @@ impl LdapModule {
             return Err(BindError::Rejected { rc });
         }
 
+        // Direct bind resolved the user with no search, so its one read of the bound entry asks for the
+        // immutable id beside the groups; search-then-bind read it in the user search.
+        let direct = matches!(plan, LoginPlan::Direct(_));
+        let asked = [self.cfg.group_attr.as_str(), attribute];
         let mut refused = None;
         let entries = match ldap
             .search(
                 user_dn,
                 SearchScope::Base,
                 "(objectClass=*)",
-                &[self.cfg.group_attr.as_str()],
+                if direct { &asked[..] } else { &asked[..1] },
             )
             .await
         {
@@ -1275,7 +1420,7 @@ impl LdapModule {
         };
 
         // The login is over: hand the connection back as the service account (search-then-bind) or
-        // unbind it (direct bind). A failure here is ignored: the identity is already established.
+        // unbind it (direct bind). A failure here is ignored: the directory has answered all the login needs.
         let service_for_pool =
             matches!(plan, LoginPlan::Search(_)).then_some((service_dn, service));
         let _ = ldap.conclude(service_for_pool).await;
@@ -1292,7 +1437,6 @@ impl LdapModule {
             );
         }
 
-        let mut entry_dn: Option<&str> = None;
         let mut roles = Vec::new();
         if entries.is_empty() && refused.is_none() {
             ldap.note().warn(
@@ -1305,8 +1449,8 @@ impl LdapModule {
             );
         }
         if let Some(entry) = entries.first() {
-            if !entry.dn.trim().is_empty() {
-                entry_dn = Some(&entry.dn);
+            if direct {
+                id = immutable_id_into(&mut subject, entry, attribute);
             }
 
             // The group attribute's descriptions (the directory may split it by `;range=`), in the order of
@@ -1349,13 +1493,13 @@ impl LdapModule {
                     ),
                 );
             }
-            if let Some((attribute, range)) = first_partial {
+            if let Some((partial_attr, range)) = first_partial {
                 ldap.note().warn(
                     "range-truncated",
                     format_args!(
                         "attribute {} range={} ({partial} partial): truncated by the \
                          directory's MaxValRange; only the returned values are mapped to roles",
-                        codec::shown(attribute),
+                        codec::shown(partial_attr),
                         codec::shown(range)
                     ),
                 );
@@ -1373,9 +1517,19 @@ impl LdapModule {
             );
         }
 
-        Ok(Identity {
-            subject: principal_id(entry_dn.unwrap_or(user_dn)),
-            roles,
-        })
+        // No immutable id, no identity: the DN is never the subject (a rename changes it, and a deleted user's
+        // DN can be reused by someone else). Refused as a bad credential, after the same directory work.
+        if let Err(why) = id {
+            ldap.note().warn(
+                "no-subject",
+                format_args!(
+                    "subject_attribute={attribute}: {why}; the login is refused (the DN is never the \
+                     subject; set subject_attribute to the directory's immutable id: entryUUID, \
+                     objectGUID for Active Directory, or nsUniqueId)"
+                ),
+            );
+            return Err(BindError::InvalidCredentials);
+        }
+        Ok(Identity { subject, roles })
     }
 }

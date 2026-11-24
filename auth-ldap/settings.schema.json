@@ -36,6 +36,16 @@
       ],
       "default": "cn"
     },
+    "subject_attribute": {
+      "type": "string",
+      "enum": [
+        "entryUUID",
+        "objectGUID",
+        "nsUniqueId"
+      ],
+      "default": "entryUUID",
+      "description": "The operational attribute holding the user's immutable id, the key of the subject ldap-v2:<base64url(host/base_dn)>:<id>. entryUUID (RFC 4530: OpenLDAP, 389-ds, most directories), objectGUID (Active Directory; named as its lowercase GUID string) or nsUniqueId (389-ds). Never the DN: a rename changes it and a deleted user's DN can be reused. A user whose entry lacks it is refused."
+    },
     "user_search_filter": {
       "type": [
         "string",

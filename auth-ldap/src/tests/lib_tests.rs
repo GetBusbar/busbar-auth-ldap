@@ -11,8 +11,8 @@ use crate::escape_filter_value as escape_filter;
 use crate::groups::{first_cn, roles_from_group_dns, validate_username};
 use crate::notes::Notes;
 use crate::{
-    principal_id, BindError, DirEntry, Identity, Io, LdapBackend, LdapConfig, LdapModule, Login,
-    RoleFrom, SearchScope,
+    BindError, DirEntry, Identity, Io, LdapBackend, LdapConfig, LdapModule, Login, RoleFrom,
+    SearchScope,
 };
 use busbar_plugin_abi::secure::SecureVec;
 use futures::executor::block_on;
@@ -989,8 +989,8 @@ fn search_no_match_is_invalid_credentials() {
     assert!(matches!(r, Err(BindError::InvalidCredentials)));
 }
 
-/// A successful search-then-bind returns `Identify`
-/// with the CN-mapped roles and a principal id keyed on the resolved DN, lowercased.
+/// A successful search-then-bind returns `Identify` with the CN-mapped roles and a subject keyed on the
+/// entry's `entryUUID` (read in the user search), not on the DN.
 #[test]
 fn successful_bind_identifies_with_roles_and_normalized_id() {
     let m = LdapModule::new(search_cfg()).unwrap();
@@ -1009,7 +1009,7 @@ fn successful_bind_identifies_with_roles_and_normalized_id() {
     let p = m
         .bind_and_identify_on(&mut fake, "Alice", "right-pw")
         .expect("bind should succeed");
-    assert_eq!(p.subject, "ldap:cn=alice,ou=people,dc=corp,dc=example");
+    assert_eq!(p.subject, format!("ldap-v2:{AD_NAMESPACE}:{FAKE_UUID}"));
     assert_eq!(p.roles, vec!["engineers".to_string(), "sre".to_string()]);
     assert!(fake.unbound, "connection should be unbound on success");
 
@@ -1019,7 +1019,7 @@ fn successful_bind_identifies_with_roles_and_normalized_id() {
             (
                 "dc=corp,dc=example".to_string(),
                 "subtree",
-                vec!["1.1".to_string()],
+                vec!["entryUUID".to_string()],
             ),
             (
                 "CN=Alice,OU=People,DC=corp,DC=example".to_string(),
@@ -1049,7 +1049,7 @@ fn a_configured_group_attr_is_requested_and_read() {
         vec![(
             "uid=alice,ou=people,dc=corp,dc=example".to_string(),
             "base",
-            vec!["seeAlso".to_string()],
+            vec!["seeAlso".to_string(), "entryUUID".to_string()],
         )]
     );
 }
@@ -1189,7 +1189,8 @@ fn ambiguous_search_is_rejected() {
     );
 }
 
-/// Two username casings resolve to the SAME principal id (direct-template mode).
+/// Two username casings resolve to the SAME subject (direct-template mode): it is the entry's `entryUUID`,
+/// never the typed username.
 #[test]
 fn username_casing_yields_same_principal_id() {
     let m = LdapModule::new(base_cfg()).unwrap();
@@ -1203,17 +1204,14 @@ fn username_casing_yields_same_principal_id() {
     assert_eq!(id_for("Alice"), id_for("alice"));
     assert_eq!(
         id_for("alice"),
-        "ldap:uid=alice,ou=people,dc=corp,dc=example"
-    );
-
-    assert_eq!(
-        principal_id("uid=Alice,DC=X"),
-        principal_id("uid=alice,dc=x")
+        format!("ldap-v2:{AD_NAMESPACE}:{FAKE_UUID}")
     );
 }
 
+/// However the username is typed and however the directory spells the entry's DN, the subject is the same
+/// and names neither.
 #[test]
-fn the_principal_is_the_dn_the_directory_returns() {
+fn the_subject_names_neither_the_typed_username_nor_the_dn() {
     let m = LdapModule::new(base_cfg()).unwrap();
     let id_for = |u: &str| {
         let mut fake = FakeLdap {
@@ -1222,32 +1220,30 @@ fn the_principal_is_the_dn_the_directory_returns() {
         };
         m.bind_and_identify_on(&mut fake, u, "pw").unwrap().subject
     };
-    // The returned DN names another OU than the template (`ou=people`), so an id built from the
-    // typed spelling cannot pass for it.
     for typed in ["John  Smith", "john smith", "JOHN SMITH"] {
+        let subject = id_for(typed);
         assert_eq!(
-            id_for(typed),
-            "ldap:uid=john smith,ou=staff,dc=corp,dc=example",
+            subject,
+            format!("ldap-v2:{AD_NAMESPACE}:{FAKE_UUID}"),
             "{typed:?}"
         );
+        assert!(!subject.to_ascii_lowercase().contains("john"), "{subject}");
     }
 }
 
+/// A group read that answers no entry: search-then-bind keeps the subject it read in the user search (the
+/// login carries no roles); direct bind, which reads the id in that read, has none and is refused.
 #[test]
-fn with_no_entry_the_principal_is_the_bound_dn_normalised() {
+fn with_no_group_entry_only_search_then_bind_has_its_subject() {
     let m = LdapModule::new(base_cfg()).unwrap();
-    let id_for = |u: &str| {
-        let mut fake = FakeLdap {
-            base_empty: true,
-            ..Default::default()
-        };
-        m.bind_and_identify_on(&mut fake, u, "pw").unwrap().subject
+    let mut fake = FakeLdap {
+        base_empty: true,
+        ..Default::default()
     };
-    assert_eq!(id_for("John  Smith"), id_for("John Smith"));
-    assert_eq!(
-        id_for("John   Smith"),
-        "ldap:uid=john smith,ou=people,dc=corp,dc=example"
-    );
+    assert!(matches!(
+        m.bind_and_identify_on(&mut fake, "John Smith", "pw"),
+        Err(BindError::InvalidCredentials)
+    ));
 
     let m = LdapModule::new(search_cfg()).unwrap();
     let mut fake = FakeLdap {
@@ -1259,7 +1255,8 @@ fn with_no_entry_the_principal_is_the_bound_dn_normalised() {
         ..Default::default()
     };
     let p = m.bind_and_identify_on(&mut fake, "jsmith", "pw").unwrap();
-    assert_eq!(p.subject, "ldap:cn=john smith,ou=people,dc=corp,dc=example");
+    assert_eq!(p.subject, format!("ldap-v2:{AD_NAMESPACE}:{FAKE_UUID}"));
+    assert!(p.roles.is_empty());
 }
 
 /// An oversized `memberOf` is capped so a hostile directory cannot exhaust memory.
@@ -1445,17 +1442,14 @@ fn search_path_rejects_empty_resolved_dn() {
     );
 }
 
-/// `principal_id` must be Unicode-aware. `to_ascii_lowercase` leaves non-ASCII
-/// letters untouched, so two Unicode casings of the same name mint two distinct `ldap:` principals.
-/// A Unicode-aware `to_lowercase` collapses them to one canonical id.
+/// The DN fold (the subject namespace's `base_dn`) must be Unicode-aware. `to_ascii_lowercase` leaves non-ASCII
+/// letters untouched, so two Unicode casings of the same base would mint two distinct namespaces.
+/// A Unicode-aware `to_lowercase` collapses them to one canonical form.
 #[test]
-fn unicode_username_casing_yields_same_principal_id() {
-    assert_eq!(principal_id("uid=Ä,dc=x"), principal_id("uid=ä,dc=x"));
+fn unicode_casings_fold_to_one_dn() {
+    assert_eq!(fold("uid=Ä,dc=x"), fold("uid=ä,dc=x"));
 
-    assert_eq!(
-        principal_id("cn=ÉLODIE,dc=x"),
-        principal_id("cn=élodie,dc=x")
-    );
+    assert_eq!(fold("cn=ÉLODIE,dc=x"), fold("cn=élodie,dc=x"));
 }
 
 /// On the search-then-bind path, the USER bind must present the SUBMITTED password.
@@ -1663,7 +1657,7 @@ fn login_over_maps_what_the_directory_said() {
     assert_eq!(
         run(&mut fine),
         Login::Identity(Identity {
-            subject: "ldap:uid=alice,ou=people,dc=corp,dc=example".to_string(),
+            subject: format!("ldap-v2:{AD_NAMESPACE}:{FAKE_UUID}"),
             roles: vec!["engineers".to_string()],
         })
     );
@@ -1804,11 +1798,13 @@ fn direct_bind_unknown_user_and_wrong_password_get_the_same_answer() {
     assert_eq!(run(32), wrong, "noSuchObject answers as invalidCredentials");
 }
 
-/// A group read the bound user's ACL hides answers no entry: the login stands with no roles and says so at warn.
+/// A group read the bound user's ACL hides answers no entry: search-then-bind (whose subject the user search
+/// read) stands with no roles and says so at warn.
 #[test]
 fn a_group_read_with_no_entry_is_noted() {
-    let m = LdapModule::new(base_cfg()).unwrap();
+    let m = LdapModule::new(search_cfg()).unwrap();
     let mut fake = FakeLdap {
+        search_entries: vec![bare_entry("CN=Alice,OU=People,DC=corp,DC=example")],
         base_empty: true,
         group_attr: "memberOf".to_string(),
         ..Default::default()
@@ -2073,10 +2069,10 @@ fn shown_url_cuts_userinfo_at_its_last_at() {
     assert_eq!(crate::shown_url("svc:p@w@host"), "***@host");
 }
 
-/// The principal id built without a folded copy is the one `to_lowercase` + collapse built, for
+/// The DN fold built without a folded copy is the one `to_lowercase` + collapse built, for
 /// ASCII DNs and for the non-ASCII ones that keep the Unicode-aware fold (final sigma included).
 #[test]
-fn the_principal_id_is_the_folded_copy_one() {
+fn the_dn_fold_is_the_folded_copy_one() {
     fn folded_copy(user_dn: &str) -> String {
         let mut id = String::from("ldap:");
         let mut space = false;
@@ -2104,7 +2100,7 @@ fn the_principal_id_is_the_folded_copy_one() {
         "CN=Ünïcödé  Ñame,DC=İstanbul",
         "CN=\u{3000}wide\u{3000},DC=x",
     ] {
-        assert_eq!(super::principal_id(dn), folded_copy(dn), "{dn:?}");
+        assert_eq!(fold(dn), folded_copy(dn), "{dn:?}");
     }
 }
 
@@ -2512,4 +2508,60 @@ fn the_subject_read_adds_no_directory_operation() {
         // Service bind, user search, user bind, group read (this fake concludes by unbinding).
         assert_eq!((binds, searches), (2, 2), "{attribute}");
     }
+}
+
+/// `dn` as [`crate::fold_dn_into`] folds it, after an `ldap:` marker (so an empty fold still shows).
+fn fold(dn: &str) -> String {
+    let mut out = String::from("ldap:");
+    crate::fold_dn_into(&mut out, dn);
+    out
+}
+
+/// base64url with no padding (RFC 4648 §10 test vectors, in the URL-safe alphabet).
+#[test]
+fn base64url_is_rfc_4648_without_padding() {
+    for (text, encoded) in [
+        (&b""[..], ""),
+        (b"f", "Zg"),
+        (b"fo", "Zm8"),
+        (b"foo", "Zm9v"),
+        (b"foob", "Zm9vYg"),
+        (b"fooba", "Zm9vYmE"),
+        (b"foobar", "Zm9vYmFy"),
+        (&[0xfb, 0xff, 0xbf][..], "-_-_"),
+    ] {
+        let mut out = String::new();
+        crate::base64url_into(&mut out, text);
+        assert_eq!(out, encoded, "{text:?}");
+    }
+}
+
+/// The subject namespace is the URL's host and the `base_dn`, folded: a casing of either, surrounding
+/// spaces, the port and the transport (`ldaps://`, `start_tls`) change no subject; another host or base does.
+#[test]
+fn the_subject_namespace_is_the_host_and_the_base() {
+    let prefix = |url: &str, base: &str, start_tls: bool| {
+        let cfg: LdapConfig = serde_json::from_value(serde_json::json!({
+            "url": url,
+            "bind_dn_template": "uid={username},dc=corp,dc=example",
+            "base_dn": base,
+            "start_tls": start_tls,
+        }))
+        .unwrap();
+        LdapModule::new(cfg).unwrap().subject_prefix
+    };
+    let canonical = prefix("ldaps://ad.corp.example:636", "dc=corp,dc=example", false);
+    assert_eq!(canonical, format!("ldap-v2:{AD_NAMESPACE}:"));
+    assert_eq!(
+        prefix("ldap://AD.Corp.Example:389", " DC=Corp,DC=Example ", true),
+        canonical
+    );
+    assert_ne!(
+        prefix("ldaps://other.corp.example", "dc=corp,dc=example", false),
+        canonical
+    );
+    assert_ne!(
+        prefix("ldaps://ad.corp.example", "dc=other,dc=example", false),
+        canonical
+    );
 }
