@@ -51,17 +51,18 @@ impl Notes {
         self.put(level::DEBUG, reason, text);
     }
 
-    /// The login's CN buffer: the group mapping unescapes each CN into it ([`crate::groups::roles_of`]).
+    /// The login's CN buffer: the group mapping unescapes CNs into it ([`crate::groups::roles_of`]).
     pub(crate) fn cn_buffer(&mut self) -> &mut String {
         &mut self.cn
     }
 
     /// Appends another login stage's lines, within the same bound.
     pub(crate) fn absorb(&mut self, other: Notes) {
-        for note in other.lines {
-            if self.lines.len() < MAX_NOTES {
-                self.lines.push(note);
-            }
+        if self.lines.is_empty() {
+            self.lines = other.lines;
+        } else {
+            self.lines
+                .extend(other.lines.into_iter().take(MAX_NOTES - self.lines.len()));
         }
     }
 

@@ -151,6 +151,10 @@ impl Value<'_> {
 
     /// Append the decoded bytes.
     fn push(&self, out: &mut Vec<u8>) {
+        if self.raw.len() == self.len {
+            out.extend_from_slice(self.raw);
+            return;
+        }
         let mut k = 0;
         while k < self.raw.len() {
             if self.raw[k] == b'\\' {
@@ -300,20 +304,22 @@ fn hex(c: u8) -> Option<u8> {
 
 /// An assertion value: value characters, `\XX` escapes checked; `None` on a broken escape.
 fn value(i: &[u8]) -> Option<(Value<'_>, &[u8])> {
-    let end = i.iter().position(|c| !is_value_char(*c)).unwrap_or(i.len());
-    let (raw, rest) = i.split_at(end);
-    let mut k = 0;
+    let mut end = 0;
     let mut len = 0;
-    while k < raw.len() {
-        if raw[k] == b'\\' {
-            raw.get(k + 1).copied().and_then(hex)?;
-            raw.get(k + 2).copied().and_then(hex)?;
-            k += 3;
+    while let Some(&byte) = i.get(end) {
+        if !is_value_char(byte) {
+            break;
+        }
+        if byte == b'\\' {
+            i.get(end + 1).copied().and_then(hex)?;
+            i.get(end + 2).copied().and_then(hex)?;
+            end += 3;
         } else {
-            k += 1;
+            end += 1;
         }
         len += 1;
     }
+    let (raw, rest) = i.split_at(end);
     Some((Value { raw, len }, rest))
 }
 

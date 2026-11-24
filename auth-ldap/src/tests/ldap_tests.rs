@@ -56,11 +56,8 @@ fn the_submitted_credential_is_read_off_the_records() {
     input.put_text(auth_tag::L_PASSWORD, "pw").unwrap();
     input.put_text(auth_tag::L_RETURN_TO, "/after").unwrap();
     let got = read_submitted(input.as_bytes());
-    assert_eq!(got.username.as_deref(), Some("alice"));
-    assert_eq!(
-        got.password.as_ref().map(|p| p.as_slice()),
-        Some(&b"pw"[..])
-    );
+    assert_eq!(got.username, Some("alice"));
+    assert_eq!(got.password, Some(&b"pw"[..]));
     assert!(got.unreadable.is_none());
 
     let none = read_submitted(&[]);

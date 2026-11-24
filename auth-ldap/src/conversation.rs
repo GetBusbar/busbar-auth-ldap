@@ -432,7 +432,6 @@ impl<S: Stream> LdapBackend for Over<S> {
         }
         let id = self.next_id();
         let mut op = Op::new(id);
-        self.request.clear();
         codec::start_tls_into(&mut self.request, id);
         self.put_request().await?;
         match self.reply(&mut op, &any_attribute).await? {
@@ -494,7 +493,6 @@ impl<S: Stream> LdapBackend for Over<S> {
         };
         let id = self.next_id();
         let mut op = Op::new(id);
-        self.request.clear();
         codec::search_into(&mut self.request, id, base, scope, filter, attrs)
             .map_err(|e| Io::Failed(error_text(e)))?;
         self.put_request().await?;
@@ -534,7 +532,6 @@ impl<S: Stream> LdapBackend for Over<S> {
 
     async fn unbind(&mut self) -> Result<(), Io> {
         let id = self.next_id();
-        self.request.clear();
         codec::unbind_into(&mut self.request, id);
         self.put_request().await
     }

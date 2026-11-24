@@ -40,8 +40,8 @@ const MAX_ROLES: usize = crate::MAX_GROUP_VALUES + 1;
 /// Map the raw group-membership DN values off the directory to role strings,
 /// honoring [`RoleFrom`], de-duplicated and order-preserving, appended to the caller's `out` (the
 /// list the identity carries). The module hands it the values borrowed from the directory's entry,
-/// so a group DN is never copied before it becomes its role. A CN is unescaped into the login's one buffer ([`crate::notes::Notes::cn_buffer`], cleared per
-/// value) and copied out once at its exact size, so a role is one allocation with no spare room.
+/// so a group DN is never copied before it becomes its role. Escaped CNs are decoded into the
+/// login's reusable buffer. Each role is copied out once at its exact size.
 pub(crate) fn roles_of<'a>(
     group_dns: impl Iterator<Item = &'a str>,
     mode: RoleFrom,
@@ -52,14 +52,9 @@ pub(crate) fn roles_of<'a>(
     for dn in group_dns.take(MAX_ROLES) {
         let role = match mode {
             RoleFrom::Cn => {
-                let scratch = notes.cn_buffer();
-                if first_cn_into(dn, scratch) && !scratch.is_empty() {
-                    crate::owned(scratch)
-                } else {
-                    // A memberOf value with no usable CN (no CN RDN, or an empty one) falls back
-                    // to the whole trimmed value so membership is never silently dropped.
-                    crate::owned(dn.trim())
-                }
+                // A memberOf value with no usable CN falls back to the whole trimmed value.
+                let cn = cn_value(dn, notes.cn_buffer()).filter(|value| !value.is_empty());
+                crate::owned(cn.unwrap_or_else(|| dn.trim()))
             }
             RoleFrom::Dn => crate::folded(dn.trim()),
         };
@@ -112,28 +107,31 @@ fn dedup_keeping_first(roles: &mut Vec<String>) {
 /// Extract the value of the first `CN=` attribute of a DN, unescaping its RFC 4514 escapes (every
 /// `\c` single-character escape and `\XX` hex pair). Case-insensitive on the `CN` attribute name (LDAP is). A
 /// multi-valued RDN (`CN=a+UID=b`) is split at its unescaped `+`, and an RDN with no `=` is
-/// skipped. `false` if there is no CN component, or if its hex escapes do not decode as UTF-8 (the
-/// caller then uses the whole value); the value is written into `out`, cleared first.
-pub(crate) fn first_cn_into(dn: &str, out: &mut String) -> bool {
-    out.clear();
+/// skipped. The value borrows from the DN when unescaped and from `scratch` when it needs
+/// decoding. An absent CN component or invalid UTF-8 in its escapes yields `None`.
+fn cn_value<'a>(dn: &'a str, scratch: &'a mut String) -> Option<&'a str> {
     for rdn in split_unescaped(dn, b',') {
         for ava in split_unescaped(rdn, b'+') {
             let Some((attr, val)) = ava.split_once('=') else {
                 continue;
             };
             if attr.trim().eq_ignore_ascii_case("cn") {
-                return unescape_rdn_value(trim_unescaped(val), out);
+                let value = trim_unescaped(val);
+                if !value.contains('\\') {
+                    return Some(value);
+                }
+                scratch.clear();
+                return unescape_rdn_value(value, scratch).then_some(scratch.as_str());
             }
         }
     }
-    false
+    None
 }
 
-/// [`first_cn_into`] into a String of its own (the tests' form).
+/// [`cn_value`] into a String of its own (the tests' form).
 #[cfg(test)]
 pub(crate) fn first_cn(dn: &str) -> Option<String> {
-    let mut out = String::new();
-    first_cn_into(dn, &mut out).then_some(out)
+    cn_value(dn, &mut String::new()).map(crate::owned)
 }
 
 /// Trim `v` of leading whitespace and of trailing whitespace that is not escaped (RFC 4514: a
@@ -187,11 +185,6 @@ fn split_unescaped(dn: &str, sep: u8) -> impl Iterator<Item = &str> {
 /// Consecutive `\XX` bytes are buffered and decoded together as UTF-8, so a multi-byte character
 /// encoded as several hex escapes (e.g. `\C3\A9` → `é`) round-trips correctly.
 fn unescape_rdn_value(v: &str, out: &mut String) -> bool {
-    // No escape at all (the common case): every character is copied as it is.
-    if !v.contains('\\') {
-        out.push_str(v);
-        return true;
-    }
     let bytes = v.as_bytes();
     // A run of `\XX` bytes decodes as UTF-8 as a whole. A character is at most four bytes and is
     // written the moment it is complete, so the run is only ever held as one incomplete character.

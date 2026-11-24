@@ -405,25 +405,27 @@ fn text(bytes: &[u8], what: &'static str) -> Result<String, BerError> {
 }
 
 fn lossy_text(bytes: &[u8], budget: &mut usize) -> Result<String, BerError> {
-    let mut remaining = bytes;
-    let mut len = 0;
-    loop {
-        match std::str::from_utf8(remaining) {
-            Ok(valid) => {
-                len += valid.len();
-                break;
-            }
-            Err(error) => {
-                len += error.valid_up_to() + '\u{fffd}'.len_utf8();
-                match error.error_len() {
-                    Some(n) => remaining = &remaining[error.valid_up_to() + n..],
-                    None => break,
-                }
-            }
+    let first_invalid = match std::str::from_utf8(bytes) {
+        Ok(valid) => {
+            charge(budget, valid.len())?;
+            return Ok(crate::owned(valid));
         }
-    }
+        Err(error) => error.valid_up_to(),
+    };
+    // Count the replacement characters before allocating the repaired text.
+    let len = first_invalid
+        + bytes[first_invalid..]
+            .utf8_chunks()
+            .map(|chunk| {
+                let replacement_len = if chunk.invalid().is_empty() {
+                    0
+                } else {
+                    '\u{fffd}'.len_utf8()
+                };
+                chunk.valid().len() + replacement_len
+            })
+            .sum::<usize>();
     charge(budget, len)?;
-    // Text that is UTF-8 already is copied once; repaired text is the one String the repair made.
     Ok(match String::from_utf8_lossy(bytes) {
         Cow::Borrowed(valid) => crate::owned(valid),
         Cow::Owned(repaired) => repaired,
@@ -500,7 +502,7 @@ fn entry(
             // Sized once for the values it can keep (the elements were validated whole already):
             // no regrowth while a 4096-value group list decodes.
             let room = MAX_VALUES_KEPT.saturating_sub(held);
-            values.reserve(count_elements(vals).min(room));
+            values.reserve(count_elements(vals, room));
         }
         let mut dropped = 0_usize;
         let mut skipped = 0_usize;
@@ -547,16 +549,15 @@ fn entry(
     Ok(found)
 }
 
-/// How many elements `content` holds (a counted walk of their headers; an element that does not
-/// read ends the count, which only sizes a reservation).
-fn count_elements(mut content: &[u8]) -> usize {
+/// How many elements `content` holds, up to the requested reservation limit.
+fn count_elements(mut content: &[u8], limit: usize) -> usize {
     let mut n = 0;
-    while let Ok((_, rest)) = ber::read(content) {
+    while n < limit && !content.is_empty() {
+        let Ok((_, rest)) = ber::read(content) else {
+            break;
+        };
         n += 1;
         content = rest;
-        if content.is_empty() {
-            break;
-        }
     }
     n
 }

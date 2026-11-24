@@ -713,12 +713,12 @@ impl LdapModule {
     /// directories) or a username the plugin never sends is refused here (`None`, noted), so no connection is
     /// opened and no secret resolved for it. Otherwise the login's plan, built once (WASTE-AUTH-SECRETS W6),
     /// and its password.
-    pub(crate) fn plan<'a>(
+    pub(crate) fn plan<'a, P: AsRef<[u8]> + ?Sized>(
         &self,
         notes: &mut notes::Notes,
         username: Option<&str>,
-        password: Option<&'a SecureVec>,
-    ) -> Option<(LoginPlan, &'a SecureVec)> {
+        password: Option<&'a P>,
+    ) -> Option<(LoginPlan, &'a P)> {
         let (Some(username), Some(password)) = (username, password) else {
             notes.info(
                 "missing-field",
@@ -726,7 +726,7 @@ impl LdapModule {
             );
             return None;
         };
-        if password.is_empty() {
+        if password.as_ref().is_empty() {
             notes.info(
                 "empty-password",
                 format_args!(
