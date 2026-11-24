@@ -133,10 +133,26 @@ setting would:
 | `nsUniqueId` | `nsuniqueid` | 389-ds, Red Hat Directory Server | the value lowercased: `66446001-1dd211b2-80000000-00000001` |
 
 `subject_attribute` defaults to `auto`: the plugin asks for all three attributes in one operation and keys
-the subject on the first the user's entry holds, in the table's order. A 1.5.5 instance of any of these
+the subject on the first that is on the user's entry, in the table's order. An attribute is on the entry when
+the directory returned it, even if none of its values could be read (a value that is not UTF-8 is dropped):
+such an attribute is chosen and refuses, and the next one is not tried. A 1.5.5 instance of any of these
 directories therefore signs in after the upgrade with no new setting. An explicit `entryUUID`, `objectGUID` or
 `nsUniqueId` asks for that attribute alone; pin one if a directory may gain a preferred attribute later
 (389-ds enabling its entryUUID plugin would move `auto` from `nsuniqueid` to `entryuuid`, re-keying its users).
+
+**Active Directory: set `subject_attribute: objectGUID`.** `auto` prefers `entryUUID`, and Active Directory
+does not assign one, but a schema-extended AD can define an `entryUUID` attribute that is an ordinary,
+possibly user-writable attribute rather than a directory-assigned id. Under `auto`, a user who could write
+their own `entryUUID` would choose their own subject. Pinning `objectGUID` keys every AD user on the id the
+directory assigns.
+
+**What the directory part names, by design.** `<directory>` is the host and `base_dn` only, without the port.
+So two directories served from one host under the same `base_dn` (on two ports, for example) are one identity
+space: if they hold copied ids (a replica, a restored backup), the same id on both is the same subject. Give
+such directories distinct host names or bases if they must stay apart. Editing `base_dn` (other than its
+casing and spacing, which are folded) changes `<directory>` and re-keys every user. In direct bind `base_dn`
+is used for nothing else, so such an edit changes no login's outcome, yet every user then signs in as a new
+subject.
 
 The DN is never the subject. A DN changes when a user is renamed or moved, which would hand the same person a
 new identity, and a deleted user's DN can be given to a different person, who would then inherit the old
@@ -146,10 +162,11 @@ reused.
 The id is read in a directory operation the login already makes: in search-then-bind, the user search asks
 for it (with the service account's view of the entry); in direct bind, the read of the bound user's own entry
 after the bind asks for it beside `group_attr`. So the enumeration property above is unchanged: an unknown
-user and a wrong password still cost the same operations. If no asked-for attribute is on the user's entry,
-or the chosen one is empty, multi-valued or malformed (an `objectGUID` that is not 16 bytes, a text id that
-is not hex digits and dashes; the next attribute is never tried instead), the login is refused
-BAD_CREDENTIAL and a `no-subject` warn line names `subject_attribute`; the plugin never falls back to the DN.
+user and a wrong password still cost the same operations. The login is refused BAD_CREDENTIAL, with a
+`no-subject` warn line naming `subject_attribute`, if no asked-for attribute is on the user's entry, or if the
+chosen one is empty, multi-valued, malformed (an `objectGUID` that is not 16 bytes, a text id that is not hex
+digits and dashes) or has no readable value (every value was not UTF-8). The next attribute is never tried
+instead, and the plugin never falls back to the DN.
 
 **Active Directory.** `objectGUID` is binary: the plugin always reads it as its 16 raw bytes, never as text.
 The service account (search-then-bind) or the user (direct bind) must be able to read it, which default AD
@@ -234,7 +251,11 @@ dropped the same way, unlogged, and the login is unchanged.
   at `info` with its reason. A group read that answers no entry for the
   bound user, or answers result 32 (noSuchObject) or 50
   (insufficientAccessRights) — an ACL hiding the user's own entry — logs a
-  `warn` naming the code: the login stands, with no roles. Any other
+  `warn` naming the code. In search-then-bind the login stands, with no
+  roles (its id came from the user search). In direct bind the login is
+  refused BAD_CREDENTIAL with a `no-subject` line: that read is the only
+  place the id comes from, and with no id there is no subject (see
+  [Differences from 1.5.5](#differences-from-155)). Any other
   failed group read is an outage, as is a successful base-scope group read
   that returns multiple entries. One operation reads at most 1024 directory
   messages and 16 MiB in all, and decodes at most 4 MiB of DNs, names and
@@ -285,6 +306,14 @@ setting values or passwords, and conversion opens no directory connection.
 
 The subject changed: 1.5.5 answered `ldap:<dn>`, 1.6.0 answers `ldap-v2:<directory>:<tag>:<immutable id>` keyed on
 `subject_attribute` (`auto` by default, which needs no new setting on AD, OpenLDAP or 389-ds). See [The subject](#the-subject).
+
+A direct-bind user who cannot read their own entry is refused in 1.6.0. In 1.5.5 a direct-bind login whose
+read of the bound user's entry answered result 32 (noSuchObject), result 50 (insufficientAccessRights) or no
+entry signed in with no roles. In 1.6.0 that read is where the user's immutable id comes from, so the login
+has no id and no subject and is refused BAD_CREDENTIAL with a `no-subject` warn line. Grant users read access
+to their own entry's `subject_attribute` (and `group_attr`), or use search-then-bind, where the service
+account's search reads the id. A search-then-bind login whose group read is refused still signs in, with no
+roles, as before.
 
 The credential form rejects passwords containing Unicode control characters
 (including NUL, tab, CR/LF and DEL) before capturing them or opening a directory
