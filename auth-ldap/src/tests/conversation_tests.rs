@@ -706,7 +706,10 @@ fn a_search_keeps_at_most_two_entries() {
     });
 
     let m = search_module("ldap://127.0.0.1");
-    let run = login(&m, Directory::new(many(5)), "pw");
+    // An ambiguous search is refused after the equivalent user bind (ENUMERATION).
+    let mut replies = many(5);
+    replies.push(bind_response(3, 49));
+    let run = login(&m, Directory::new(replies), "pw");
     assert_eq!(run.login, Login::BadCredential);
     assert!(run.notes.contains("matched at least 2 entries"));
 }
@@ -790,6 +793,8 @@ fn a_search_reference_is_skipped() {
         bind_response(1, 0),
         reference(2, b"ldap://elsewhere/"),
         done(2, 0),
+        // No entry: refused after the equivalent user bind (ENUMERATION).
+        bind_response(3, 49),
     ]);
     assert_eq!(login(&m, dir, "pw").login, Login::BadCredential);
 }

@@ -1120,6 +1120,22 @@ fn principal_id(user_dn: &str) -> String {
     id
 }
 
+/// The RDN of the entry a search-then-bind login binds when its search found no single user.
+const ABSENT_USER_RDN: &str = "cn=busbar-ldap-no-such-user";
+
+/// The DN that equivalent bind names: under `base_dn`, so the directory does the same DN lookup a real user
+/// bind costs, and never the service account (a failed bind there could lock it out) nor a found entry.
+fn absent_user_dn(base_dn: &str) -> String {
+    let base = base_dn.trim();
+    let mut dn = String::with_capacity(ABSENT_USER_RDN.len() + 1 + base.len());
+    dn.push_str(ABSENT_USER_RDN);
+    if !base.is_empty() {
+        dn.push(',');
+        dn.push_str(base);
+    }
+    dn
+}
+
 impl LdapModule {
     /// The login under its `plan`: secure the connection, BIND (as the service account first in
     /// search-then-bind), read the user's groups, conclude, and build an [`Identity`]. Generic over
@@ -1141,6 +1157,10 @@ impl LdapModule {
         })?;
 
         let found_user: Found;
+        let absent_dn: String;
+        // The search did not single out a user: the login is refused, after the same user bind a wrong
+        // password costs (ENUMERATION: same answer, same directory work).
+        let mut absent = false;
         let service_dn = self.cfg.bind_service_dn.as_deref().unwrap_or("");
         let user_dn: &str = match plan {
             LoginPlan::Direct(dn) => dn,
@@ -1170,32 +1190,35 @@ impl LdapModule {
                     .map_err(at("user search"))?;
                 let entries = &*found_user;
 
-                if entries.len() > 1 {
-                    ldap.note().info(
-                        "ambiguous",
-                        format_args!(
-                            "login refused: user_search_filter matched at least {} entries (ambiguous)",
-                            entries.len()
-                        ),
-                    );
-                    return Err(BindError::InvalidCredentials);
+                match entries {
+                    [entry] if !entry.dn.trim().is_empty() => &entry.dn,
+                    _ => {
+                        if entries.len() > 1 {
+                            ldap.note().info(
+                                "ambiguous",
+                                format_args!(
+                                    "login refused: user_search_filter matched at least {} entries (ambiguous)",
+                                    entries.len()
+                                ),
+                            );
+                        } else if entries.is_empty() {
+                            ldap.note().info(
+                                "no-match",
+                                format_args!("login refused: no search match for the username"),
+                            );
+                        } else {
+                            ldap.note().info(
+                                "empty-dn",
+                                format_args!(
+                                    "login refused: the search matched an entry with an empty DN"
+                                ),
+                            );
+                        }
+                        absent = true;
+                        absent_dn = absent_user_dn(&self.cfg.base_dn);
+                        &absent_dn
+                    }
                 }
-                let Some(entry) = entries.first() else {
-                    ldap.note().info(
-                        "no-match",
-                        format_args!("login refused: no search match for the username"),
-                    );
-                    return Err(BindError::InvalidCredentials);
-                };
-
-                if entry.dn.trim().is_empty() {
-                    ldap.note().info(
-                        "empty-dn",
-                        format_args!("login refused: the search matched an entry with an empty DN"),
-                    );
-                    return Err(BindError::InvalidCredentials);
-                }
-                &entry.dn
             }
         };
 
@@ -1203,6 +1226,17 @@ impl LdapModule {
             .simple_bind(user_dn, password)
             .await
             .map_err(at("bind"))?;
+        if absent {
+            // Whatever the directory said to the equivalent bind, no user was found: refused, unless the
+            // directory could not answer, which a real user bind would have reported the same way.
+            if rc != 0 && is_outage(rc) {
+                return Err(BindError::Directory(format!(
+                    "user bind rejected (rc={rc} {})",
+                    codec::rc_name(rc)
+                )));
+            }
+            return Err(BindError::InvalidCredentials);
+        }
         if rc == LDAP_INVALID_CREDENTIALS {
             ldap.note().info(
                 "invalid-credentials",

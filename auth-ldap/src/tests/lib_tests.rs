@@ -932,8 +932,8 @@ fn the_outage_codes_are_the_server_conditions() {
     }
 }
 
-/// A search that matches nothing → `InvalidCredentials`, without ever
-/// attempting the user bind.
+/// A search that matches nothing → `InvalidCredentials`, after the same user bind a wrong password
+/// costs (`an_unknown_user_and_a_wrong_password_get_the_same_answer_and_the_same_binds`).
 #[test]
 fn search_no_match_is_invalid_credentials() {
     let m = LdapModule::new(search_cfg()).unwrap();

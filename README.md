@@ -92,7 +92,28 @@ an empty `url` or one without a host.
 
 Transport security is core's. `check` states the one endpoint the settings name: `ldaps://` is TLS_REQUIRED,
 `ldap://` with `start_tls: true` is TLS_INBAND, and plain `ldap://` is TLS_NONE, which core refuses unless the
-operator accepts it on the instance (the plugin has no loopback rule and no override of its own).
+operator accepts it on the instance (the plugin has no loopback rule and no override of its own). A plain
+`ldap://` directory, on any host, loopback included, is refused at boot (BUSBAR-3160, the message names the
+line to add) until the instance block carries the acceptance, which is for a test or lab directory only:
+
+```yaml
+identity-providers:
+  corp-ldap:
+    module: ldap
+    insecure_transport: { accept: plaintext, reason: "lab directory, no TLS" }
+    settings:
+      url: ldap://ldap.lab.example:389
+```
+
+Busbar logs and audits that acceptance at every boot (BUSBAR-3162). It is an instance key, not a plugin
+setting: a `settings.insecure_transport` (or the 1.5.5 `settings.allow_insecure_transport`) does not admit a
+plaintext directory.
+
+A search-then-bind login answers an unknown username exactly as a wrong password: the same BAD_CREDENTIAL
+refusal after the same directory work (service bind, user search, one user bind). When the search finds no
+single entry, the plugin binds `cn=busbar-ldap-no-such-user,<base_dn>` with the submitted password and ignores
+the result, so neither the answer, the number of binds nor the connection's reuse tells which usernames exist.
+A direct-bind login is one bind either way.
 
 ### Verdicts
 
