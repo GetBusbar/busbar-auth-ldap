@@ -157,8 +157,13 @@ permissions allow. **OpenLDAP** answers `entryUUID` when asked for it by name (a
 never returned for `*`). **389-ds** answers `entryUUID` where its plugin is enabled and `nsUniqueId` on every
 entry. A directory ignores the attributes it does not know (RFC 4511 §4.5.1.8), so `auto` costs nothing extra.
 
-Subjects from 1.5.5 (`ldap:<dn>`) are not carried over: a binding keyed on one is a provider-less row, and
-hosted sign-in refuses to adopt such a row, so an `ldap-v2` subject never inherits a binding a DN subject held.
+Subjects from 1.5.5 (`ldap:<dn>`) are not carried over. The upgrade keeps a 1.5.5 self-serve key with that
+subject and no provider; a self-serve mint looks a key up by its exact subject, and an `ldap-v2` subject never
+equals an `ldap:` one, so no 1.6 login adopts it: a user's first 1.6 sign-in mints a new key, and a person who
+now holds a reused DN inherits nothing. The old key and its usage stay in the Store under their old id (revoke
+it once its user has moved). Carrying a user's old key over is an operator decision: core's cold principal
+transition (`docs/operations/principal-transition.md` in busbar) maps `ldap:<dn>` to `ldap-v2:...` on evidence
+that the DN was that person's (a directory export of DN and `entryUUID`/`objectGUID` from before the upgrade).
 
 ### Verdicts
 
