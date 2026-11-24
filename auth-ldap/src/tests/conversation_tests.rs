@@ -1495,3 +1495,55 @@ fn a_1_5_5_ad_config_signs_in_under_auto() {
         .windows(search.len())
         .any(|w| w == search.as_slice()));
 }
+
+/// An entry whose attributes hold the raw `values` (not necessarily UTF-8), in the order given.
+fn raw_entry(id: i64, dn: &str, attrs: &[(&str, &[&[u8]])]) -> Vec<u8> {
+    let mut list = Vec::new();
+    for (name, values) in attrs {
+        let mut vals = Vec::new();
+        for v in *values {
+            ber::tlv(&mut vals, ber::OCTET_STRING, v);
+        }
+        let mut a = Vec::new();
+        ber::tlv(&mut a, ber::OCTET_STRING, name.as_bytes());
+        ber::tlv(&mut a, ber::SET, &vals);
+        ber::tlv(&mut list, ber::SEQUENCE, &a);
+    }
+    let mut op = Vec::new();
+    ber::tlv(&mut op, ber::OCTET_STRING, dn.as_bytes());
+    ber::tlv(&mut op, ber::SEQUENCE, &list);
+    message(id, ber::element(0x64, &op))
+}
+
+/// One search-then-bind login of `alice` under `auto` whose user search returns `attrs`: the replies a found
+/// user costs (service bind, user search, user bind, group read, service rebind).
+fn auto_login_over(attrs: &[(&str, &[&[u8]])]) -> Run {
+    let m = search_module("ldap://127.0.0.1");
+    let dir = Directory::new(vec![
+        bind_response(1, 0),
+        raw_entry(2, ALICE, attrs),
+        done(2, 0),
+        bind_response(3, 0),
+        entry(4, ALICE, "memberOf", &["cn=admins,dc=corp"]),
+        done(4, 0),
+        bind_response(5, 0),
+    ]);
+    login(&m, dir, "pw")
+}
+
+/// `auto` never passes over the attribute it chose: an `entryUUID` that is ON the entry but whose one value the
+/// codec dropped (not UTF-8) is present and unusable, so the login is refused, not keyed on the `nsUniqueId`
+/// beside it (FINISH-g4 review 15:30 point 1).
+#[test]
+fn auto_refuses_a_present_entry_uuid_whose_value_was_dropped() {
+    let dropped: &[&[u8]] = &[b"\xff\xfe-not-utf8".as_slice()];
+    let unique: &[&[u8]] = &[b"66446001-1dd211b2-80000000-00000001".as_slice()];
+    let run = auto_login_over(&[("entryUUID", dropped), ("nsUniqueId", unique)]);
+    assert_eq!(run.login, Login::BadCredential);
+    assert!(
+        run.notes.contains("subject_attribute=auto"),
+        "{:?}",
+        run.notes.lines()
+    );
+    assert!(run.dir.replies.is_empty(), "five operations, no more");
+}
