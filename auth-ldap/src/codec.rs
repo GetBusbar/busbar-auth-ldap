@@ -14,14 +14,14 @@
 use std::borrow::Cow;
 
 use crate::ber::{self, BerError, Tlv};
-use crate::filter;
 use crate::notes::Notes;
-pub(crate) use crate::Entry;
+use crate::{filter, DirEntry};
 use busbar_plugin_abi::secure::SecureVec;
 
 /// The StartTLS extended operation's name (RFC 4511 §4.14.1).
 const START_TLS_OID: &str = "1.3.6.1.4.1.1466.20037";
 
+const BIND_REQUEST: u8 = 0x60;
 const BIND_RESPONSE: u8 = 0x61;
 const UNBIND_REQUEST: u8 = 0x42;
 const SEARCH_REQUEST: u8 = 0x63;
@@ -32,10 +32,15 @@ const EXTENDED_REQUEST: u8 = 0x77;
 const EXTENDED_RESPONSE: u8 = 0x78;
 /// ExtendedRequest's `requestName` [0] (RFC 4511 §4.12).
 const REQUEST_NAME: u8 = 0x80;
+/// BindRequest's simple authentication choice [0] (RFC 4511 §4.2).
+const SIMPLE_AUTHENTICATION: u8 = 0x80;
+
+/// Active Directory's diagnostic data code for a locked account.
+pub(crate) const AD_LOCKOUT_CODE: &str = "775";
 
 /// The most values one attribute keeps: one past the group cap, so the module still sees (and
 /// logs) a truncation; the rest are skipped, never turned into strings.
-pub(crate) const MAX_VALUES_KEPT: usize = crate::MAX_GROUP_VALUES + 1;
+const MAX_VALUES_KEPT: usize = crate::MAX_GROUP_VALUES + 1;
 
 /// What one operation's replies may decode into memory (DNs, attribute names, values): 4 MiB. A
 /// 16 MiB message of tiny values would otherwise become millions of strings.
@@ -87,8 +92,9 @@ fn begin_message(out: &mut Vec<u8>, id: i32) -> usize {
 /// reserved to exactly the message's size and written once, front to back (a regrowth would leave a
 /// copy of the password behind, unwiped).
 pub(crate) fn simple_bind(id: i32, dn: &str, password: &SecureVec) -> SecureVec {
+    const LDAP_VERSION: i64 = 3;
     let head = |n: usize| ber::tlv_len(n) - n;
-    let bind_public = ber::int_len(3) + ber::tlv_len(dn.len()) + head(password.len());
+    let bind_public = ber::int_len(LDAP_VERSION) + ber::tlv_len(dn.len()) + head(password.len());
     let op_len = bind_public + password.len();
     let content_len = ber::int_len(i64::from(id)) + head(op_len) + op_len;
     let mut message =
@@ -96,10 +102,10 @@ pub(crate) fn simple_bind(id: i32, dn: &str, password: &SecureVec) -> SecureVec 
     let out = &mut message;
     ber::push_header(out, ber::SEQUENCE, content_len);
     ber::int(out, ber::INTEGER, i64::from(id));
-    ber::push_header(out, 0x60, op_len); // BindRequest
-    ber::int(out, ber::INTEGER, 3);
+    ber::push_header(out, BIND_REQUEST, op_len);
+    ber::int(out, ber::INTEGER, LDAP_VERSION);
     ber::tlv(out, ber::OCTET_STRING, dn.as_bytes());
-    ber::push_header(out, 0x80, password.len()); // authentication: simple [0]
+    ber::push_header(out, SIMPLE_AUTHENTICATION, password.len());
     out.extend_from_slice(password.as_slice());
     message
 }
@@ -258,22 +264,24 @@ impl LdapResult {
         {
             return false;
         }
-        let mut fields = text.split(',').skip(1).map(str::trim);
-        let context =
-            fields.any(|field| field.eq_ignore_ascii_case("comment: AcceptSecurityContext error"));
-        if !context {
-            return false;
-        }
         // Only an entire data field matches, never 7750, x775 or text containing "data 775".
         // Conflicting/duplicate data fields are not a trustworthy diagnostic classification.
-        let mut data = text.split(',').skip(1).map(str::trim).filter(|field| {
-            field
-                .get(..5)
-                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("data "))
-        });
-        data.next()
-            .is_some_and(|field| field.eq_ignore_ascii_case("data 775"))
-            && data.next().is_none()
+        const DATA_PREFIX: &str = "data ";
+        let (mut context, mut locked) = (false, false);
+        for field in text.split(',').skip(1).map(str::trim) {
+            context |= field.eq_ignore_ascii_case("comment: AcceptSecurityContext error");
+            let Some((_, value)) = field
+                .split_at_checked(DATA_PREFIX.len())
+                .filter(|(prefix, _)| prefix.eq_ignore_ascii_case(DATA_PREFIX))
+            else {
+                continue;
+            };
+            if locked || value != AD_LOCKOUT_CODE {
+                return false;
+            }
+            locked = true;
+        }
+        context && locked
     }
 }
 
@@ -301,13 +309,13 @@ pub const fn rc_name(rc: u32) -> &'static str {
         19 => "constraintViolation",
         20 => "attributeOrValueExists",
         21 => "invalidAttributeSyntax",
-        32 => "noSuchObject",
+        crate::LDAP_NO_SUCH_OBJECT => "noSuchObject",
         33 => "aliasProblem",
         34 => "invalidDNSyntax",
         36 => "aliasDereferencingProblem",
         48 => "inappropriateAuthentication",
-        49 => "invalidCredentials",
-        50 => "insufficientAccessRights",
+        crate::LDAP_INVALID_CREDENTIALS => "invalidCredentials",
+        crate::LDAP_INSUFFICIENT_ACCESS => "insufficientAccessRights",
         51 => "busy",
         52 => "unavailable",
         53 => "unwillingToPerform",
@@ -376,7 +384,7 @@ pub enum Reply {
     /// A BindResponse.
     Bind(LdapResult),
     /// A SearchResultEntry.
-    Entry(Entry),
+    Entry(DirEntry),
     /// A SearchResultReference (a referral the module does not follow).
     Reference,
     /// A SearchResultDone.
@@ -460,14 +468,14 @@ fn entry(
     warned: &mut u32,
     notes: &mut Notes,
     wanted: &dyn Fn(&str) -> bool,
-) -> Result<Entry, BerError> {
+) -> Result<DirEntry, BerError> {
     let (dn, rest) = ber::expect(content, ber::OCTET_STRING, "an entry without its DN")?;
     charge(budget, dn.len())?;
     let dn = text(dn, "an entry DN that is not UTF-8")?;
     let (mut list, _) = ber::expect(rest, ber::SEQUENCE, "an entry without its attributes")?;
-    let mut found = Entry {
+    let mut found = DirEntry {
         dn,
-        ..Entry::default()
+        ..DirEntry::default()
     };
     while !list.is_empty() {
         let (Tlv { tag, content }, next) = ber::read(list)?;

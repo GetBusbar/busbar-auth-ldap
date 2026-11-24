@@ -76,40 +76,30 @@ pub fn encode(filter: &str) -> Result<Vec<u8>, &'static str> {
 /// the output buffer.
 type Parsed<'a> = Option<&'a [u8]>;
 
-/// Run `step`; when it fails, cut whatever it wrote back off `out`.
-fn attempt<'a>(out: &mut Vec<u8>, step: impl FnOnce(&mut Vec<u8>) -> Parsed<'a>) -> Parsed<'a> {
+/// A parenthesised filter at nesting level `depth` (1 = outermost).
+fn filter<'a>(i: &'a [u8], depth: usize, out: &mut Vec<u8>) -> Parsed<'a> {
+    if depth > MAX_DEPTH {
+        return None;
+    }
+    let i = i.strip_prefix(b"(")?;
     let mark = out.len();
-    let rest = step(out);
+    let rest = match i {
+        [b'&', tail @ ..] => and_or(tail, AND, depth, out),
+        [b'|', tail @ ..] => and_or(tail, OR, depth, out),
+        [b'!', tail @ ..] => not(tail, depth, out),
+        _ => item(i, out),
+    }
+    .and_then(|tail| tail.strip_prefix(b")"));
     if rest.is_none() {
         out.truncate(mark);
     }
     rest
 }
 
-/// A parenthesised filter at nesting level `depth` (1 = outermost).
-fn filter<'a>(i: &'a [u8], depth: usize, out: &mut Vec<u8>) -> Parsed<'a> {
-    if depth > MAX_DEPTH {
-        return None;
-    }
-    attempt(out, |out| {
-        let i = i.strip_prefix(b"(")?;
-        let i = filtercomp(i, depth, out)?;
-        i.strip_prefix(b")")
-    })
-}
-
-fn filtercomp<'a>(i: &'a [u8], depth: usize, out: &mut Vec<u8>) -> Parsed<'a> {
-    attempt(out, |out| and_or(i, b'&', AND, depth, out))
-        .or_else(|| attempt(out, |out| and_or(i, b'|', OR, depth, out)))
-        .or_else(|| attempt(out, |out| not(i, depth, out)))
-        .or_else(|| item(i, out))
-}
-
 /// An AND or OR of ONE OR MORE filters (RFC 4515 §3, `filterlist = 1*filter`): the empty `(&)` and
 /// `(|)` (RFC 4526's absolute true and false) are refused, never sent as a filter that matches
 /// everything or nothing.
-fn and_or<'a>(i: &'a [u8], op: u8, tag: u8, depth: usize, out: &mut Vec<u8>) -> Parsed<'a> {
-    let mut i = i.strip_prefix(&[op])?;
+fn and_or<'a>(mut i: &'a [u8], tag: u8, depth: usize, out: &mut Vec<u8>) -> Parsed<'a> {
     let at = ber::open(out, tag);
     let content = out.len();
     while let Some(rest) = filter(i, depth + 1, out) {
@@ -123,7 +113,6 @@ fn and_or<'a>(i: &'a [u8], op: u8, tag: u8, depth: usize, out: &mut Vec<u8>) -> 
 }
 
 fn not<'a>(i: &'a [u8], depth: usize, out: &mut Vec<u8>) -> Parsed<'a> {
-    let i = i.strip_prefix(b"!")?;
     let at = ber::open(out, NOT);
     let i = filter(i, depth + 1, out)?;
     ber::close(out, at);
@@ -131,9 +120,18 @@ fn not<'a>(i: &'a [u8], depth: usize, out: &mut Vec<u8>) -> Parsed<'a> {
 }
 
 fn item<'a>(i: &'a [u8], out: &mut Vec<u8>) -> Parsed<'a> {
-    attempt(out, |out| eq(i, out))
-        .or_else(|| attempt(out, |out| non_eq(i, out)))
-        .or_else(|| extensible(i, out))
+    if i.starts_with(b":") {
+        return extensible_match(None, i, out);
+    }
+    let (attr, i) = attributedescription(i)?;
+    match i {
+        [b'=', tail @ ..] => eq(attr, tail, out),
+        [b'>', b'=', tail @ ..] => non_eq(attr, tail, GREATER_OR_EQUAL, out),
+        [b'<', b'=', tail @ ..] => non_eq(attr, tail, LESS_OR_EQUAL, out),
+        [b'~', b'=', tail @ ..] => non_eq(attr, tail, APPROX, out),
+        [b':', ..] => extensible_match(Some(attr), i, out),
+        _ => None,
+    }
 }
 
 /// An assertion value as the filter spells it: its raw text, whose `\XX` escapes have been checked,
@@ -183,35 +181,21 @@ fn assertion(out: &mut Vec<u8>, tag: u8, attr: &[u8], value: &Value<'_>) {
     value.tlv(out, ber::OCTET_STRING);
 }
 
-fn non_eq<'a>(i: &'a [u8], out: &mut Vec<u8>) -> Parsed<'a> {
-    let (attr, i) = attributedescription(i)?;
-    let (tag, i) = [
-        (&b">="[..], GREATER_OR_EQUAL),
-        (&b"<="[..], LESS_OR_EQUAL),
-        (&b"~="[..], APPROX),
-    ]
-    .into_iter()
-    .find_map(|(op, tag)| i.strip_prefix(op).map(|r| (tag, r)))?;
+fn non_eq<'a>(attr: &[u8], i: &'a [u8], tag: u8, out: &mut Vec<u8>) -> Parsed<'a> {
     let (value, i) = value(i)?;
     assertion(out, tag, attr, &value);
     Some(i)
 }
 
-fn eq<'a>(i: &'a [u8], out: &mut Vec<u8>) -> Parsed<'a> {
-    let (attr, i) = attributedescription(i)?;
-    let i = i.strip_prefix(b"=")?;
+fn eq<'a>(attr: &[u8], i: &'a [u8], out: &mut Vec<u8>) -> Parsed<'a> {
     let (initial, mut i) = value(i)?;
     if !i.starts_with(b"*") {
         assertion(out, EQUALITY, attr, &initial);
         return Some(i);
     }
-    if initial.is_empty() {
-        // `attr=*`: presence, recognised before a byte is written, so nothing written is cut back.
-        let (part, rest) = value(i.strip_prefix(b"*")?)?;
-        if part.is_empty() && !rest.starts_with(b"*") {
-            ber::tlv(out, PRESENT, attr);
-            return Some(rest);
-        }
+    if initial.is_empty() && i.starts_with(b"*)") {
+        ber::tlv(out, PRESENT, attr);
+        return Some(&i[1..]);
     }
     // Substrings: written as they are read. A part is ANY while another `*` follows it and FINAL
     // when none does; an empty part is only allowed last (`a=b*`), where it is omitted.
@@ -238,10 +222,6 @@ fn eq<'a>(i: &'a [u8], out: &mut Vec<u8>) -> Parsed<'a> {
     Some(i)
 }
 
-fn extensible<'a>(i: &'a [u8], out: &mut Vec<u8>) -> Parsed<'a> {
-    attempt(out, |out| attr_dn_mrule(i, out)).or_else(|| dn_mrule(i, out))
-}
-
 /// The `:dn` dnAttributes marker (`dnattrs = COLON "dn"`, an ABNF string, so any case: RFC 5234
 /// §2.3) when a `:` follows it: whether it is there, and what follows it (that `:` included).
 fn dnattrs(i: &[u8]) -> (bool, &[u8]) {
@@ -251,25 +231,16 @@ fn dnattrs(i: &[u8]) -> (bool, &[u8]) {
     }
 }
 
-fn attr_dn_mrule<'a>(i: &'a [u8], out: &mut Vec<u8>) -> Parsed<'a> {
-    let (attr, i) = attributedescription(i)?;
+fn extensible_match<'a>(attr: Option<&[u8]>, i: &'a [u8], out: &mut Vec<u8>) -> Parsed<'a> {
     let (dn, i) = dnattrs(i);
     let (mrule, i) = match i.strip_prefix(b":").and_then(attributetype) {
         Some((m, r)) => (Some(m), r),
-        None => (None, i),
+        None if attr.is_some() => (None, i),
+        None => return None,
     };
     let i = i.strip_prefix(b":=")?;
     let (value, i) = value(i)?;
-    extensible_tag(out, mrule, Some(attr), &value, dn);
-    Some(i)
-}
-
-fn dn_mrule<'a>(i: &'a [u8], out: &mut Vec<u8>) -> Parsed<'a> {
-    let (dn, i) = dnattrs(i);
-    let (mrule, i) = attributetype(i.strip_prefix(b":")?)?;
-    let i = i.strip_prefix(b":=")?;
-    let (value, i) = value(i)?;
-    extensible_tag(out, Some(mrule), None, &value, dn);
+    extensible_tag(out, mrule, attr, &value, dn);
     Some(i)
 }
 

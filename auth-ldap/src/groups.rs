@@ -77,16 +77,17 @@ pub(crate) fn roles_of<'a>(
 /// borrows the roles (no copy of any string) and marks the repeats in a fixed bitmap; the firsts
 /// then move down over the repeats in one pass, and the repeats are cut off the end.
 fn dedup_keeping_first(roles: &mut Vec<String>) {
+    const WORD_BITS: usize = u64::BITS as usize;
     if roles.len() < 2 {
         return;
     }
-    let mut repeats = [0_u64; MAX_ROLES.div_ceil(64)];
+    let mut repeats = [0_u64; MAX_ROLES.div_ceil(WORD_BITS)];
     let mut any = false;
     {
         let mut seen: BTreeSet<&str> = BTreeSet::new();
         for (at, role) in roles.iter().enumerate().take(MAX_ROLES) {
             if !seen.insert(role.as_str()) {
-                repeats[at / 64] |= 1 << (at % 64);
+                repeats[at / WORD_BITS] |= 1 << (at % WORD_BITS);
                 any = true;
             }
         }
@@ -96,7 +97,7 @@ fn dedup_keeping_first(roles: &mut Vec<String>) {
     }
     let mut kept = 0;
     for at in 0..roles.len().min(MAX_ROLES) {
-        if repeats[at / 64] >> (at % 64) & 1 == 0 {
+        if repeats[at / WORD_BITS] >> (at % WORD_BITS) & 1 == 0 {
             roles.swap(kept, at);
             kept += 1;
         }
@@ -244,10 +245,9 @@ pub fn validate_username(username: &str) -> Result<&str, &'static str> {
         return Err("empty username");
     }
 
-    const FORBIDDEN: &[char] = &[',', '+', '"', '\\', '<', '>', ';', '='];
     if username
         .chars()
-        .any(|c| FORBIDDEN.contains(&c) || c.is_control())
+        .any(|c| matches!(c, ',' | '+' | '"' | '\\' | '<' | '>' | ';' | '=') || c.is_control())
     {
         return Err("username contains characters not allowed in a bind DN");
     }
@@ -266,14 +266,19 @@ pub fn validate_username(username: &str) -> Result<&str, &'static str> {
 /// we escape (not reject), because a search value can legitimately be broader — but `*()\NUL` must be
 /// neutralized so a username can't inject filter syntax.
 pub fn escape_into(out: &mut String, value: &str) {
-    for c in value.chars() {
-        match c {
-            '*' => out.push_str("\\2a"),
-            '(' => out.push_str("\\28"),
-            ')' => out.push_str("\\29"),
-            '\\' => out.push_str("\\5c"),
-            '\0' => out.push_str("\\00"),
-            _ => out.push(c),
-        }
+    let mut start = 0;
+    for (at, c) in value.char_indices() {
+        let escaped = match c {
+            '*' => "\\2a",
+            '(' => "\\28",
+            ')' => "\\29",
+            '\\' => "\\5c",
+            '\0' => "\\00",
+            _ => continue,
+        };
+        out.push_str(&value[start..at]);
+        out.push_str(escaped);
+        start = at + c.len_utf8();
     }
+    out.push_str(&value[start..]);
 }

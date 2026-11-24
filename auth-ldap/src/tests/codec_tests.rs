@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 
 use super::{
-    decode_within, search, start_tls, unbind, Entry, LdapResult, Message, Reply, DECODE_BUDGET,
+    decode_within, search, start_tls, unbind, LdapResult, Message, Reply, DECODE_BUDGET,
     SCOPE_BASE, SCOPE_SUBTREE,
 };
 use crate::ber::{self, BerError};
@@ -213,7 +213,7 @@ fn a_search_entry_keeps_its_text_values_and_warns_of_the_rest() {
         got,
         Ok(Message {
             id: 2,
-            reply: Reply::Entry(Entry {
+            reply: Reply::Entry(crate::DirEntry {
                 dn: "uid=alice,dc=x".into(),
                 attrs: want
             })

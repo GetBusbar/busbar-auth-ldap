@@ -21,7 +21,7 @@ use busbar_plugin_abi::records::{core_cfg, settled, Full, Out};
 
 use crate::{
     check_settings, escape_filter_value, filter_parses, json_words, parse_settings, LdapConfig,
-    ServicePassword, SAMPLE_USERNAME,
+    ServicePassword, SAMPLE_USERNAME, USERNAME_PLACEHOLDER,
 };
 use busbar_plugin_abi::secure::SecureVec;
 
@@ -61,8 +61,9 @@ pub(crate) fn convert(bag: &[u8]) -> Result<Converted, String> {
     if let Some(template) = cfg.user_search_filter.as_mut() {
         // Parenthesized filters go straight to the runtime checks below. The released bare-item
         // syntax can be wrapped if the sample parses and puts the username in an assertion value.
-        if !template.starts_with(['(', '&', '|', '!']) && template.contains("{username}") {
-            let sample = template.replace("{username}", &escape_filter_value(SAMPLE_USERNAME));
+        if !template.starts_with(['(', '&', '|', '!']) && template.contains(USERNAME_PLACEHOLDER) {
+            let sample =
+                template.replace(USERNAME_PLACEHOLDER, &escape_filter_value(SAMPLE_USERNAME));
             if filter_parses(&format!("({sample})")) {
                 *template = format!("({template})");
                 changed = true;
