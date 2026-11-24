@@ -1227,25 +1227,29 @@ fn values_of<'a>(entry: &'a DirEntry, attribute: &'a str) -> impl Iterator<Item 
 }
 
 /// The user's IMMUTABLE id as the subject names it, appended to `out`: `<tag>:<id>`. The attribute is the first
-/// of `ids` ([`subject_ids`], in preference order) the entry holds a value of, its descriptions matched by type,
-/// case-insensitively, options ignored; the tag is its name lowercased (`entryuuid`, `objectguid`,
-/// `nsuniqueid`), so ids of two attributes never collide and `auto` names the subject an explicit setting
-/// would. A text id (`entryUUID`, `nsUniqueId`) is trimmed and lowercased, and must be hex digits and dashes; an
+/// of `ids` ([`subject_ids`], in preference order) that is ON the entry, its descriptions matched by type,
+/// case-insensitively, options ignored. Presence is the description, not a kept value: an attribute whose values
+/// the codec dropped (a value that is not UTF-8; [`codec`] keeps the description) is present and unusable. The
+/// tag is its name lowercased (`entryuuid`, `objectguid`, `nsuniqueid`), so ids of two attributes never collide
+/// and `auto` names the subject an explicit setting would. A text id (`entryUUID`, `nsUniqueId`) is trimmed and lowercased, and must be hex digits and dashes; an
 /// `objectGUID` (the codec's lowercase hex of its 16 raw bytes, [`is_binary_attribute`]) is named in the
 /// standard GUID string form, lowercased, as `Get-ADUser` prints it: `xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`.
 /// The chosen attribute is never passed over for the next: a malformed, empty or multi-valued one refuses.
 /// Why there is none, otherwise: the login is then refused, never keyed on the DN.
 fn immutable_id_into(out: &mut String, entry: &DirEntry, ids: &[&str]) -> Result<(), &'static str> {
-    let Some(attribute) = ids
-        .iter()
-        .copied()
-        .find(|id| values_of(entry, id).next().is_some())
-    else {
+    let Some(attribute) = ids.iter().copied().find(|id| {
+        entry
+            .attrs
+            .keys()
+            .any(|description| attribute_type(description).eq_ignore_ascii_case(id))
+    }) else {
         return Err("absent from the user's entry (or hidden from the reader by an ACL)");
     };
     let mut values = values_of(entry, attribute);
     let Some(value) = values.next() else {
-        return Err("absent from the user's entry (or hidden from the reader by an ACL)");
+        return Err(
+            "has no readable value on the user's entry (a value that is not UTF-8 is dropped)",
+        );
     };
     if values.next().is_some() {
         return Err("has more than one value on the user's entry");
