@@ -711,6 +711,46 @@ fn a_search_keeps_at_most_two_entries() {
     assert!(run.notes.contains("matched at least 2 entries"));
 }
 
+/// ENUMERATION (FINISH-g4 condition 8), on the wire: an unknown user and a wrong password are the same answer,
+/// the same three operations (service BIND, user SEARCH, one more BIND: every scripted reply is read, and a
+/// script with no reply for the third would end the login as an outage), and the connection ends the same way
+/// (never pooled), so neither the answer, the directory work nor a later login's reuse tells them apart.
+#[test]
+fn an_unknown_user_and_a_wrong_password_look_the_same_on_the_wire() {
+    let m = search_module("ldap://127.0.0.1");
+    let unknown = login(
+        &m,
+        Directory::new(vec![bind_response(1, 0), done(2, 0), bind_response(3, 49)]),
+        "pw",
+    );
+    let wrong = login(
+        &m,
+        Directory::new(vec![
+            bind_response(1, 0),
+            entry(2, ALICE, "dn", &[]),
+            done(2, 0),
+            bind_response(3, 49),
+        ]),
+        "pw",
+    );
+    assert_eq!(wrong.login, Login::BadCredential);
+    assert_eq!(unknown.login, wrong.login);
+    assert!(
+        unknown.dir.replies.is_empty() && wrong.dir.replies.is_empty(),
+        "both ran all three operations: {} and {} replies unread",
+        unknown.dir.replies.len(),
+        wrong.dir.replies.len()
+    );
+    assert_eq!(unknown.reusable, wrong.reusable);
+    assert_eq!(unknown.bound, wrong.bound);
+    let pw_bind_tail = |run: &Run| {
+        let tail = bind(3, "", "pw");
+        // The BIND's password is its last field: both runs end on a BIND carrying the submitted password.
+        run.dir.written.ends_with(&tail[tail.len() - 4..])
+    };
+    assert!(pw_bind_tail(&unknown) && pw_bind_tail(&wrong));
+}
+
 /// A SearchResultReference (RFC 4511 §4.5.3) is a referral the module does not chase: it is skipped, never read
 /// as an entry, and the search is decided on its entries and its SearchResultDone.
 #[test]

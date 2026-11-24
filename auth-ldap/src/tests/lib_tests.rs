@@ -1657,6 +1657,110 @@ fn search_refusals_are_noted() {
     }
 }
 
+/// What one search-then-bind login did at a fake directory: its answer and how many of each operation it sent.
+fn search_login(fake: &mut FakeLdap, username: &str, password: &str) -> (Login, usize, usize) {
+    let m = LdapModule::new(search_cfg()).unwrap();
+    let login = block_on(m.login(
+        fake,
+        Some(username),
+        Some(&SecureVec::from(password.as_bytes())),
+        &SecureVec::from(b"svc-secret".as_slice()),
+    ));
+    (login, fake.binds.len(), fake.searches.len())
+}
+
+/// ENUMERATION (FINISH-g4 condition 8): in search-then-bind an unknown user and a wrong password get the SAME
+/// answer from the SAME directory work. Before, a user the search did not find was refused straight after the
+/// search (one bind), while a wrong password cost a second, user bind: the bind count (and the time it takes)
+/// told an attacker which usernames exist. Asserted on the fake directory's call counts, not wall-clock.
+#[test]
+fn an_unknown_user_and_a_wrong_password_get_the_same_answer_and_the_same_binds() {
+    let mut unknown = FakeLdap {
+        search_entries: vec![],
+        group_attr: "memberOf".to_string(),
+        ..Default::default()
+    };
+    let mut wrong = FakeLdap {
+        search_entries: vec![DirEntry {
+            dn: "CN=Alice,OU=People,DC=corp,DC=example".to_string(),
+            attrs: BTreeMap::new(),
+        }],
+        reject_password: Some("not-alices-password".to_string()),
+        group_attr: "memberOf".to_string(),
+        ..Default::default()
+    };
+    let unknown_run = search_login(&mut unknown, "ghost", "not-alices-password");
+    let wrong_run = search_login(&mut wrong, "alice", "not-alices-password");
+    assert_eq!(unknown_run.0, Login::BadCredential);
+    assert_eq!(
+        unknown_run, wrong_run,
+        "(answer, binds, searches): an unknown user must not be told apart from a wrong password"
+    );
+    assert_eq!(wrong_run.1, 2, "service bind, then the user bind");
+    assert_eq!(unknown.connects, wrong.connects);
+    assert_eq!(unknown.unbound, wrong.unbound);
+}
+
+/// The equivalent bind an unknown user costs presents the SUBMITTED password (the same message size as a real
+/// user bind) to a DN that is neither the service account (a failed bind there could lock it out) nor any
+/// entry the search found, and its answer is ignored: even a directory that accepts it yields no identity.
+/// The same holds for the other search refusals (ambiguous, an empty DN).
+#[test]
+fn a_user_the_search_did_not_single_out_costs_one_ignored_bind() {
+    let entry = |dn: &str| DirEntry {
+        dn: dn.to_string(),
+        attrs: BTreeMap::new(),
+    };
+    for (entries, line) in [
+        (vec![], "no-match"),
+        (vec![entry("CN=A,DC=x"), entry("CN=B,DC=x")], "ambiguous"),
+        (vec![entry("")], "empty-dn"),
+    ] {
+        // `reject_password` unset: this fake accepts every bind, the equivalent one included.
+        let mut fake = FakeLdap {
+            search_entries: entries,
+            group_attr: "memberOf".to_string(),
+            ..Default::default()
+        };
+        let (login, binds, searches) = search_login(&mut fake, "ghost", "typed-password");
+        assert_eq!(login, Login::BadCredential, "{line}");
+        assert_eq!((binds, searches), (2, 1), "{line}: {:?}", fake.bind_pairs);
+        let (dn, password) = &fake.bind_pairs[1];
+        assert_eq!(password, "typed-password", "{line}");
+        assert_ne!(dn, "cn=svc,dc=corp,dc=example", "{line}");
+        assert!(
+            !["CN=A,DC=x", "CN=B,DC=x", ""].contains(&dn.as_str()),
+            "{line}: bound a found entry {dn:?}"
+        );
+        assert!(!fake.unbound, "{line}: refused before the conclusion");
+    }
+}
+
+/// Direct bind: an unknown user (the directory answers noSuchObject, or invalidCredentials as most do) and a
+/// wrong password are one bind each and the same answer.
+#[test]
+fn direct_bind_unknown_user_and_wrong_password_get_the_same_answer() {
+    let m = LdapModule::new(base_cfg()).unwrap();
+    let run = |rc: u32| {
+        let mut fake = FakeLdap {
+            reject_password: Some("pw".to_string()),
+            reject_rc: Some(rc),
+            group_attr: "memberOf".to_string(),
+            ..Default::default()
+        };
+        let login = block_on(m.login(
+            &mut fake,
+            Some("someone"),
+            Some(&SecureVec::from(b"pw".as_slice())),
+            &SecureVec::new(),
+        ));
+        (login, fake.binds.len(), fake.searches.len())
+    };
+    let wrong = run(49);
+    assert_eq!(wrong, (Login::BadCredential, 1, 0));
+    assert_eq!(run(32), wrong, "noSuchObject answers as invalidCredentials");
+}
+
 /// A group read the bound user's ACL hides answers no entry: the login stands with no roles and says so at warn.
 #[test]
 fn a_group_read_with_no_entry_is_noted() {
