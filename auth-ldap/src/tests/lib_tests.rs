@@ -1731,8 +1731,9 @@ fn search_login(fake: &mut FakeLdap, username: &str, password: &str) -> (Login, 
 
 /// ENUMERATION (FINISH-g4 condition 8): in search-then-bind an unknown user and a wrong password get the SAME
 /// answer from the SAME directory work. Before, a user the search did not find was refused straight after the
-/// search (one bind), while a wrong password cost a second, user bind: the bind count (and the time it takes)
-/// told an attacker which usernames exist. Asserted on the fake directory's call counts, not wall-clock.
+/// search (one bind), while a wrong password cost a second, user bind: the bind count told an attacker which
+/// usernames exist. Asserted on the fake directory's call counts: the bind count is equal; the directory's own
+/// latency is not claimed.
 #[test]
 fn an_unknown_user_and_a_wrong_password_get_the_same_answer_and_the_same_binds() {
     let mut unknown = FakeLdap {

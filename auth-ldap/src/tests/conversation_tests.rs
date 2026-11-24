@@ -1547,3 +1547,36 @@ fn auto_refuses_a_present_entry_uuid_whose_value_was_dropped() {
     );
     assert!(run.dir.replies.is_empty(), "five operations, no more");
 }
+
+/// A text id that is not hex digits and dashes refuses: never keyed on as text, never passed over for the next
+/// attribute (FINISH-g4 review 15:30 point 4).
+#[test]
+fn a_text_id_that_is_not_hex_is_refused_on_the_wire() {
+    let not_hex: &[&[u8]] = &[b"0b5c1d2e-3f40-4a5b-8c6d-7e8f90a1b2zz".as_slice()];
+    let unique: &[&[u8]] = &[b"66446001-1dd211b2-80000000-00000001".as_slice()];
+    let run = auto_login_over(&[("entryUUID", not_hex), ("nsUniqueId", unique)]);
+    assert_eq!(run.login, Login::BadCredential);
+    assert!(
+        run.notes.contains("not an id of hex digits and dashes"),
+        "{:?}",
+        run.notes.lines()
+    );
+    assert!(run.dir.replies.is_empty(), "five operations, no more");
+}
+
+/// An `objectGUID` that is not 16 raw bytes on the wire (15 or 17) refuses (FINISH-g4 review 15:30 point 4).
+#[test]
+fn an_object_guid_that_is_not_16_bytes_is_refused_on_the_wire() {
+    for raw in [&[0x11_u8; 15][..], &[0x11_u8; 17][..]] {
+        let guid: &[&[u8]] = &[raw];
+        let run = auto_login_over(&[("objectGUID", guid)]);
+        assert_eq!(run.login, Login::BadCredential, "{} bytes", raw.len());
+        assert!(
+            run.notes.contains("not a 16-byte objectGUID"),
+            "{} bytes: {:?}",
+            raw.len(),
+            run.notes.lines()
+        );
+        assert!(run.dir.replies.is_empty(), "{} bytes", raw.len());
+    }
+}
