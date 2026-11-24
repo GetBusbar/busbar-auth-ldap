@@ -1229,3 +1229,147 @@ fn borrowed_target_parts_match_directory_targets_at_port_boundaries() {
         }
     }
 }
+
+/// base64url (no padding) of `127.0.0.1/dc=corp,dc=example`: the directory namespace of the modules here.
+const LOCAL_NAMESPACE: &str = "MTI3LjAuMC4xL2RjPWNvcnAsZGM9ZXhhbXBsZQ";
+
+/// An entry whose one attribute `attr` holds the raw `values` (binary, not necessarily UTF-8).
+fn binary_entry(id: i64, dn: &str, attr: &str, values: &[&[u8]]) -> Vec<u8> {
+    let mut vals = Vec::new();
+    for v in values {
+        ber::tlv(&mut vals, ber::OCTET_STRING, v);
+    }
+    let mut a = Vec::new();
+    ber::tlv(&mut a, ber::OCTET_STRING, attr.as_bytes());
+    ber::tlv(&mut a, ber::SET, &vals);
+    let mut op = Vec::new();
+    ber::tlv(&mut op, ber::OCTET_STRING, dn.as_bytes());
+    ber::tlv(&mut op, ber::SEQUENCE, &ber::element(ber::SEQUENCE, &a));
+    message(id, ber::element(0x64, &op))
+}
+
+/// STABLE SUBJECT, on the wire, direct bind: the one base-scope read of the bound entry asks for the group
+/// attribute and the subject attribute (`entryUUID` by default), and the subject is keyed on the latter.
+#[test]
+fn a_direct_bind_reads_the_entry_uuid_in_its_read_of_the_bound_entry() {
+    let m = module("ldap://127.0.0.1", serde_json::json!({}));
+    let dir = Directory::new(vec![
+        bind_response(1, 0),
+        entries(
+            2,
+            ALICE,
+            &[
+                ("memberOf", "cn=admins,dc=corp"),
+                ("entryUUID", "0B5C1D2E-3F40-4A5B-8C6D-7E8F90A1B2C3"),
+            ],
+        ),
+        done(2, 0),
+    ]);
+    let run = login(&m, dir, "pw");
+    let Login::Identity(p) = run.login else {
+        panic!("{:?}", run.login);
+    };
+    assert_eq!(
+        p.subject,
+        format!("ldap-v2:{LOCAL_NAMESPACE}:0b5c1d2e-3f40-4a5b-8c6d-7e8f90a1b2c3")
+    );
+    assert_eq!(p.roles, vec!["admins".to_string()]);
+    let want = [
+        bind(1, ALICE, "pw"),
+        codec::search(
+            2,
+            ALICE,
+            codec::SCOPE_BASE,
+            "(objectClass=*)",
+            &["memberOf", "entryUUID"],
+        )
+        .unwrap(),
+        codec::unbind(3),
+    ]
+    .concat();
+    assert_eq!(run.dir.written, want);
+}
+
+/// Active Directory, on the wire: `objectGUID` is 16 raw bytes, read as binary whether or not the bytes happen
+/// to be UTF-8 (`ABCDEFGHIJKLMNOP` is), and named in the GUID string form (first three fields little-endian,
+/// lowercase). The user search asks for it, so the login makes no extra operation.
+#[test]
+fn an_object_guid_is_read_as_binary_and_named_as_its_guid_string() {
+    let m = module(
+        "ldap://127.0.0.1",
+        serde_json::json!({
+            "user_search_filter": "(uid={username})",
+            "bind_service_dn": "cn=svc,dc=corp,dc=example",
+            "bind_service_password": "svc-pw",
+            "subject_attribute": "objectGUID",
+        }),
+    );
+    let raw: [u8; 16] = [
+        0x78, 0x56, 0x34, 0x12, 0xbc, 0x9a, 0xf0, 0xde, 0xff, 0xfe, 0x01, 0x02, 0x03, 0x04, 0x05,
+        0x06,
+    ];
+    for (bytes, guid) in [
+        (&raw[..], "12345678-9abc-def0-fffe-010203040506"),
+        (
+            &b"ABCDEFGHIJKLMNOP"[..],
+            "44434241-4645-4847-494a-4b4c4d4e4f50",
+        ),
+    ] {
+        let dir = Directory::new(vec![
+            bind_response(1, 0),
+            binary_entry(2, ALICE, "objectGUID", &[bytes]),
+            done(2, 0),
+            bind_response(3, 0),
+            entry(4, ALICE, "memberOf", &["cn=admins,dc=corp"]),
+            done(4, 0),
+            bind_response(5, 0),
+        ]);
+        let run = login(&m, dir, "pw");
+        let Login::Identity(p) = run.login else {
+            panic!("{guid}: {:?}", run.login);
+        };
+        assert_eq!(p.subject, format!("ldap-v2:{LOCAL_NAMESPACE}:{guid}"));
+        let search = codec::search(
+            2,
+            "dc=corp,dc=example",
+            codec::SCOPE_SUBTREE,
+            "(uid=alice)",
+            &["objectGUID"],
+        )
+        .unwrap();
+        assert!(
+            run.dir
+                .written
+                .windows(search.len())
+                .any(|w| w == search.as_slice()),
+            "the user search asks for objectGUID"
+        );
+        assert!(
+            run.dir.replies.is_empty(),
+            "{guid}: five operations, no more"
+        );
+    }
+}
+
+/// A user search entry without the subject attribute: refused BAD_CREDENTIAL after the same operations a found
+/// user costs (never the DN instead), and the operator line names subject_attribute.
+#[test]
+fn an_entry_without_its_subject_attribute_is_refused_on_the_wire() {
+    let m = search_module("ldap://127.0.0.1");
+    let dir = Directory::new(vec![
+        bind_response(1, 0),
+        entry(2, ALICE, "dn", &[]),
+        done(2, 0),
+        bind_response(3, 0),
+        entry(4, ALICE, "memberOf", &["cn=admins,dc=corp"]),
+        done(4, 0),
+        bind_response(5, 0),
+    ]);
+    let run = login(&m, dir, "pw");
+    assert_eq!(run.login, Login::BadCredential);
+    assert!(
+        run.notes.contains("subject_attribute=entryUUID"),
+        "{:?}",
+        run.notes.lines()
+    );
+}
