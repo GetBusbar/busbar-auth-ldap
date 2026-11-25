@@ -20,7 +20,7 @@ use busbar_plugin_abi::host::{level, Host, HostExt};
 use busbar_plugin_abi::need::need::{self, Conn, NeedErr, Tls};
 use busbar_plugin_abi::need::{egress, need_flag, ChainBytes, SecretHandle, TrustHandle};
 use busbar_plugin_abi::plugin::{Describe, Endpoints, Open};
-use busbar_plugin_abi::records::{tag, Full, Out, Records, Reply, Writer};
+use busbar_plugin_abi::records::{endpoint_purpose, tag, Full, Out, Records, Reply, Writer};
 use busbar_plugin_abi::Auth;
 
 use crate::conversation::{Bound, Over, Security, Stream};
@@ -330,7 +330,9 @@ impl Open for Ldap {
         d.methods(auth::M_LOGIN)
             .facts(auth::FB_LOGIN_CREDENTIAL)
             .schema(SETTINGS_SCHEMA)
-            .secret_path(migrate::PASSWORD_SLOT);
+            .secret_path(migrate::PASSWORD_SLOT)
+            // INTERFACE-MOVE row 17: the directory the operator names is the host core dials for this instance.
+            .endpoint_path(endpoint_purpose::FETCH, "/url");
     }
 }
 
