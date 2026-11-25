@@ -38,8 +38,11 @@ and does no TLS.
 ## Config
 
 Configure an entry under `identity-providers:` with `module: ldap` and its `settings`.
-1.6.0 offers no hosted browser sign-in or login page for it: the credential check runs through the
-plugin's `login` step, called with a username and password by the host or the client. The issued key authenticates through
+Add a `browser_login` block (`{}` is enough) to serve a hosted username and password form at `/auth/token`:
+busbar forwards only those two fields to the plugin's `login` step. It needs top-level `public_url`
+(absolute `https`, or `http` on a loopback host) and `auth.signing_key`; see `browser_login` in
+[docs/configuration.md](https://github.com/GetBusbar/busbar/blob/main/docs/configuration.md). The host or the
+client can also call the `login` step directly with a username and password. The issued key authenticates through
 `keys` in `auth.chain`:
 
 ```yaml
