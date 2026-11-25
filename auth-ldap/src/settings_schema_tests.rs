@@ -153,3 +153,27 @@ fn the_schema_defaults_are_the_readers() {
     assert_eq!(cfg.role_from, crate::RoleFrom::Cn);
     assert_eq!(props["bind_service_password"]["writeOnly"], true);
 }
+
+/// `subject_attribute` is `auto` (the default) or one of the immutable ids the plugin reads; the schema and the
+/// reader agree on it, and on its default.
+#[test]
+fn subject_attribute_is_one_of_the_immutable_ids() {
+    let minimal = json!({"url":"ldaps://directory.example","bind_dn_template":"uid={username},dc=example","base_dn":"dc=example"});
+    for (value, accepted) in [
+        (json!("auto"), true),
+        (json!("entryUUID"), true),
+        (json!("objectGUID"), true),
+        (json!("nsUniqueId"), true),
+        (json!("uid"), false),
+        (json!("dn"), false),
+        (json!(""), false),
+        (json!(1), false),
+        (Value::Null, false),
+    ] {
+        let mut settings = minimal.clone();
+        settings["subject_attribute"] = value;
+        agree(&[(settings, accepted)]);
+    }
+    let schema: Value = serde_json::from_str(SCHEMA).unwrap();
+    assert_eq!(schema["properties"]["subject_attribute"]["default"], "auto");
+}

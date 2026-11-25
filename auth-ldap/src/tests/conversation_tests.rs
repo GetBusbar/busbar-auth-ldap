@@ -201,7 +201,7 @@ fn direct_bytes(group_attr: &str) -> Vec<u8> {
             ALICE,
             codec::SCOPE_BASE,
             "(objectClass=*)",
-            &[group_attr],
+            &[group_attr, "entryUUID", "objectGUID", "nsUniqueId"],
         )
         .unwrap(),
         codec::unbind(3),
@@ -209,16 +209,43 @@ fn direct_bytes(group_attr: &str) -> Vec<u8> {
     .concat()
 }
 
+/// Alice's `entryUUID`.
+const UUID: &str = "0b5c1d2e-3f40-4a5b-8c6d-7e8f90a1b2c3";
+
+/// Message `id` answering Alice's entry with her `entryUUID` alone.
+fn bound_entry(id: i64) -> Vec<u8> {
+    entry(id, ALICE, "entryUUID", &[UUID])
+}
+
+/// An entry under `dn` with these attributes, each with its values.
+fn entry_attrs(id: i64, dn: &str, attrs: &[(&str, &[&str])]) -> Vec<u8> {
+    let mut list = Vec::new();
+    for (name, values) in attrs {
+        let mut vals = Vec::new();
+        for v in *values {
+            ber::tlv(&mut vals, ber::OCTET_STRING, v.as_bytes());
+        }
+        let mut a = Vec::new();
+        ber::tlv(&mut a, ber::OCTET_STRING, name.as_bytes());
+        ber::tlv(&mut a, ber::SET, &vals);
+        ber::tlv(&mut list, ber::SEQUENCE, &a);
+    }
+    let mut op = Vec::new();
+    ber::tlv(&mut op, ber::OCTET_STRING, dn.as_bytes());
+    ber::tlv(&mut op, ber::SEQUENCE, &list);
+    message(id, ber::element(0x64, &op))
+}
+
 #[test]
 fn a_direct_bind_identifies_with_its_groups() {
     let m = module("ldap://127.0.0.1:3389", serde_json::json!({}));
+    let groups = ["cn=Engineers,ou=g,dc=corp", "cn=SRE,ou=g,dc=corp"];
     let dir = Directory::new(vec![
         bind_response(1, 0),
-        entry(
+        entry_attrs(
             2,
             ALICE,
-            "memberOf",
-            &["cn=Engineers,ou=g,dc=corp", "cn=SRE,ou=g,dc=corp"],
+            &[("memberOf", &groups[..]), ("entryUUID", &[UUID][..])],
         ),
         done(2, 0),
     ]);
@@ -226,7 +253,10 @@ fn a_direct_bind_identifies_with_its_groups() {
     let Login::Identity(p) = run.login else {
         panic!("alice binds: {:?}", run.login);
     };
-    assert_eq!(p.subject, format!("ldap:{ALICE}"));
+    assert_eq!(
+        p.subject,
+        format!("ldap-v2:{LOCAL_NAMESPACE}:entryuuid:{UUID}")
+    );
     assert_eq!(p.roles, vec!["Engineers".to_string(), "SRE".to_string()]);
     assert_eq!(run.dir.written, direct_bytes("memberOf"));
     assert_eq!(
@@ -242,7 +272,7 @@ fn a_direct_bind_identifies_with_its_groups() {
 #[test]
 fn a_reply_split_across_reads_is_read_whole() {
     let m = module("ldap://127.0.0.1", serde_json::json!({}));
-    let all = [bind_response(1, 0), done(2, 0)].concat();
+    let all = [bind_response(1, 0), bound_entry(2), done(2, 0)].concat();
     let replies: Vec<Vec<u8>> = all.chunks(2).map(<[u8]>::to_vec).collect();
     let run = login(&m, Directory::new(replies), "pw");
     assert!(matches!(run.login, Login::Identity(_)), "{:?}", run.login);
@@ -254,7 +284,7 @@ fn a_reply_split_across_reads_is_read_whole() {
 #[test]
 fn two_messages_in_one_read_are_both_read() {
     let m = module("ldap://127.0.0.1", serde_json::json!({}));
-    let both = [bind_response(1, 0), done(2, 0)].concat();
+    let both = [bind_response(1, 0), bound_entry(2), done(2, 0)].concat();
     let run = login(&m, Directory::new(vec![both]), "pw");
     assert!(matches!(run.login, Login::Identity(_)), "{:?}", run.login);
 }
@@ -268,17 +298,46 @@ fn rc_49_is_a_bad_credential_and_another_code_an_outage() {
     assert!(matches!(run.login, Login::Outage(_)), "{:?}", run.login);
 }
 
+/// A read of the bound entry refused for access (noSuchObject, insufficientAccessRights): search-then-bind,
+/// whose subject the user search read, logs in with no roles; direct bind, which reads its subject in that
+/// read, has none and is refused (never keyed on the DN instead).
 #[test]
 fn a_group_read_refused_for_access_is_a_login_with_no_roles() {
-    let m = module("ldap://127.0.0.1", serde_json::json!({}));
+    let s = search_module("ldap://127.0.0.1");
     for rc in [32_i64, 50] {
-        let dir = Directory::new(vec![bind_response(1, 0), done(2, rc)]);
-        let run = login(&m, dir, "pw");
+        let dir = Directory::new(vec![
+            bind_response(1, 0),
+            bound_entry(2),
+            done(2, 0),
+            bind_response(3, 0),
+            done(4, rc),
+            bind_response(5, 0),
+        ]);
+        let run = login(&s, dir, "pw");
         let Login::Identity(p) = run.login else {
             panic!("rc {rc}: the bound user logs in: {:?}", run.login);
         };
         assert!(p.roles.is_empty(), "rc {rc}: {:?}", p.roles);
-        assert_eq!(p.subject, format!("ldap:{ALICE}"));
+        assert_eq!(
+            p.subject,
+            format!("ldap-v2:{LOCAL_NAMESPACE}:entryuuid:{UUID}")
+        );
+        assert!(
+            run.notes.contains(&format!("rc={rc}")),
+            "{:?}",
+            run.notes.lines()
+        );
+    }
+    let m = module("ldap://127.0.0.1", serde_json::json!({}));
+    for rc in [32_i64, 50] {
+        let dir = Directory::new(vec![bind_response(1, 0), done(2, rc)]);
+        let run = login(&m, dir, "pw");
+        assert_eq!(run.login, Login::BadCredential, "rc {rc}");
+        assert!(
+            run.notes.contains("subject_attribute=auto"),
+            "{:?}",
+            run.notes.lines()
+        );
         assert!(
             run.notes.contains(&format!("rc={rc}")),
             "{:?}",
@@ -311,7 +370,7 @@ fn a_group_read_refused_for_access_is_a_login_with_no_roles() {
 #[test]
 fn ldaps_is_the_hosts_and_the_stream_is_never_asked_to_secure() {
     let m = module("ldaps://ad.corp.example", serde_json::json!({}));
-    let dir = Directory::new(vec![bind_response(1, 0), done(2, 0)]);
+    let dir = Directory::new(vec![bind_response(1, 0), bound_entry(2), done(2, 0)]);
     let run = login(&m, dir, "pw");
     assert!(matches!(run.login, Login::Identity(_)));
     assert_eq!(run.dir.secured, 0);
@@ -351,7 +410,12 @@ fn start_tls_sends_the_extended_request_then_secures() {
         "ldap://ad.corp.example",
         serde_json::json!({"start_tls": true}),
     );
-    let dir = Directory::new(vec![extended(1, 0), bind_response(2, 0), done(3, 0)]);
+    let dir = Directory::new(vec![
+        extended(1, 0),
+        bind_response(2, 0),
+        bound_entry(3),
+        done(3, 0),
+    ]);
     let run = login(&m, dir, "pw");
     assert!(matches!(run.login, Login::Identity(_)), "{:?}", run.login);
     assert_eq!(run.dir.secured, 1);
@@ -369,7 +433,7 @@ fn start_tls_sends_the_extended_request_then_secures() {
             ALICE,
             codec::SCOPE_BASE,
             "(objectClass=*)",
-            &["memberOf"],
+            &["memberOf", "entryUUID", "objectGUID", "nsUniqueId"],
         )
         .unwrap(),
         codec::unbind(4),
@@ -386,7 +450,7 @@ fn an_already_secured_connection_skips_start_tls() {
         serde_json::json!({"start_tls": true}),
     );
     let mut over = Over::new(
-        Directory::new(vec![bind_response(1, 0), done(2, 0)]),
+        Directory::new(vec![bind_response(1, 0), bound_entry(2), done(2, 0)]),
         Security::StartTls,
         true,
         Bound::Unknown,
@@ -476,7 +540,7 @@ fn search_then_bind_speaks_in_1_5_5s_order() {
     let m = search_module("ldap://127.0.0.1");
     let dir = Directory::new(vec![
         bind_response(1, 0),
-        entry(2, ALICE, "dn", &[]),
+        entry(2, ALICE, "entryUUID", &[UUID]),
         done(2, 0),
         bind_response(3, 0),
         entry(4, ALICE, "memberOf", &["cn=admins,dc=corp"]),
@@ -495,7 +559,7 @@ fn search_then_bind_speaks_in_1_5_5s_order() {
             "dc=corp,dc=example",
             codec::SCOPE_SUBTREE,
             "(uid=alice)",
-            &["1.1"],
+            &["entryUUID", "objectGUID", "nsUniqueId"],
         )
         .unwrap(),
         bind(3, ALICE, "pw"),
@@ -522,7 +586,7 @@ fn search_then_bind_speaks_in_1_5_5s_order() {
 fn a_pooled_connection_bound_as_the_service_skips_the_service_bind() {
     let m = search_module("ldap://127.0.0.1");
     let replies = vec![
-        entry(1, ALICE, "dn", &[]),
+        entry(1, ALICE, "entryUUID", &[UUID]),
         done(1, 0),
         bind_response(2, 0),
         entry(3, ALICE, "memberOf", &["cn=admins,dc=corp"]),
@@ -537,7 +601,7 @@ fn a_pooled_connection_bound_as_the_service_skips_the_service_bind() {
             "dc=corp,dc=example",
             codec::SCOPE_SUBTREE,
             "(uid=alice)",
-            &["1.1"],
+            &["entryUUID", "objectGUID", "nsUniqueId"],
         )
         .unwrap(),
         bind(2, ALICE, "pw"),
@@ -572,7 +636,7 @@ fn a_connection_left_bound_as_a_user_is_never_reusable() {
     let m = search_module("ldap://127.0.0.1");
     let dir = Directory::new(vec![
         bind_response(1, 0),
-        entry(2, ALICE, "dn", &[]),
+        entry(2, ALICE, "entryUUID", &[UUID]),
         done(2, 0),
         bind_response(3, 0),
         entry(4, ALICE, "memberOf", &["cn=admins,dc=corp"]),
@@ -601,7 +665,7 @@ fn a_host_failure_during_service_rebind_keeps_the_login() {
 
     let module = search_module("ldaps://directory.example");
     let mut directory = Directory::new(vec![
-        entry(1, ALICE, "dn", &[]),
+        entry(1, ALICE, "entryUUID", &[UUID]),
         done(1, 0),
         bind_response(2, 0),
         done(3, 0),
@@ -643,7 +707,7 @@ fn a_connection_cut_off_mid_operation_is_never_reusable() {
 
 #[test]
 fn a_final_reply_with_eof_completes_the_search_and_retires_the_connection() {
-    let response = [entry(1, ALICE, "dn", &[]), done(1, 0)].concat();
+    let response = [entry(1, ALICE, "entryUUID", &[UUID]), done(1, 0)].concat();
     let mut stream = Directory::new(vec![response]);
     stream.eof_with_last_reply = true;
     let mut over = Over::new(stream, Security::Plain, false, Bound::Service);
@@ -706,9 +770,52 @@ fn a_search_keeps_at_most_two_entries() {
     });
 
     let m = search_module("ldap://127.0.0.1");
-    let run = login(&m, Directory::new(many(5)), "pw");
+    // An ambiguous search is refused after the equivalent user bind (ENUMERATION).
+    let mut replies = many(5);
+    replies.push(bind_response(3, 49));
+    let run = login(&m, Directory::new(replies), "pw");
     assert_eq!(run.login, Login::BadCredential);
     assert!(run.notes.contains("matched at least 2 entries"));
+}
+
+/// ENUMERATION (FINISH-g4 condition 8), on the wire: an unknown user and a wrong password are the same answer,
+/// the same three operations (service BIND, user SEARCH, one more BIND: every scripted reply is read, and a
+/// script with no reply for the third would end the login as an outage), and the connection ends the same way
+/// (never pooled), so neither the answer, the directory work nor a later login's reuse tells them apart.
+#[test]
+fn an_unknown_user_and_a_wrong_password_look_the_same_on_the_wire() {
+    let m = search_module("ldap://127.0.0.1");
+    let unknown = login(
+        &m,
+        Directory::new(vec![bind_response(1, 0), done(2, 0), bind_response(3, 49)]),
+        "pw",
+    );
+    let wrong = login(
+        &m,
+        Directory::new(vec![
+            bind_response(1, 0),
+            entry(2, ALICE, "entryUUID", &[UUID]),
+            done(2, 0),
+            bind_response(3, 49),
+        ]),
+        "pw",
+    );
+    assert_eq!(wrong.login, Login::BadCredential);
+    assert_eq!(unknown.login, wrong.login);
+    assert!(
+        unknown.dir.replies.is_empty() && wrong.dir.replies.is_empty(),
+        "both ran all three operations: {} and {} replies unread",
+        unknown.dir.replies.len(),
+        wrong.dir.replies.len()
+    );
+    assert_eq!(unknown.reusable, wrong.reusable);
+    assert_eq!(unknown.bound, wrong.bound);
+    let pw_bind_tail = |run: &Run| {
+        let tail = bind(3, "", "pw");
+        // The BIND's password is its last field: both runs end on a BIND carrying the submitted password.
+        run.dir.written.ends_with(&tail[tail.len() - 4..])
+    };
+    assert!(pw_bind_tail(&unknown) && pw_bind_tail(&wrong));
 }
 
 /// A SearchResultReference (RFC 4511 §4.5.3) is a referral the module does not chase: it is skipped, never read
@@ -723,7 +830,7 @@ fn a_search_reference_is_skipped() {
             2,
             b"ldap://ForestDnsZones.corp.example/DC=ForestDnsZones,DC=corp",
         ),
-        entry(2, ALICE, "dn", &[]),
+        entry(2, ALICE, "entryUUID", &[UUID]),
         reference(2, b"ldap://corp.example/CN=Configuration,DC=corp"),
         done(2, 0),
         bind_response(3, 0),
@@ -735,7 +842,10 @@ fn a_search_reference_is_skipped() {
     let Login::Identity(p) = run.login else {
         panic!("references are skipped: {:?}", run.login);
     };
-    assert_eq!(p.subject, format!("ldap:{ALICE}"));
+    assert_eq!(
+        p.subject,
+        format!("ldap-v2:{LOCAL_NAMESPACE}:entryuuid:{UUID}")
+    );
     assert_eq!(p.roles, vec!["admins".to_string()]);
     // One line per search, with its count: never one per reference.
     assert_eq!(
@@ -750,6 +860,8 @@ fn a_search_reference_is_skipped() {
         bind_response(1, 0),
         reference(2, b"ldap://elsewhere/"),
         done(2, 0),
+        // No entry: refused after the equivalent user bind (ENUMERATION).
+        bind_response(3, 49),
     ]);
     assert_eq!(login(&m, dir, "pw").login, Login::BadCredential);
 }
@@ -1035,7 +1147,14 @@ fn a_search_keeps_only_the_attributes_it_asked_for() {
     let m = search_module("ldap://127.0.0.1");
     let dir = Directory::new(vec![
         bind_response(1, 0),
-        entry(2, ALICE, "description", &["unrequested"; 50]),
+        entry_attrs(
+            2,
+            ALICE,
+            &[
+                ("description", &["unrequested"; 50][..]),
+                ("entryUUID", &[UUID][..]),
+            ],
+        ),
         done(2, 0),
         bind_response(3, 0),
         entries(
@@ -1124,7 +1243,7 @@ fn a_login_builds_its_prologue_once() {
     let m = search_module("ldap://127.0.0.1");
     let dir = Directory::new(vec![
         bind_response(1, 0),
-        entry(2, ALICE, "dn", &[]),
+        entry(2, ALICE, "entryUUID", &[UUID]),
         done(2, 0),
         bind_response(3, 0),
         entry(4, ALICE, "memberOf", &["cn=admins,dc=corp"]),
@@ -1147,7 +1266,11 @@ fn a_4096_value_group_read_maps_every_group() {
     let groups: Vec<&str> = groups.iter().map(String::as_str).collect();
     let dir = Directory::new(vec![
         bind_response(1, 0),
-        entry(2, ALICE, "memberOf", &groups),
+        entry_attrs(
+            2,
+            ALICE,
+            &[("memberOf", &groups[..]), ("entryUUID", &[UUID][..])],
+        ),
         done(2, 0),
     ]);
     let run = login(&m, dir, "pw");
@@ -1182,5 +1305,278 @@ fn borrowed_target_parts_match_directory_targets_at_port_boundaries() {
             let parts = url.target_parts(port);
             assert_eq!(parts.concat(), expected);
         }
+    }
+}
+
+/// base64url (no padding) of `127.0.0.1/dc=corp,dc=example`: the directory namespace of the modules here.
+const LOCAL_NAMESPACE: &str = "MTI3LjAuMC4xL2RjPWNvcnAsZGM9ZXhhbXBsZQ";
+
+/// An entry whose one attribute `attr` holds the raw `values` (binary, not necessarily UTF-8).
+fn binary_entry(id: i64, dn: &str, attr: &str, values: &[&[u8]]) -> Vec<u8> {
+    let mut vals = Vec::new();
+    for v in values {
+        ber::tlv(&mut vals, ber::OCTET_STRING, v);
+    }
+    let mut a = Vec::new();
+    ber::tlv(&mut a, ber::OCTET_STRING, attr.as_bytes());
+    ber::tlv(&mut a, ber::SET, &vals);
+    let mut op = Vec::new();
+    ber::tlv(&mut op, ber::OCTET_STRING, dn.as_bytes());
+    ber::tlv(&mut op, ber::SEQUENCE, &ber::element(ber::SEQUENCE, &a));
+    message(id, ber::element(0x64, &op))
+}
+
+/// STABLE SUBJECT, on the wire, direct bind: the one base-scope read of the bound entry asks for the group
+/// attribute and the subject attribute (`entryUUID` by default), and the subject is keyed on the latter.
+#[test]
+fn a_direct_bind_reads_the_entry_uuid_in_its_read_of_the_bound_entry() {
+    let m = module("ldap://127.0.0.1", serde_json::json!({}));
+    let dir = Directory::new(vec![
+        bind_response(1, 0),
+        entries(
+            2,
+            ALICE,
+            &[
+                ("memberOf", "cn=admins,dc=corp"),
+                ("entryUUID", "0B5C1D2E-3F40-4A5B-8C6D-7E8F90A1B2C3"),
+            ],
+        ),
+        done(2, 0),
+    ]);
+    let run = login(&m, dir, "pw");
+    let Login::Identity(p) = run.login else {
+        panic!("{:?}", run.login);
+    };
+    assert_eq!(
+        p.subject,
+        format!("ldap-v2:{LOCAL_NAMESPACE}:entryuuid:0b5c1d2e-3f40-4a5b-8c6d-7e8f90a1b2c3")
+    );
+    assert_eq!(p.roles, vec!["admins".to_string()]);
+    let want = [
+        bind(1, ALICE, "pw"),
+        codec::search(
+            2,
+            ALICE,
+            codec::SCOPE_BASE,
+            "(objectClass=*)",
+            &["memberOf", "entryUUID", "objectGUID", "nsUniqueId"],
+        )
+        .unwrap(),
+        codec::unbind(3),
+    ]
+    .concat();
+    assert_eq!(run.dir.written, want);
+}
+
+/// Active Directory, on the wire: `objectGUID` is 16 raw bytes, read as binary whether or not the bytes happen
+/// to be UTF-8 (`ABCDEFGHIJKLMNOP` is), and named in the GUID string form (first three fields little-endian,
+/// lowercase). The user search asks for it, so the login makes no extra operation.
+#[test]
+fn an_object_guid_is_read_as_binary_and_named_as_its_guid_string() {
+    let m = module(
+        "ldap://127.0.0.1",
+        serde_json::json!({
+            "user_search_filter": "(uid={username})",
+            "bind_service_dn": "cn=svc,dc=corp,dc=example",
+            "bind_service_password": "svc-pw",
+            "subject_attribute": "objectGUID",
+        }),
+    );
+    let raw: [u8; 16] = [
+        0x78, 0x56, 0x34, 0x12, 0xbc, 0x9a, 0xf0, 0xde, 0xff, 0xfe, 0x01, 0x02, 0x03, 0x04, 0x05,
+        0x06,
+    ];
+    for (bytes, guid) in [
+        (&raw[..], "12345678-9abc-def0-fffe-010203040506"),
+        (
+            &b"ABCDEFGHIJKLMNOP"[..],
+            "44434241-4645-4847-494a-4b4c4d4e4f50",
+        ),
+    ] {
+        let dir = Directory::new(vec![
+            bind_response(1, 0),
+            binary_entry(2, ALICE, "objectGUID", &[bytes]),
+            done(2, 0),
+            bind_response(3, 0),
+            entry(4, ALICE, "memberOf", &["cn=admins,dc=corp"]),
+            done(4, 0),
+            bind_response(5, 0),
+        ]);
+        let run = login(&m, dir, "pw");
+        let Login::Identity(p) = run.login else {
+            panic!("{guid}: {:?}", run.login);
+        };
+        assert_eq!(
+            p.subject,
+            format!("ldap-v2:{LOCAL_NAMESPACE}:objectguid:{guid}")
+        );
+        let search = codec::search(
+            2,
+            "dc=corp,dc=example",
+            codec::SCOPE_SUBTREE,
+            "(uid=alice)",
+            &["objectGUID"],
+        )
+        .unwrap();
+        assert!(
+            run.dir
+                .written
+                .windows(search.len())
+                .any(|w| w == search.as_slice()),
+            "the user search asks for objectGUID"
+        );
+        assert!(
+            run.dir.replies.is_empty(),
+            "{guid}: five operations, no more"
+        );
+    }
+}
+
+/// A user search entry without the subject attribute: refused BAD_CREDENTIAL after the same operations a found
+/// user costs (never the DN instead), and the operator line names subject_attribute.
+#[test]
+fn an_entry_without_its_subject_attribute_is_refused_on_the_wire() {
+    let m = search_module("ldap://127.0.0.1");
+    let dir = Directory::new(vec![
+        bind_response(1, 0),
+        entry(2, ALICE, "dn", &[]),
+        done(2, 0),
+        bind_response(3, 0),
+        entry(4, ALICE, "memberOf", &["cn=admins,dc=corp"]),
+        done(4, 0),
+        bind_response(5, 0),
+    ]);
+    let run = login(&m, dir, "pw");
+    assert_eq!(run.login, Login::BadCredential);
+    assert!(
+        run.notes.contains("subject_attribute=auto"),
+        "{:?}",
+        run.notes.lines()
+    );
+}
+
+/// MIGRATOR-AT-BOOT, on the wire: a 1.5.5 Active Directory config (no subject_attribute) signs in after the
+/// image bump: `auto` asks the user search for all three ids and keys the subject on the binary objectGUID.
+#[test]
+fn a_1_5_5_ad_config_signs_in_under_auto() {
+    let m = search_module("ldap://127.0.0.1");
+    let raw: [u8; 16] = [
+        0x78, 0x56, 0x34, 0x12, 0xbc, 0x9a, 0xf0, 0xde, 0xff, 0xfe, 0x01, 0x02, 0x03, 0x04, 0x05,
+        0x06,
+    ];
+    let dir = Directory::new(vec![
+        bind_response(1, 0),
+        binary_entry(2, ALICE, "objectGUID", &[&raw[..]]),
+        done(2, 0),
+        bind_response(3, 0),
+        entry(4, ALICE, "memberOf", &["cn=admins,dc=corp"]),
+        done(4, 0),
+        bind_response(5, 0),
+    ]);
+    let run = login(&m, dir, "pw");
+    let Login::Identity(p) = run.login else {
+        panic!("{:?}", run.login);
+    };
+    assert_eq!(
+        p.subject,
+        format!("ldap-v2:{LOCAL_NAMESPACE}:objectguid:12345678-9abc-def0-fffe-010203040506")
+    );
+    let search = codec::search(
+        2,
+        "dc=corp,dc=example",
+        codec::SCOPE_SUBTREE,
+        "(uid=alice)",
+        &["entryUUID", "objectGUID", "nsUniqueId"],
+    )
+    .unwrap();
+    assert!(run
+        .dir
+        .written
+        .windows(search.len())
+        .any(|w| w == search.as_slice()));
+}
+
+/// An entry whose attributes hold the raw `values` (not necessarily UTF-8), in the order given.
+fn raw_entry(id: i64, dn: &str, attrs: &[(&str, &[&[u8]])]) -> Vec<u8> {
+    let mut list = Vec::new();
+    for (name, values) in attrs {
+        let mut vals = Vec::new();
+        for v in *values {
+            ber::tlv(&mut vals, ber::OCTET_STRING, v);
+        }
+        let mut a = Vec::new();
+        ber::tlv(&mut a, ber::OCTET_STRING, name.as_bytes());
+        ber::tlv(&mut a, ber::SET, &vals);
+        ber::tlv(&mut list, ber::SEQUENCE, &a);
+    }
+    let mut op = Vec::new();
+    ber::tlv(&mut op, ber::OCTET_STRING, dn.as_bytes());
+    ber::tlv(&mut op, ber::SEQUENCE, &list);
+    message(id, ber::element(0x64, &op))
+}
+
+/// One search-then-bind login of `alice` under `auto` whose user search returns `attrs`: the replies a found
+/// user costs (service bind, user search, user bind, group read, service rebind).
+fn auto_login_over(attrs: &[(&str, &[&[u8]])]) -> Run {
+    let m = search_module("ldap://127.0.0.1");
+    let dir = Directory::new(vec![
+        bind_response(1, 0),
+        raw_entry(2, ALICE, attrs),
+        done(2, 0),
+        bind_response(3, 0),
+        entry(4, ALICE, "memberOf", &["cn=admins,dc=corp"]),
+        done(4, 0),
+        bind_response(5, 0),
+    ]);
+    login(&m, dir, "pw")
+}
+
+/// `auto` never passes over the attribute it chose: an `entryUUID` that is ON the entry but whose one value the
+/// codec dropped (not UTF-8) is present and unusable, so the login is refused, not keyed on the `nsUniqueId`
+/// beside it (FINISH-g4 review 15:30 point 1).
+#[test]
+fn auto_refuses_a_present_entry_uuid_whose_value_was_dropped() {
+    let dropped: &[&[u8]] = &[b"\xff\xfe-not-utf8".as_slice()];
+    let unique: &[&[u8]] = &[b"66446001-1dd211b2-80000000-00000001".as_slice()];
+    let run = auto_login_over(&[("entryUUID", dropped), ("nsUniqueId", unique)]);
+    assert_eq!(run.login, Login::BadCredential);
+    assert!(
+        run.notes.contains("subject_attribute=auto"),
+        "{:?}",
+        run.notes.lines()
+    );
+    assert!(run.dir.replies.is_empty(), "five operations, no more");
+}
+
+/// A text id that is not hex digits and dashes refuses: never keyed on as text, never passed over for the next
+/// attribute (FINISH-g4 review 15:30 point 4).
+#[test]
+fn a_text_id_that_is_not_hex_is_refused_on_the_wire() {
+    let not_hex: &[&[u8]] = &[b"0b5c1d2e-3f40-4a5b-8c6d-7e8f90a1b2zz".as_slice()];
+    let unique: &[&[u8]] = &[b"66446001-1dd211b2-80000000-00000001".as_slice()];
+    let run = auto_login_over(&[("entryUUID", not_hex), ("nsUniqueId", unique)]);
+    assert_eq!(run.login, Login::BadCredential);
+    assert!(
+        run.notes.contains("not an id of hex digits and dashes"),
+        "{:?}",
+        run.notes.lines()
+    );
+    assert!(run.dir.replies.is_empty(), "five operations, no more");
+}
+
+/// An `objectGUID` that is not 16 raw bytes on the wire (15 or 17) refuses (FINISH-g4 review 15:30 point 4).
+#[test]
+fn an_object_guid_that_is_not_16_bytes_is_refused_on_the_wire() {
+    for raw in [&[0x11_u8; 15][..], &[0x11_u8; 17][..]] {
+        let guid: &[&[u8]] = &[raw];
+        let run = auto_login_over(&[("objectGUID", guid)]);
+        assert_eq!(run.login, Login::BadCredential, "{} bytes", raw.len());
+        assert!(
+            run.notes.contains("not a 16-byte objectGUID"),
+            "{} bytes: {:?}",
+            raw.len(),
+            run.notes.lines()
+        );
+        assert!(run.dir.replies.is_empty(), "{} bytes", raw.len());
     }
 }

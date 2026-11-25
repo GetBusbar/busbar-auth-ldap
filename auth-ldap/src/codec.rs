@@ -575,7 +575,8 @@ fn entry(
             .map_err(|_| BerError::Malformed("an attribute type that is not UTF-8"))?;
         let (mut vals, _) = ber::expect(rest, ber::SET, "an attribute without its values")?;
         // The name is copied once, for the map's own key (only when it is new and wanted); the
-        // warn lines below read the borrowed one.
+        // warn lines below read the borrowed one. The key is kept even when every value is then
+        // dropped: the attribute was on the entry, and the subject reads presence from the key.
         let mut values = if wanted(name) {
             if !found.attrs.contains_key(name) {
                 found.attrs.insert(crate::owned(name), Vec::new());
@@ -603,11 +604,26 @@ fn entry(
         }
         let mut dropped = 0_usize;
         let mut skipped = 0_usize;
+        // A binary attribute (`objectGUID`) is never read as text, even when its bytes happen to be UTF-8:
+        // each value is kept as the lowercase hex of its bytes.
+        let binary = crate::is_binary_attribute(name);
         while !vals.is_empty() {
             let (v, next) = ber::read(vals)?;
             vals = next;
             if v.tag != ber::OCTET_STRING {
                 return Err(BerError::Malformed("a value that is not an OCTET STRING"));
+            }
+            if binary {
+                if held < MAX_VALUES_KEPT {
+                    charge(budget, v.content.len().saturating_mul(2))?;
+                    if let Some(values) = values.as_mut() {
+                        values.push(hex(v.content));
+                    }
+                    held += 1;
+                } else {
+                    skipped += 1;
+                }
+                continue;
             }
             match std::str::from_utf8(v.content) {
                 Ok(s) if held < MAX_VALUES_KEPT => {
@@ -644,6 +660,19 @@ fn entry(
         }
     }
     Ok(found)
+}
+
+/// The lowercase hex digits.
+const HEX: &[u8; 16] = b"0123456789abcdef";
+
+/// `bytes` as lowercase hex, in a String of exactly its length: how a binary attribute's value is kept.
+fn hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len().saturating_mul(2));
+    for &b in bytes {
+        out.push(char::from(HEX[usize::from(b >> 4)]));
+        out.push(char::from(HEX[usize::from(b & 0x0f)]));
+    }
+    out
 }
 
 /// Count values that fit the remaining attribute slots and decoding budget.

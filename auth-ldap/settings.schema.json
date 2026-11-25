@@ -36,6 +36,17 @@
       ],
       "default": "cn"
     },
+    "subject_attribute": {
+      "type": "string",
+      "enum": [
+        "auto",
+        "entryUUID",
+        "objectGUID",
+        "nsUniqueId"
+      ],
+      "default": "auto",
+      "description": "Which operational attribute holds the user's immutable id, the key of the subject ldap-v2:<base64url(host/base_dn)>:<tag>:<id> (the tag is the attribute's name, lowercased). auto (the default) reads entryUUID, objectGUID and nsUniqueId in one operation and keys on the first present in that order; an explicit entryUUID (RFC 4530), objectGUID (Active Directory; named as its lowercase GUID string) or nsUniqueId (389-ds) reads that one alone and names the same subject. Never the DN: a rename changes it and a deleted user's DN can be reused. A user whose entry answers none is refused."
+    },
     "user_search_filter": {
       "type": [
         "string",

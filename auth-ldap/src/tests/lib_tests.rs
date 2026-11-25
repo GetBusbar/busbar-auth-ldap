@@ -11,8 +11,8 @@ use crate::escape_filter_value as escape_filter;
 use crate::groups::{first_cn, roles_from_group_dns, validate_username};
 use crate::notes::Notes;
 use crate::{
-    principal_id, BindError, DirEntry, Identity, Io, LdapBackend, LdapConfig, LdapModule, Login,
-    RoleFrom, SearchScope,
+    BindError, DirEntry, Identity, Io, LdapBackend, LdapConfig, LdapModule, Login, RoleFrom,
+    SearchScope,
 };
 use busbar_plugin_abi::secure::SecureVec;
 use futures::executor::block_on;
@@ -723,8 +723,52 @@ struct FakeLdap {
     /// The DN the Base (group read) search answers its entry under, as the directory spells it;
     /// unset, the DN the user bound as.
     entry_dn: Option<String>,
+    /// The directory holds no subject attribute for anyone: no `entryUUID`, `objectGUID` or `nsUniqueId` is
+    /// answered, though asked for. Unset, every entry a search answers carries the asked-for subject
+    /// attribute (the [`FAKE_UUID`] family) unless the test gave the entry its own.
+    no_subject: bool,
     /// The diagnostic lines the logic noted.
     notes: Notes,
+}
+
+/// The `entryUUID` every fake entry carries unless a test says otherwise.
+const FAKE_UUID: &str = "0b5c1d2e-3f40-4a5b-8c6d-7e8f90a1b2c3";
+
+/// The value the fake answers for an asked-for subject attribute: an `objectGUID` as the codec hands it
+/// (lowercase hex of the 16 raw bytes), any other as text.
+fn fake_subject_value(attr: &str) -> Option<&'static str> {
+    match attr {
+        "entryUUID" => Some(FAKE_UUID),
+        "objectGUID" => Some("00112233445566778899aabbccddeeff"),
+        "nsUniqueId" => Some("66446001-1dd211b2-80000000-00000001"),
+        _ => None,
+    }
+}
+
+impl FakeLdap {
+    /// `entry` with the first asked-for subject attribute, as a directory answers it, when the test gave it none
+    /// of the asked-for ones (a directory holds one kind of id: `auto`, asking for all three, gets the first).
+    fn with_subject(&self, entry: &mut DirEntry, attrs: &[&str]) {
+        if self.no_subject || entry.dn.is_empty() {
+            return;
+        }
+        let mut asked = attrs
+            .iter()
+            .copied()
+            .filter(|a| fake_subject_value(a).is_some());
+        if asked
+            .clone()
+            .any(|a| entry.attrs.keys().any(|k| k.eq_ignore_ascii_case(a)))
+        {
+            return;
+        }
+        if let Some(attr) = asked.next() {
+            let value = fake_subject_value(attr).unwrap_or_default();
+            entry
+                .attrs
+                .insert(attr.to_string(), vec![value.to_string()]);
+        }
+    }
 }
 
 impl LdapBackend for FakeLdap {
@@ -759,6 +803,7 @@ impl LdapBackend for FakeLdap {
         filter: &str,
         attrs: &[&str],
     ) -> Result<crate::Found, Io> {
+        let attrs_asked = attrs;
         let label = match scope {
             SearchScope::Base => "base",
             SearchScope::Subtree => "subtree",
@@ -774,7 +819,11 @@ impl LdapBackend for FakeLdap {
                 if self.subtree_err {
                     return Err("transport failure on user search".to_string().into());
                 }
-                Ok(self.search_entries.clone())
+                let mut found = self.search_entries.clone();
+                for entry in &mut found {
+                    self.with_subject(entry, attrs);
+                }
+                Ok(found)
             }
 
             SearchScope::Base => {
@@ -791,14 +840,16 @@ impl LdapBackend for FakeLdap {
                 for (k, v) in &self.extra_attrs {
                     attrs.insert(k.clone(), v.clone());
                 }
-                Ok(crate::Found::from([DirEntry {
+                let mut entry = DirEntry {
                     dn: self
                         .entry_dn
                         .clone()
                         .or_else(|| self.binds.last().cloned())
                         .unwrap_or_default(),
                     attrs,
-                }]))
+                };
+                self.with_subject(&mut entry, attrs_asked);
+                Ok(crate::Found::from([entry]))
             }
         }
     }
@@ -932,8 +983,8 @@ fn the_outage_codes_are_the_server_conditions() {
     }
 }
 
-/// A search that matches nothing → `InvalidCredentials`, without ever
-/// attempting the user bind.
+/// A search that matches nothing → `InvalidCredentials`, after the same user bind a wrong password
+/// costs (`an_unknown_user_and_a_wrong_password_get_the_same_answer_and_the_same_binds`).
 #[test]
 fn search_no_match_is_invalid_credentials() {
     let m = LdapModule::new(search_cfg()).unwrap();
@@ -946,8 +997,8 @@ fn search_no_match_is_invalid_credentials() {
     assert!(matches!(r, Err(BindError::InvalidCredentials)));
 }
 
-/// A successful search-then-bind returns `Identify`
-/// with the CN-mapped roles and a principal id keyed on the resolved DN, lowercased.
+/// A successful search-then-bind returns `Identify` with the CN-mapped roles and a subject keyed on the
+/// entry's `entryUUID` (read in the user search), not on the DN.
 #[test]
 fn successful_bind_identifies_with_roles_and_normalized_id() {
     let m = LdapModule::new(search_cfg()).unwrap();
@@ -966,7 +1017,10 @@ fn successful_bind_identifies_with_roles_and_normalized_id() {
     let p = m
         .bind_and_identify_on(&mut fake, "Alice", "right-pw")
         .expect("bind should succeed");
-    assert_eq!(p.subject, "ldap:cn=alice,ou=people,dc=corp,dc=example");
+    assert_eq!(
+        p.subject,
+        format!("ldap-v2:{AD_NAMESPACE}:entryuuid:{FAKE_UUID}")
+    );
     assert_eq!(p.roles, vec!["engineers".to_string(), "sre".to_string()]);
     assert!(fake.unbound, "connection should be unbound on success");
 
@@ -976,7 +1030,11 @@ fn successful_bind_identifies_with_roles_and_normalized_id() {
             (
                 "dc=corp,dc=example".to_string(),
                 "subtree",
-                vec!["1.1".to_string()],
+                vec![
+                    "entryUUID".to_string(),
+                    "objectGUID".to_string(),
+                    "nsUniqueId".to_string()
+                ],
             ),
             (
                 "CN=Alice,OU=People,DC=corp,DC=example".to_string(),
@@ -1006,7 +1064,12 @@ fn a_configured_group_attr_is_requested_and_read() {
         vec![(
             "uid=alice,ou=people,dc=corp,dc=example".to_string(),
             "base",
-            vec!["seeAlso".to_string()],
+            vec![
+                "seeAlso".to_string(),
+                "entryUUID".to_string(),
+                "objectGUID".to_string(),
+                "nsUniqueId".to_string()
+            ],
         )]
     );
 }
@@ -1146,7 +1209,8 @@ fn ambiguous_search_is_rejected() {
     );
 }
 
-/// Two username casings resolve to the SAME principal id (direct-template mode).
+/// Two username casings resolve to the SAME subject (direct-template mode): it is the entry's `entryUUID`,
+/// never the typed username.
 #[test]
 fn username_casing_yields_same_principal_id() {
     let m = LdapModule::new(base_cfg()).unwrap();
@@ -1160,17 +1224,14 @@ fn username_casing_yields_same_principal_id() {
     assert_eq!(id_for("Alice"), id_for("alice"));
     assert_eq!(
         id_for("alice"),
-        "ldap:uid=alice,ou=people,dc=corp,dc=example"
-    );
-
-    assert_eq!(
-        principal_id("uid=Alice,DC=X"),
-        principal_id("uid=alice,dc=x")
+        format!("ldap-v2:{AD_NAMESPACE}:entryuuid:{FAKE_UUID}")
     );
 }
 
+/// However the username is typed and however the directory spells the entry's DN, the subject is the same
+/// and names neither.
 #[test]
-fn the_principal_is_the_dn_the_directory_returns() {
+fn the_subject_names_neither_the_typed_username_nor_the_dn() {
     let m = LdapModule::new(base_cfg()).unwrap();
     let id_for = |u: &str| {
         let mut fake = FakeLdap {
@@ -1179,32 +1240,30 @@ fn the_principal_is_the_dn_the_directory_returns() {
         };
         m.bind_and_identify_on(&mut fake, u, "pw").unwrap().subject
     };
-    // The returned DN names another OU than the template (`ou=people`), so an id built from the
-    // typed spelling cannot pass for it.
     for typed in ["John  Smith", "john smith", "JOHN SMITH"] {
+        let subject = id_for(typed);
         assert_eq!(
-            id_for(typed),
-            "ldap:uid=john smith,ou=staff,dc=corp,dc=example",
+            subject,
+            format!("ldap-v2:{AD_NAMESPACE}:entryuuid:{FAKE_UUID}"),
             "{typed:?}"
         );
+        assert!(!subject.to_ascii_lowercase().contains("john"), "{subject}");
     }
 }
 
+/// A group read that answers no entry: search-then-bind keeps the subject it read in the user search (the
+/// login carries no roles); direct bind, which reads the id in that read, has none and is refused.
 #[test]
-fn with_no_entry_the_principal_is_the_bound_dn_normalised() {
+fn with_no_group_entry_only_search_then_bind_has_its_subject() {
     let m = LdapModule::new(base_cfg()).unwrap();
-    let id_for = |u: &str| {
-        let mut fake = FakeLdap {
-            base_empty: true,
-            ..Default::default()
-        };
-        m.bind_and_identify_on(&mut fake, u, "pw").unwrap().subject
+    let mut fake = FakeLdap {
+        base_empty: true,
+        ..Default::default()
     };
-    assert_eq!(id_for("John  Smith"), id_for("John Smith"));
-    assert_eq!(
-        id_for("John   Smith"),
-        "ldap:uid=john smith,ou=people,dc=corp,dc=example"
-    );
+    assert!(matches!(
+        m.bind_and_identify_on(&mut fake, "John Smith", "pw"),
+        Err(BindError::InvalidCredentials)
+    ));
 
     let m = LdapModule::new(search_cfg()).unwrap();
     let mut fake = FakeLdap {
@@ -1216,7 +1275,11 @@ fn with_no_entry_the_principal_is_the_bound_dn_normalised() {
         ..Default::default()
     };
     let p = m.bind_and_identify_on(&mut fake, "jsmith", "pw").unwrap();
-    assert_eq!(p.subject, "ldap:cn=john smith,ou=people,dc=corp,dc=example");
+    assert_eq!(
+        p.subject,
+        format!("ldap-v2:{AD_NAMESPACE}:entryuuid:{FAKE_UUID}")
+    );
+    assert!(p.roles.is_empty());
 }
 
 /// An oversized `memberOf` is capped so a hostile directory cannot exhaust memory.
@@ -1402,17 +1465,14 @@ fn search_path_rejects_empty_resolved_dn() {
     );
 }
 
-/// `principal_id` must be Unicode-aware. `to_ascii_lowercase` leaves non-ASCII
-/// letters untouched, so two Unicode casings of the same name mint two distinct `ldap:` principals.
-/// A Unicode-aware `to_lowercase` collapses them to one canonical id.
+/// The DN fold (the subject namespace's `base_dn`) must be Unicode-aware. `to_ascii_lowercase` leaves non-ASCII
+/// letters untouched, so two Unicode casings of the same base would mint two distinct namespaces.
+/// A Unicode-aware `to_lowercase` collapses them to one canonical form.
 #[test]
-fn unicode_username_casing_yields_same_principal_id() {
-    assert_eq!(principal_id("uid=Ä,dc=x"), principal_id("uid=ä,dc=x"));
+fn unicode_casings_fold_to_one_dn() {
+    assert_eq!(fold("uid=Ä,dc=x"), fold("uid=ä,dc=x"));
 
-    assert_eq!(
-        principal_id("cn=ÉLODIE,dc=x"),
-        principal_id("cn=élodie,dc=x")
-    );
+    assert_eq!(fold("cn=ÉLODIE,dc=x"), fold("cn=élodie,dc=x"));
 }
 
 /// On the search-then-bind path, the USER bind must present the SUBMITTED password.
@@ -1620,7 +1680,7 @@ fn login_over_maps_what_the_directory_said() {
     assert_eq!(
         run(&mut fine),
         Login::Identity(Identity {
-            subject: "ldap:uid=alice,ou=people,dc=corp,dc=example".to_string(),
+            subject: format!("ldap-v2:{AD_NAMESPACE}:entryuuid:{FAKE_UUID}"),
             roles: vec!["engineers".to_string()],
         })
     );
@@ -1657,11 +1717,118 @@ fn search_refusals_are_noted() {
     }
 }
 
-/// A group read the bound user's ACL hides answers no entry: the login stands with no roles and says so at warn.
+/// What one search-then-bind login did at a fake directory: its answer and how many of each operation it sent.
+fn search_login(fake: &mut FakeLdap, username: &str, password: &str) -> (Login, usize, usize) {
+    let m = LdapModule::new(search_cfg()).unwrap();
+    let login = block_on(m.login(
+        fake,
+        Some(username),
+        Some(&SecureVec::from(password.as_bytes())),
+        &SecureVec::from(b"svc-secret".as_slice()),
+    ));
+    (login, fake.binds.len(), fake.searches.len())
+}
+
+/// ENUMERATION (FINISH-g4 condition 8): in search-then-bind an unknown user and a wrong password get the SAME
+/// answer from the SAME directory work. Before, a user the search did not find was refused straight after the
+/// search (one bind), while a wrong password cost a second, user bind: the bind count told an attacker which
+/// usernames exist. Asserted on the fake directory's call counts: the bind count is equal; the directory's own
+/// latency is not claimed.
+#[test]
+fn an_unknown_user_and_a_wrong_password_get_the_same_answer_and_the_same_binds() {
+    let mut unknown = FakeLdap {
+        search_entries: vec![],
+        group_attr: "memberOf".to_string(),
+        ..Default::default()
+    };
+    let mut wrong = FakeLdap {
+        search_entries: vec![DirEntry {
+            dn: "CN=Alice,OU=People,DC=corp,DC=example".to_string(),
+            attrs: BTreeMap::new(),
+        }],
+        reject_password: Some("not-alices-password".to_string()),
+        group_attr: "memberOf".to_string(),
+        ..Default::default()
+    };
+    let unknown_run = search_login(&mut unknown, "ghost", "not-alices-password");
+    let wrong_run = search_login(&mut wrong, "alice", "not-alices-password");
+    assert_eq!(unknown_run.0, Login::BadCredential);
+    assert_eq!(
+        unknown_run, wrong_run,
+        "(answer, binds, searches): an unknown user must not be told apart from a wrong password"
+    );
+    assert_eq!(wrong_run.1, 2, "service bind, then the user bind");
+    assert_eq!(unknown.connects, wrong.connects);
+    assert_eq!(unknown.unbound, wrong.unbound);
+}
+
+/// The equivalent bind an unknown user costs presents the SUBMITTED password (the same message size as a real
+/// user bind) to a DN that is neither the service account (a failed bind there could lock it out) nor any
+/// entry the search found, and its answer is ignored: even a directory that accepts it yields no identity.
+/// The same holds for the other search refusals (ambiguous, an empty DN).
+#[test]
+fn a_user_the_search_did_not_single_out_costs_one_ignored_bind() {
+    let entry = |dn: &str| DirEntry {
+        dn: dn.to_string(),
+        attrs: BTreeMap::new(),
+    };
+    for (entries, line) in [
+        (vec![], "no-match"),
+        (vec![entry("CN=A,DC=x"), entry("CN=B,DC=x")], "ambiguous"),
+        (vec![entry("")], "empty-dn"),
+    ] {
+        // `reject_password` unset: this fake accepts every bind, the equivalent one included.
+        let mut fake = FakeLdap {
+            search_entries: entries,
+            group_attr: "memberOf".to_string(),
+            ..Default::default()
+        };
+        let (login, binds, searches) = search_login(&mut fake, "ghost", "typed-password");
+        assert_eq!(login, Login::BadCredential, "{line}");
+        assert_eq!((binds, searches), (2, 1), "{line}: {:?}", fake.bind_pairs);
+        let (dn, password) = &fake.bind_pairs[1];
+        assert_eq!(password, "typed-password", "{line}");
+        assert_ne!(dn, "cn=svc,dc=corp,dc=example", "{line}");
+        assert!(
+            !["CN=A,DC=x", "CN=B,DC=x", ""].contains(&dn.as_str()),
+            "{line}: bound a found entry {dn:?}"
+        );
+        assert!(!fake.unbound, "{line}: refused before the conclusion");
+    }
+}
+
+/// Direct bind: an unknown user (the directory answers noSuchObject, or invalidCredentials as most do) and a
+/// wrong password are one bind each and the same answer.
+#[test]
+fn direct_bind_unknown_user_and_wrong_password_get_the_same_answer() {
+    let m = LdapModule::new(base_cfg()).unwrap();
+    let run = |rc: u32| {
+        let mut fake = FakeLdap {
+            reject_password: Some("pw".to_string()),
+            reject_rc: Some(rc),
+            group_attr: "memberOf".to_string(),
+            ..Default::default()
+        };
+        let login = block_on(m.login(
+            &mut fake,
+            Some("someone"),
+            Some(&SecureVec::from(b"pw".as_slice())),
+            &SecureVec::new(),
+        ));
+        (login, fake.binds.len(), fake.searches.len())
+    };
+    let wrong = run(49);
+    assert_eq!(wrong, (Login::BadCredential, 1, 0));
+    assert_eq!(run(32), wrong, "noSuchObject answers as invalidCredentials");
+}
+
+/// A group read the bound user's ACL hides answers no entry: search-then-bind (whose subject the user search
+/// read) stands with no roles and says so at warn.
 #[test]
 fn a_group_read_with_no_entry_is_noted() {
-    let m = LdapModule::new(base_cfg()).unwrap();
+    let m = LdapModule::new(search_cfg()).unwrap();
     let mut fake = FakeLdap {
+        search_entries: vec![bare_entry("CN=Alice,OU=People,DC=corp,DC=example")],
         base_empty: true,
         group_attr: "memberOf".to_string(),
         ..Default::default()
@@ -1926,10 +2093,10 @@ fn shown_url_cuts_userinfo_at_its_last_at() {
     assert_eq!(crate::shown_url("svc:p@w@host"), "***@host");
 }
 
-/// The principal id built without a folded copy is the one `to_lowercase` + collapse built, for
+/// The DN fold built without a folded copy is the one `to_lowercase` + collapse built, for
 /// ASCII DNs and for the non-ASCII ones that keep the Unicode-aware fold (final sigma included).
 #[test]
-fn the_principal_id_is_the_folded_copy_one() {
+fn the_dn_fold_is_the_folded_copy_one() {
     fn folded_copy(user_dn: &str) -> String {
         let mut id = String::from("ldap:");
         let mut space = false;
@@ -1957,7 +2124,7 @@ fn the_principal_id_is_the_folded_copy_one() {
         "CN=Ünïcödé  Ñame,DC=İstanbul",
         "CN=\u{3000}wide\u{3000},DC=x",
     ] {
-        assert_eq!(super::principal_id(dn), folded_copy(dn), "{dn:?}");
+        assert_eq!(fold(dn), folded_copy(dn), "{dn:?}");
     }
 }
 
@@ -2017,4 +2184,529 @@ fn roles_are_deduplicated_as_the_copying_set_did() {
             }
         }
     }
+}
+
+/// base64url (no padding) of `ad.corp.example/dc=corp,dc=example`: the directory namespace of [`base_cfg`] and
+/// [`search_cfg`] (the URL's host, then the normalised `base_dn`).
+const AD_NAMESPACE: &str = "YWQuY29ycC5leGFtcGxlL2RjPWNvcnAsZGM9ZXhhbXBsZQ";
+
+/// A search entry under `dn` with the one attribute `attr` holding `values`.
+fn entry_with(dn: &str, attr: &str, values: &[&str]) -> DirEntry {
+    DirEntry {
+        dn: dn.to_string(),
+        attrs: BTreeMap::from([(
+            attr.to_string(),
+            values.iter().map(|s| s.to_string()).collect(),
+        )]),
+    }
+}
+
+/// A search entry under `dn` with no attribute.
+fn bare_entry(dn: &str) -> DirEntry {
+    DirEntry {
+        dn: dn.to_string(),
+        attrs: BTreeMap::new(),
+    }
+}
+
+/// The settings `base` holds, with `subject_attribute` set.
+fn with_subject_attribute(base: serde_json::Value, attribute: &str) -> LdapConfig {
+    let mut cfg = base;
+    cfg["subject_attribute"] = serde_json::json!(attribute);
+    serde_json::from_value(cfg).expect("a subject_attribute config parses")
+}
+
+fn search_json() -> serde_json::Value {
+    serde_json::json!({
+        "url": "ldaps://ad.corp.example:636",
+        "bind_dn_template": "uid={username},dc=corp,dc=example",
+        "base_dn": "dc=corp,dc=example",
+        "user_search_filter": "(sAMAccountName={username})",
+        "bind_service_dn": "cn=svc,dc=corp,dc=example",
+        "bind_service_password": "svc-secret"
+    })
+}
+
+/// STABLE SUBJECT (designer 2 point 11): the subject is `ldap-v2:<b64url(directory)>:<immutable id>`, keyed on
+/// the entry's `entryUUID` (RFC 4530, lowercased), never on its DN: a DN changes on a rename or a move, and a
+/// deleted user's DN can be handed to someone else, who would inherit the old person's bindings.
+#[test]
+fn the_subject_is_ldap_v2_keyed_on_the_entry_uuid() {
+    let m = LdapModule::new(base_cfg()).unwrap();
+    let mut fake = FakeLdap {
+        extra_attrs: vec![(
+            "entryUUID".to_string(),
+            vec!["5B1D6E7A-0C2F-4E8B-9A3D-1F2E3D4C5B6A".to_string()],
+        )],
+        group_values: vec!["CN=sre,OU=Groups,DC=corp,DC=example".to_string()],
+        group_attr: "memberOf".to_string(),
+        ..Default::default()
+    };
+    let p = m
+        .bind_and_identify_on(&mut fake, "alice", "pw")
+        .expect("alice binds");
+    assert_eq!(
+        p.subject,
+        format!("ldap-v2:{AD_NAMESPACE}:entryuuid:5b1d6e7a-0c2f-4e8b-9a3d-1f2e3d4c5b6a")
+    );
+    assert!(!p.subject.contains("alice"), "{}", p.subject);
+    assert_eq!(p.roles, vec!["sre".to_string()]);
+}
+
+/// Direct bind does no search to resolve the user, so the subject attribute is read off the bound user's own
+/// entry, in the one base-scope read of it a login already makes after the bind: no extra directory operation.
+#[test]
+fn direct_bind_reads_the_subject_attribute_from_the_bound_entry() {
+    let m = LdapModule::new(base_cfg()).unwrap();
+    let mut fake = FakeLdap {
+        group_attr: "memberOf".to_string(),
+        ..Default::default()
+    };
+    let p = m
+        .bind_and_identify_on(&mut fake, "alice", "pw")
+        .expect("alice binds");
+    assert_eq!(
+        p.subject,
+        format!("ldap-v2:{AD_NAMESPACE}:entryuuid:{FAKE_UUID}")
+    );
+    assert_eq!(fake.binds.len(), 1);
+    assert_eq!(fake.searches.len(), 1, "{:?}", fake.searches);
+    let (base, scope, attrs) = &fake.searches[0];
+    assert_eq!(
+        (base.as_str(), *scope),
+        ("uid=alice,ou=people,dc=corp,dc=example", "base")
+    );
+    assert!(attrs.iter().any(|a| a == "entryUUID"), "{attrs:?}");
+}
+
+/// Search-then-bind reads the subject attribute in the same search that resolves the user (the service
+/// account's view of the entry), so the login makes no extra directory operation for it.
+#[test]
+fn search_then_bind_reads_the_subject_attribute_in_the_user_search() {
+    let m = LdapModule::new(search_cfg()).unwrap();
+    let mut fake = FakeLdap {
+        search_entries: vec![entry_with(
+            "CN=Alice,OU=People,DC=corp,DC=example",
+            "entryUUID",
+            &["9f0e8d7c-6b5a-4938-a271-605f4e3d2c1b"],
+        )],
+        group_attr: "memberOf".to_string(),
+        ..Default::default()
+    };
+    let p = m
+        .bind_and_identify_on(&mut fake, "alice", "pw")
+        .expect("alice binds");
+    assert_eq!(
+        p.subject,
+        format!("ldap-v2:{AD_NAMESPACE}:entryuuid:9f0e8d7c-6b5a-4938-a271-605f4e3d2c1b")
+    );
+    assert_eq!(fake.searches.len(), 2, "{:?}", fake.searches);
+    assert_eq!(
+        fake.searches[0],
+        (
+            "dc=corp,dc=example".to_string(),
+            "subtree",
+            vec![
+                "entryUUID".to_string(),
+                "objectGUID".to_string(),
+                "nsUniqueId".to_string()
+            ]
+        )
+    );
+}
+
+/// A rename or a move (same `entryUUID`, new DN) keeps the subject; a DN handed to a different person (same
+/// DN, another `entryUUID`) does not inherit it.
+#[test]
+fn a_rename_keeps_the_subject_and_a_reused_dn_does_not_inherit_it() {
+    let m = LdapModule::new(search_cfg()).unwrap();
+    let subject = |dn: &str, uuid: &str| {
+        let mut fake = FakeLdap {
+            search_entries: vec![entry_with(dn, "entryUUID", &[uuid])],
+            group_attr: "memberOf".to_string(),
+            ..Default::default()
+        };
+        m.bind_and_identify_on(&mut fake, "alice", "pw")
+            .expect("alice binds")
+            .subject
+    };
+    let first = "1d2c3b4a-5f6e-4d7c-8b9a-0a1b2c3d4e5f";
+    let before = subject("CN=Alice Smith,OU=People,DC=corp,DC=example", first);
+    let renamed = subject("CN=Alice Jones,OU=Staff,DC=corp,DC=example", first);
+    assert_eq!(before, renamed, "a rename and a move keep the subject");
+    let reused = subject(
+        "CN=Alice Smith,OU=People,DC=corp,DC=example",
+        "6e5d4c3b-2a19-4807-b6f5-e4d3c2b1a090",
+    );
+    assert_ne!(before, reused, "a reused DN is a different person");
+
+    // Direct bind: the directory's spelling of the entry's DN changes, the entryUUID does not.
+    let m = LdapModule::new(base_cfg()).unwrap();
+    let direct = |dn: &str| {
+        let mut fake = FakeLdap {
+            entry_dn: Some(dn.to_string()),
+            ..Default::default()
+        };
+        m.bind_and_identify_on(&mut fake, "alice", "pw")
+            .expect("alice binds")
+            .subject
+    };
+    assert_eq!(
+        direct("uid=alice,ou=people,dc=corp,dc=example"),
+        direct("uid=alice,ou=former-staff,dc=corp,dc=example")
+    );
+}
+
+/// A user whose entry has no subject attribute (absent, empty, or more than one value) is REFUSED, never
+/// identified by the DN instead, and the operator log names `subject_attribute`.
+#[test]
+fn a_missing_or_empty_subject_attribute_refuses_the_login() {
+    let run = |m: &LdapModule, fake: &mut FakeLdap| {
+        let login = block_on(m.login(
+            fake,
+            Some("alice"),
+            Some(&SecureVec::from(b"pw".as_slice())),
+            &SecureVec::from(b"svc-secret".as_slice()),
+        ));
+        assert_eq!(login, Login::BadCredential);
+        assert!(
+            fake.notes.contains("subject_attribute=auto"),
+            "{:?}",
+            fake.notes.lines()
+        );
+    };
+
+    let direct = LdapModule::new(base_cfg()).unwrap();
+    run(
+        &direct,
+        &mut FakeLdap {
+            no_subject: true,
+            group_values: vec!["CN=sre,DC=x".to_string()],
+            group_attr: "memberOf".to_string(),
+            ..Default::default()
+        },
+    );
+    // A group read the ACL hides answers no entry: no subject either.
+    run(
+        &direct,
+        &mut FakeLdap {
+            base_empty: true,
+            ..Default::default()
+        },
+    );
+
+    let search = LdapModule::new(search_cfg()).unwrap();
+    let alice = "CN=Alice,OU=People,DC=corp,DC=example";
+    let cases: [&[&str]; 4] = [
+        &[],
+        &[""],
+        &["  "],
+        &[FAKE_UUID, "6e5d4c3b-2a19-4807-b6f5-e4d3c2b1a090"],
+    ];
+    for values in cases {
+        let mut fake = FakeLdap {
+            search_entries: vec![entry_with(alice, "entryUUID", values)],
+            group_attr: "memberOf".to_string(),
+            ..Default::default()
+        };
+        run(&search, &mut fake);
+    }
+    let mut fake = FakeLdap {
+        search_entries: vec![bare_entry(alice)],
+        no_subject: true,
+        group_attr: "memberOf".to_string(),
+        ..Default::default()
+    };
+    run(&search, &mut fake);
+}
+
+/// Active Directory: `objectGUID` is binary (16 bytes). The codec hands it as the lowercase hex of its raw
+/// bytes; the subject names it in the standard GUID string form, lowercased, as `Get-ADUser` prints it (the
+/// first three fields little-endian): `00112233445566778899aabbccddeeff` is
+/// `33221100-5544-7766-8899-aabbccddeeff`. `nsUniqueId` (389-ds) is text, lowercased.
+#[test]
+fn an_ad_object_guid_is_the_guid_string_form() {
+    let m = LdapModule::new(with_subject_attribute(search_json(), "objectGUID")).unwrap();
+    let mut fake = FakeLdap {
+        search_entries: vec![bare_entry("CN=Alice,OU=People,DC=corp,DC=example")],
+        group_attr: "memberOf".to_string(),
+        ..Default::default()
+    };
+    let p = m
+        .bind_and_identify_on(&mut fake, "alice", "pw")
+        .expect("alice binds");
+    assert_eq!(
+        p.subject,
+        format!("ldap-v2:{AD_NAMESPACE}:objectguid:33221100-5544-7766-8899-aabbccddeeff")
+    );
+    assert_eq!(fake.searches[0].2, vec!["objectGUID".to_string()]);
+
+    // Not 16 bytes: refused, not read as text.
+    let mut fake = FakeLdap {
+        search_entries: vec![entry_with(
+            "CN=Alice,OU=People,DC=corp,DC=example",
+            "objectGUID",
+            &["0011"],
+        )],
+        group_attr: "memberOf".to_string(),
+        ..Default::default()
+    };
+    assert!(matches!(
+        m.bind_and_identify_on(&mut fake, "alice", "pw"),
+        Err(BindError::InvalidCredentials)
+    ));
+
+    let m = LdapModule::new(with_subject_attribute(search_json(), "nsUniqueId")).unwrap();
+    let mut fake = FakeLdap {
+        search_entries: vec![entry_with(
+            "CN=Alice,OU=People,DC=corp,DC=example",
+            "nsUniqueId",
+            &["66446001-1DD211B2-80000000-00000001"],
+        )],
+        group_attr: "memberOf".to_string(),
+        ..Default::default()
+    };
+    let p = m
+        .bind_and_identify_on(&mut fake, "alice", "pw")
+        .expect("alice binds");
+    assert_eq!(
+        p.subject,
+        format!("ldap-v2:{AD_NAMESPACE}:nsuniqueid:66446001-1dd211b2-80000000-00000001")
+    );
+}
+
+/// `subject_attribute` names one of the operational attributes the plugin knows how to read as an immutable
+/// id; anything else (a mutable attribute like `uid`, or the DN) is refused at boot by name.
+#[test]
+fn subject_attribute_is_one_of_the_immutable_ids() {
+    for good in ["auto", "entryUUID", "objectGUID", "nsUniqueId"] {
+        assert!(
+            LdapModule::new(with_subject_attribute(search_json(), good)).is_ok(),
+            "{good}"
+        );
+    }
+    for bad in ["uid", "dn", "", "entryuuid", "cn"] {
+        let mut cfg = search_json();
+        cfg["subject_attribute"] = serde_json::json!(bad);
+        let e =
+            LdapModule::validate_settings(&serde_json::to_vec(&cfg).unwrap()).expect_err("refused");
+        assert!(e.contains("settings.subject_attribute: "), "{bad:?}: {e}");
+    }
+}
+
+/// ENUMERATION stays equal with the subject read: it costs no directory operation of its own (it rides the user
+/// search, or direct bind's read of the bound entry), so an unknown user and a wrong password still cost the
+/// same binds and searches, for every subject attribute, and a successful login the same operations as before.
+#[test]
+fn the_subject_read_adds_no_directory_operation() {
+    for attribute in ["entryUUID", "objectGUID"] {
+        let m = LdapModule::new(with_subject_attribute(search_json(), attribute)).unwrap();
+        let run = |fake: &mut FakeLdap, username: &str, password: &str| {
+            let login = block_on(m.login(
+                fake,
+                Some(username),
+                Some(&SecureVec::from(password.as_bytes())),
+                &SecureVec::from(b"svc-secret".as_slice()),
+            ));
+            (login, fake.binds.len(), fake.searches.len())
+        };
+        let mut unknown = FakeLdap {
+            group_attr: "memberOf".to_string(),
+            ..Default::default()
+        };
+        let mut wrong = FakeLdap {
+            search_entries: vec![bare_entry("CN=Alice,OU=People,DC=corp,DC=example")],
+            reject_password: Some("bad".to_string()),
+            group_attr: "memberOf".to_string(),
+            ..Default::default()
+        };
+        let unknown_run = run(&mut unknown, "ghost", "bad");
+        let wrong_run = run(&mut wrong, "alice", "bad");
+        assert_eq!(unknown_run, (Login::BadCredential, 2, 1), "{attribute}");
+        assert_eq!(unknown_run, wrong_run, "{attribute}");
+        assert_eq!(unknown.searches[0].2, wrong.searches[0].2, "{attribute}");
+
+        let mut good = FakeLdap {
+            search_entries: vec![bare_entry("CN=Alice,OU=People,DC=corp,DC=example")],
+            group_attr: "memberOf".to_string(),
+            ..Default::default()
+        };
+        let (login, binds, searches) = run(&mut good, "alice", "pw");
+        assert!(
+            matches!(login, Login::Identity(_)),
+            "{attribute}: {login:?}"
+        );
+        // Service bind, user search, user bind, group read (this fake concludes by unbinding).
+        assert_eq!((binds, searches), (2, 2), "{attribute}");
+    }
+}
+
+/// `dn` as [`crate::fold_dn_into`] folds it, after an `ldap:` marker (so an empty fold still shows).
+fn fold(dn: &str) -> String {
+    let mut out = String::from("ldap:");
+    crate::fold_dn_into(&mut out, dn);
+    out
+}
+
+/// base64url with no padding (RFC 4648 §10 test vectors, in the URL-safe alphabet).
+#[test]
+fn base64url_is_rfc_4648_without_padding() {
+    for (text, encoded) in [
+        (&b""[..], ""),
+        (b"f", "Zg"),
+        (b"fo", "Zm8"),
+        (b"foo", "Zm9v"),
+        (b"foob", "Zm9vYg"),
+        (b"fooba", "Zm9vYmE"),
+        (b"foobar", "Zm9vYmFy"),
+        (&[0xfb, 0xff, 0xbf][..], "-_-_"),
+    ] {
+        let mut out = String::new();
+        crate::base64url_into(&mut out, text);
+        assert_eq!(out, encoded, "{text:?}");
+    }
+}
+
+/// The subject namespace is the URL's host and the `base_dn`, folded: a casing of either, surrounding
+/// spaces, the port and the transport (`ldaps://`, `start_tls`) change no subject; another host or base does.
+#[test]
+fn the_subject_namespace_is_the_host_and_the_base() {
+    let prefix = |url: &str, base: &str, start_tls: bool| {
+        let cfg: LdapConfig = serde_json::from_value(serde_json::json!({
+            "url": url,
+            "bind_dn_template": "uid={username},dc=corp,dc=example",
+            "base_dn": base,
+            "start_tls": start_tls,
+        }))
+        .unwrap();
+        LdapModule::new(cfg).unwrap().subject_prefix
+    };
+    let canonical = prefix("ldaps://ad.corp.example:636", "dc=corp,dc=example", false);
+    assert_eq!(canonical, format!("ldap-v2:{AD_NAMESPACE}:"));
+    assert_eq!(
+        prefix("ldap://AD.Corp.Example:389", " DC=Corp,DC=Example ", true),
+        canonical
+    );
+    assert_ne!(
+        prefix("ldaps://other.corp.example", "dc=corp,dc=example", false),
+        canonical
+    );
+    assert_ne!(
+        prefix("ldaps://ad.corp.example", "dc=other,dc=example", false),
+        canonical
+    );
+}
+
+/// MIGRATOR-AT-BOOT: the default `subject_attribute` is `auto`, so an image bump needs no new setting. `auto`
+/// asks for `entryUUID`, `objectGUID` and `nsUniqueId` in the one operation that resolves the user and keys the
+/// subject on the first present, in that fixed order. The subject names which one (`<tag>:<id>`), so ids of two
+/// attributes can never collide, and an explicit setting names the same subject `auto` chose.
+#[test]
+fn auto_reads_every_id_in_one_operation_and_takes_the_first_present() {
+    let cfg = base_cfg();
+    assert_eq!(cfg.subject_attribute, "auto", "the default");
+    let m = LdapModule::new(search_cfg()).unwrap();
+    let subject_of = |m: &LdapModule, attrs: &[(&str, &str)]| {
+        let mut entry = bare_entry("CN=Alice,OU=People,DC=corp,DC=example");
+        for (k, v) in attrs {
+            entry.attrs.insert(k.to_string(), vec![v.to_string()]);
+        }
+        let mut fake = FakeLdap {
+            search_entries: vec![entry],
+            no_subject: true,
+            group_attr: "memberOf".to_string(),
+            ..Default::default()
+        };
+        let p = m
+            .bind_and_identify_on(&mut fake, "alice", "pw")
+            .expect("alice binds");
+        assert_eq!(
+            fake.searches.len(),
+            2,
+            "no extra operation: {:?}",
+            fake.searches
+        );
+        assert_eq!(fake.searches[0].1, "subtree");
+        (p.subject, fake.searches[0].2.clone())
+    };
+
+    // Active Directory: only objectGUID (the codec's hex of its 16 bytes).
+    let (ad, asked) = subject_of(&m, &[("objectGUID", "00112233445566778899aabbccddeeff")]);
+    assert_eq!(
+        ad,
+        format!("ldap-v2:{AD_NAMESPACE}:objectguid:33221100-5544-7766-8899-aabbccddeeff")
+    );
+    assert_eq!(asked, ["entryUUID", "objectGUID", "nsUniqueId"]);
+    // OpenLDAP: entryUUID.
+    let (openldap, _) = subject_of(&m, &[("entryUUID", FAKE_UUID)]);
+    assert_eq!(
+        openldap,
+        format!("ldap-v2:{AD_NAMESPACE}:entryuuid:{FAKE_UUID}")
+    );
+    // 389-ds with its entryUUID plugin: entryUUID comes first; without it, nsUniqueId.
+    let (both, _) = subject_of(
+        &m,
+        &[
+            ("nsUniqueId", "66446001-1dd211b2-80000000-00000001"),
+            ("entryUUID", FAKE_UUID),
+        ],
+    );
+    assert_eq!(both, openldap);
+    let (ds, _) = subject_of(&m, &[("nsUniqueId", "66446001-1DD211B2-80000000-00000001")]);
+    assert_eq!(
+        ds,
+        format!("ldap-v2:{AD_NAMESPACE}:nsuniqueid:66446001-1dd211b2-80000000-00000001")
+    );
+
+    // An explicit setting names the same subject auto chose, asking for its attribute alone.
+    let explicit = LdapModule::new(with_subject_attribute(search_json(), "objectGUID")).unwrap();
+    let (pinned, asked) = subject_of(
+        &explicit,
+        &[("objectGUID", "00112233445566778899aabbccddeeff")],
+    );
+    assert_eq!(pinned, ad);
+    assert_eq!(asked, ["objectGUID"]);
+    // None present: refused, naming subject_attribute.
+    let mut fake = FakeLdap {
+        search_entries: vec![bare_entry("CN=Alice,OU=People,DC=corp,DC=example")],
+        no_subject: true,
+        group_attr: "memberOf".to_string(),
+        ..Default::default()
+    };
+    assert!(matches!(
+        m.bind_and_identify_on(&mut fake, "alice", "pw"),
+        Err(BindError::InvalidCredentials)
+    ));
+    assert!(
+        fake.notes.contains("subject_attribute=auto"),
+        "{:?}",
+        fake.notes.lines()
+    );
+}
+
+/// `auto` in direct bind: the read of the bound entry asks for the groups and all three ids at once.
+#[test]
+fn auto_direct_bind_asks_for_every_id_beside_the_groups() {
+    let m = LdapModule::new(base_cfg()).unwrap();
+    let mut fake = FakeLdap {
+        no_subject: true,
+        extra_attrs: vec![(
+            "objectGUID".to_string(),
+            vec!["00112233445566778899aabbccddeeff".to_string()],
+        )],
+        group_attr: "memberOf".to_string(),
+        ..Default::default()
+    };
+    let p = m
+        .bind_and_identify_on(&mut fake, "alice", "pw")
+        .expect("alice binds");
+    assert_eq!(
+        p.subject,
+        format!("ldap-v2:{AD_NAMESPACE}:objectguid:33221100-5544-7766-8899-aabbccddeeff")
+    );
+    assert_eq!(fake.searches.len(), 1);
+    assert_eq!(
+        fake.searches[0].2,
+        ["memberOf", "entryUUID", "objectGUID", "nsUniqueId"]
+    );
 }
