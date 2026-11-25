@@ -1,7 +1,7 @@
 <!-- fleet:header:begin (rendered by `busbar-release plugin heal` from example-private/busbar-release template/ and busbar's plugins.yaml; edit it there) -->
 # busbar-auth-ldap
 
-The AD/LDAP auth module as a droppable busbar plugin: a cdylib exporting the auth C ABI. Drop it in the plugins folder, define it once under identity-providers.<name> (module: ldap, settings: url, bind_dn_template, base_dn, group_attr). In 1.6.0 it is a direct credential check through the plugin's `login` step; there is no hosted browser sign-in flow.
+The AD/LDAP auth plugin implements the auth ABI's credential-login capability. Busbar serves its credential login as the hosted sign-in form at /auth/token.
 
 | kind | alias | crate | busbar | license |
 |---|---|---|---|---|
