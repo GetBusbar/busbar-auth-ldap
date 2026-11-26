@@ -50,7 +50,7 @@ fn invalid_service_password_stops_before_directory_open() {
     const SAMPLE: &str = "sample service setting";
     let mut needs = FakeNeeds::new();
     needs.secret("/bind_service_password", format!("{SAMPLE}\n").as_bytes());
-    let harness = Harness::admit(PLUGIN.plugin(), needs).expect("admit LDAP plugin");
+    let harness = Harness::admit_linked(&PLUGIN, needs).expect("admit LDAP plugin");
     let auth = harness
         .open_auth(
             "test-ldap",
