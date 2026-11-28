@@ -32,7 +32,7 @@ edition = "2021"
 rust-version = "1.98"
 license = "Apache-2.0"
 publish = false
-repository = "https://github.com/GetBusbar/busbar.git-auth-ldap"
+repository = "https://github.com/GetBusbar/busbar-auth-ldap"
 
 # ci/plugin-checks check 4: the member features that are test-only (named test*, or forwarding to
 # busbar-contract's test-support/abi-scan/test-seal or to busbar-plugin-loader/-test). This repository
