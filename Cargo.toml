@@ -9,7 +9,7 @@
 # One repo per plugin, every repo a twin: this workspace is exactly two crates, the logic (the rlib a
 # busbar build links) and the thin cdylib that packages it as a droppable `kind: auth` plugin
 # (crate `busbar-auth-ldap-plugin`). Its only runtime busbar dependency is busbar-plugin-sdk (IF 15 rule 1a)
-# It has no busbar dev-dependency. All Git dependencies on
+# Its one busbar dev-dependency is busbar-plugin-test (host-driven proofs, pending the owner ruling). All Git dependencies on
 # GetBusbar/busbar at the pin in `.busbar-ref`; no sibling-checkout path dependency ships in any manifest.
 #
 # THIRD-PARTY VERSIONS ARE THE FLEET'S, NOT THIS REPO'S. The table below is busbar's own root
@@ -62,6 +62,7 @@ cloned_instead_of_copied = "deny"
 
 [workspace.dependencies]
 busbar-plugin-sdk = { git = "https://github.com/GetBusbar/busbar.git", rev = "00ace7e4d658ad94d4554e5a0ed65445dda3a3e2", version = "=1.6.0-rc.2" }
+busbar-plugin-test = { git = "https://github.com/GetBusbar/busbar.git", rev = "00ace7e4d658ad94d4554e5a0ed65445dda3a3e2", version = "=1.6.0" }
 # busbar's root [workspace.dependencies], third-party rows, at 767e236d8b98e04805366b11dac31446d7723dba
 arc-swap = "1"
 async-trait = "0.1"
@@ -165,6 +166,10 @@ ulid = "1"
 # The plugin parses its settings with sonic-rs directly, and the exact-number hand-off it reads
 # (`sonic_rs::is_number_token`) exists only in core's fork. A [patch] takes effect only at the consuming workspace
 # root, so this row is core's [patch.crates-io] row at the pin in `.busbar-ref`.
+[patch.'https://github.com/GetBusbar/busbar']
+# The one crypto backend busbar-crypto names by URL (via busbar-plugin-test), taken from the same core commit as the pin.
+busbar-crypto-backend = { git = "https://github.com/GetBusbar/busbar.git", rev = "00ace7e4d658ad94d4554e5a0ed65445dda3a3e2", version = "=1.6.0" }
+
 [patch.crates-io]
 # BEGIN RENDERED by `busbar-release plugin heal` from GetBusbar/busbar a4891fe540ebb1e7ab2341083ae4629b65644eea Cargo.toml [patch.crates-io], the rows this Cargo.lock reaches; a hand edit inside is overwritten
 # JSON (SERDE-NUMBERS r17 P0-P3): sonic-rs 0.5.11 plus exact numbers through foreign deserializers
