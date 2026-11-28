@@ -5,11 +5,11 @@
 //! auth-ldap arm at unit level), reading the submitted credential off the login input, and the TLS mode each URL
 //! scheme states. The whole plugin through the host is `auth-ldap-plugin/tests/suite.rs`.
 
-use busbar_plugin_abi::auth::{tag as auth_tag, BAD_CREDENTIAL};
-use busbar_plugin_abi::fail::failed::F_UNAVAILABLE;
-use busbar_plugin_abi::need::need_flag;
-use busbar_plugin_abi::records::{tag, Reply, Writer};
-use busbar_plugin_abi::types::Status;
+use busbar_plugin_sdk::auth::{tag as auth_tag, BAD_CREDENTIAL};
+use busbar_plugin_sdk::fail::failed::F_UNAVAILABLE;
+use busbar_plugin_sdk::need::need_flag;
+use busbar_plugin_sdk::records::{tag, Reply, Writer};
+use busbar_plugin_sdk::types::Status;
 
 use super::{login_reply, read_submitted, tls_flag, Ldap, Pool, POOL_ENTRIES};
 use crate::conversation::Security;

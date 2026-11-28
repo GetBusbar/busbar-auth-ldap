@@ -14,7 +14,7 @@ use crate::{
     BindError, DirEntry, Identity, Io, LdapBackend, LdapConfig, LdapModule, Login, RoleFrom,
     SearchScope,
 };
-use busbar_plugin_abi::secure::SecureVec;
+use busbar_plugin_sdk::secure::SecureVec;
 use futures::executor::block_on;
 use std::collections::BTreeMap;
 
@@ -383,6 +383,10 @@ fn search_then_bind_validates_service_password_before_connecting() {
             "expected a service password validation error ({reason}), got {result:?}"
         );
         assert_eq!(backend.connects, 0);
+        assert!(
+            !format!("{result:?}").contains("sample"),
+            "the refusal never echoes the service password"
+        );
     }
 }
 

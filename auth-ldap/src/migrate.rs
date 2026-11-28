@@ -17,13 +17,13 @@
 //!   and writes the reference (IF §12.10 item 3); the plugin never writes a file and never invents a reference.
 //! - `user_search_filter` written as a bare item (no outer parentheses) gains them: the runtime requires RFC 4515.
 
-use busbar_plugin_abi::records::{core_cfg, settled, Full, Out};
+use busbar_plugin_sdk::records::{core_cfg, settled, Full, Out};
 
 use crate::{
     check_settings, escape_filter_value, filter_parses, json_words, parse_settings,
     validate_service_password, LdapConfig, ServicePassword, SAMPLE_USERNAME,
 };
-use busbar_plugin_abi::secure::SecureVec;
+use busbar_plugin_sdk::secure::SecureVec;
 
 /// The slot of `bind_service_password` in the answered CONFIG (RFC 6901), the D_SECRET_PATH this plugin declares.
 pub(crate) const PASSWORD_SLOT: &str = "/bind_service_password";

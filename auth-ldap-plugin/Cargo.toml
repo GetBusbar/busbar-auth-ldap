@@ -23,8 +23,5 @@ crate-type = ["cdylib", "rlib"]
 dropped-in = []
 
 [dependencies]
-busbar-plugin-abi = { workspace = true }
+busbar-plugin-sdk = { workspace = true }
 busbar-auth-ldap = { path = "../auth-ldap" }
-
-[dev-dependencies]
-busbar-plugin-test = { workspace = true }

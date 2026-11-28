@@ -24,7 +24,7 @@ use crate::ber;
 use crate::codec::{self, Message, Reply};
 use crate::notes::Notes;
 use crate::{DirEntry, Found, Io, LdapBackend, SearchScope};
-use busbar_plugin_abi::secure::SecureVec;
+use busbar_plugin_sdk::secure::SecureVec;
 
 /// THE BYTE STREAM a conversation runs over: one host connection (or, in the tests, a script).
 pub(crate) trait Stream: Send {

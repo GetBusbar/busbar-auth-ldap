@@ -16,7 +16,7 @@ use super::{
 };
 use crate::notes::Notes;
 use crate::{ber, codec, Io, LdapBackend, LdapConfig, LdapModule, Login, SearchScope};
-use busbar_plugin_abi::secure::SecureVec;
+use busbar_plugin_sdk::secure::SecureVec;
 
 /// THE DIRECTORY, as a stream: `replies` are handed out in order (one per read, `chunk` bytes at a time when
 /// set); once they run out the far end has closed.
@@ -522,7 +522,7 @@ fn a_failed_secure_is_an_outage_and_never_binds() {
 /// refusal or failure; a stream that broke is never handed back.
 #[test]
 fn a_refused_host_step_surfaces_as_the_step() {
-    use busbar_plugin_abi::need::need::NeedErr;
+    use busbar_plugin_sdk::need::need::NeedErr;
     let m = module("ldap://127.0.0.1", serde_json::json!({}));
     let mut dir = Directory::new(Vec::new());
     dir.write_error = Some(Io::Need(NeedErr::Denied));
@@ -530,7 +530,7 @@ fn a_refused_host_step_surfaces_as_the_step() {
     assert_eq!(run.login, Login::Need(NeedErr::Denied));
     assert!(!run.reusable);
     assert!(run.notes.lines().iter().any(|note| {
-        note.level == busbar_plugin_abi::host::level::WARN
+        note.level == busbar_plugin_sdk::host::level::WARN
             && note.text == "ldap host-step-failed: bind: Denied"
     }));
 }
@@ -650,7 +650,7 @@ fn a_connection_left_bound_as_a_user_is_never_reusable() {
     assert!(run.dir.written.ends_with(&codec::unbind(6)));
     assert!(
         run.notes.lines().iter().any(|note| {
-            note.level == busbar_plugin_abi::host::level::DEBUG
+            note.level == busbar_plugin_sdk::host::level::DEBUG
                 && note.text.contains("service-rebind-failed")
                 && note.text.contains("rc=49 (invalidCredentials)")
         }),
@@ -661,7 +661,7 @@ fn a_connection_left_bound_as_a_user_is_never_reusable() {
 
 #[test]
 fn a_host_failure_during_service_rebind_keeps_the_login() {
-    use busbar_plugin_abi::need::need::NeedErr;
+    use busbar_plugin_sdk::need::need::NeedErr;
 
     let module = search_module("ldaps://directory.example");
     let mut directory = Directory::new(vec![
@@ -676,7 +676,7 @@ fn a_host_failure_during_service_rebind_keeps_the_login() {
     assert!(!run.reusable);
     assert!(run.dir.written.ends_with(&codec::unbind(5)));
     assert!(run.notes.lines().iter().any(|note| {
-        note.level == busbar_plugin_abi::host::level::DEBUG
+        note.level == busbar_plugin_sdk::host::level::DEBUG
             && note.text == "ldap service-rebind-failed: host step failed: Timeout"
     }));
 }

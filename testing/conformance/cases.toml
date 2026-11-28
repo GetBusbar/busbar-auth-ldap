@@ -1,0 +1,91 @@
+format = "busbar.conformance.cases/1"
+kind = "auth"
+
+[image]
+former_names = ["ldap", "busbar-auth-ldap-plugin"]
+
+# LDAP judges no bearer credential (`verify` is not declared; the plugin offers `login` alone), so the auth
+# suite runs no verify cases: describe, open and close only.
+[[auth]]
+name = "a login-only plugin, direct bind"
+settings = '{"url":"ldaps://directory.example:636","bind_dn_template":"uid={username},ou=people,dc=example","base_dn":"dc=example"}'
+
+# A search-then-bind instance resolves its service password through the secret Need (D_SECRET_PATH).
+[[auth]]
+name = "a search-then-bind instance"
+settings = '{"url":"ldap://directory.example:389","start_tls":true,"bind_dn_template":"{username}@example","base_dn":"dc=example","user_search_filter":"(sAMAccountName={username})","bind_service_dn":"cn=svc,dc=example","bind_service_password":{"env":"LDAP_SERVICE_PASSWORD"}}'
+[auth.needs]
+secrets = [{ pointer = "/bind_service_password", value = "svc-secret" }]
+
+# The canonical bag is a fixed point: nothing is handed back.
+[[migrate]]
+name = "the canonical settings are current and nothing is handed back"
+bag = '{"url":"ldaps://directory.example:636","bind_dn_template":"uid={username},ou=people,dc=example","base_dn":"dc=example"}'
+expect = { settled = {} }
+
+# 1.5.5 `timeout_secs` becomes CORE_CFG(LIMITS = 4) in milliseconds and leaves the bag.
+[[migrate]]
+name = "timeout_secs becomes the instance limit"
+bag = '{"url":"ldaps://directory.example:636","bind_dn_template":"uid={username},ou=people,dc=example","base_dn":"dc=example","timeout_secs":5}'
+expect = { settled = { config = '{"url":"ldaps://directory.example:636","bind_dn_template":"uid={username},ou=people,dc=example","base_dn":"dc=example"}', core_cfg = [{ section = 4, name = "", value = '{"timeout_ms":5000}' }] } }
+
+# `allow_insecure_transport`, true or false, is dropped (BUSBAR-3417) and maps to no core config at all.
+[[migrate]]
+name = "allow_insecure_transport true is dropped"
+bag = '{"url":"ldaps://directory.example:636","bind_dn_template":"uid={username},ou=people,dc=example","base_dn":"dc=example","allow_insecure_transport":true}'
+expect = { settled = { config = '{"url":"ldaps://directory.example:636","bind_dn_template":"uid={username},ou=people,dc=example","base_dn":"dc=example"}' } }
+
+[[migrate]]
+name = "allow_insecure_transport false is dropped"
+bag = '{"url":"ldaps://directory.example:636","bind_dn_template":"uid={username},ou=people,dc=example","base_dn":"dc=example","allow_insecure_transport":false}'
+expect = { settled = { config = '{"url":"ldaps://directory.example:636","bind_dn_template":"uid={username},ou=people,dc=example","base_dn":"dc=example"}' } }
+
+# A 1.5.5 literal service password stays in the answered CONFIG and CORE_CFG(LIFT = 7) names its slot.
+[[migrate]]
+name = "a literal service password is named for lifting"
+bag = '{"url":"ldaps://directory.example:636","bind_dn_template":"uid={username},ou=people,dc=example","base_dn":"dc=example","user_search_filter":"(uid={username})","bind_service_dn":"cn=svc,dc=example","bind_service_password":"svc-secret"}'
+expect = { settled = { config = '{"url":"ldaps://directory.example:636","bind_dn_template":"uid={username},ou=people,dc=example","base_dn":"dc=example","user_search_filter":"(uid={username})","bind_service_dn":"cn=svc,dc=example","bind_service_password":"svc-secret"}', core_cfg = [{ section = 7, name = "", value = '"/bind_service_password"' }] } }
+
+# A bare filter item gains its parentheses; the rest is untouched.
+[[migrate]]
+name = "a bare filter item gains parentheses"
+bag = '{"url":"ldaps://directory.example:636","bind_dn_template":"uid={username},ou=people,dc=example","base_dn":"dc=example","user_search_filter":"uid={username}","bind_service_dn":"cn=svc,dc=example","bind_service_password":{"env":"LDAP_SERVICE_PASSWORD"}}'
+expect = { settled = { config = '{"url":"ldaps://directory.example:636","bind_dn_template":"uid={username},ou=people,dc=example","base_dn":"dc=example","user_search_filter":"(uid={username})","bind_service_dn":"cn=svc,dc=example","bind_service_password":{"env":"LDAP_SERVICE_PASSWORD"}}' } }
+[migrate.needs]
+secrets = [{ pointer = "/bind_service_password", value = "svc-secret" }]
+
+# Settings in no shape this plugin knows are refused R_CONFIG.
+[[migrate]]
+name = "unknown group attribute key is refused"
+bag = '{"url":"ldaps://x","bind_dn_template":"uid={username},dc=x","base_dn":"dc=x","grp_attr":"memberOf"}'
+expect = { refused = "R_CONFIG" }
+
+[[migrate]]
+name = "ca_cert_pem is refused"
+bag = '{"url":"ldaps://x","bind_dn_template":"uid={username},dc=x","base_dn":"dc=x","ca_cert_pem":"-----BEGIN CERTIFICATE-----"}'
+expect = { refused = "R_CONFIG" }
+
+[[migrate]]
+name = "an https url is refused"
+bag = '{"url":"https://x","bind_dn_template":"uid={username},dc=x","base_dn":"dc=x"}'
+expect = { refused = "R_CONFIG" }
+
+[[migrate]]
+name = "a bind template without {username} is refused"
+bag = '{"url":"ldaps://x","bind_dn_template":"uid=fixed,dc=x","base_dn":"dc=x"}'
+expect = { refused = "R_CONFIG" }
+
+[[migrate]]
+name = "timeout_secs 0 is refused"
+bag = '{"url":"ldaps://x","bind_dn_template":"uid={username},dc=x","base_dn":"dc=x","timeout_secs":0}'
+expect = { refused = "R_CONFIG" }
+
+[[migrate]]
+name = "an array bag is refused"
+bag = '[1]'
+expect = { refused = "R_CONFIG" }
+
+[[migrate]]
+name = "a null bag is refused"
+bag = 'null'
+expect = { refused = "R_CONFIG" }

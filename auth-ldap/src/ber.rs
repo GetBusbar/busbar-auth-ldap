@@ -88,7 +88,7 @@ impl Sink for Vec<u8> {
 }
 
 /// The BIND encoder reserves the block to the message's exact size first, so nothing here regrows it.
-impl Sink for busbar_plugin_abi::secure::SecureVec {
+impl Sink for busbar_plugin_sdk::secure::SecureVec {
     fn push(&mut self, byte: u8) {
         Self::push(self, byte).expect("BER byte allocation");
     }

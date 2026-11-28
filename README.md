@@ -24,7 +24,7 @@ roles.
 
 It is a `cdylib` exporting the one `busbar_plugin` symbol of a busbar 1.6.0 plugin (`export!`, over the
 auth kind's `Auth` trait and the `Open` trait of
-[`busbar-plugin-abi`](https://github.com/GetBusbar/busbar/tree/main/crates/busbar-plugin-abi)),
+[`busbar-plugin-sdk`](https://github.com/GetBusbar/busbar/src/branch/main/crates/busbar-plugin-sdk)),
 loaded in-process by busbar, or linked into a busbar build as a compiled-in row through the same
 header. It declares `login` alone, with the credential form (`FB_LOGIN_CREDENTIAL`), and states its
 one endpoint through `check` (TRANSPORT-SECURITY-POLICY).
@@ -356,8 +356,8 @@ BUSBAR_PLUGIN_CDYLIB="$PWD/target/release/libbusbar_auth_ldap_plugin.so" cargo t
 `busbar-auth-ldap` (`auth-ldap/`) is a same-repo crate; `auth-ldap-plugin`
 depends on it as a normal workspace path dependency (`../auth-ldap`).
 
-Both crates use `busbar-plugin-abi` for the plugin interface and export
-macros, and `busbar-plugin-test` as a dev-dependency for conformance tests.
+Both crates use `busbar-plugin-sdk` for the plugin interface and export
+macros. Conformance runs in CI from `testing/conformance/cases.toml`.
 The workspace pins both git dependencies to the busbar commit in
 `.busbar-ref`. Cargo fetches them directly from the busbar repository.
 The OpenLDAP login flows through a booted core (form flow, LDAPS with a private CA) are

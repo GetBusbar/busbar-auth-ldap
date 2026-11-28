@@ -17,7 +17,7 @@ use crate::ber::{self, BerError, Tlv};
 use crate::filter;
 use crate::notes::Notes;
 pub(crate) use crate::Entry;
-use busbar_plugin_abi::secure::{Overflow, SecureVec};
+use busbar_plugin_sdk::secure::{Overflow, SecureVec};
 
 /// The StartTLS extended operation's name (RFC 4511 §4.14.1).
 const START_TLS_OID: &str = "1.3.6.1.4.1.1466.20037";

@@ -238,7 +238,7 @@ fn the_canonical_bag_is_written_into_a_wiped_block() {
         settings["timeout_secs"] = json!(30);
         let converted = convert(&bag(&settings)).expect("converts");
         assert!(converted.changed);
-        let bytes: busbar_plugin_abi::secure::SecureVec =
+        let bytes: busbar_plugin_sdk::secure::SecureVec =
             super::canonical_bytes(&converted.cfg).expect("serializes");
         let written: Value = serde_json::from_slice(bytes.as_slice()).expect("canonical JSON");
         assert_eq!(written, serde_json::to_value(&converted.cfg).unwrap());
