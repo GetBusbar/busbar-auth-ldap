@@ -401,8 +401,8 @@ library tests cover config parsing and `deny_unknown_fields` (including `client_
 bind-DN templating and LDAP-injection rejection, RFC 4515 filter escaping, group-DN to role mapping, the
 bind logic over a fake directory, the conversation over a scripted stream (BIND, search, StartTLS, the
 fail-closed outage cases and the pooled bind identity of IF §6.1), and the settings conversion. The plugin
-crate runs the SDK's auth and `migrate` suites on the safe test host (`auth-ldap-plugin/tests/suite.rs`) and
-the R131 scan (`tests/abi_scan.rs`); no test holds `unsafe`.
+image-level cases (auth, open, migrate, login, the R131 scan) are data in `testing/conformance/cases.toml`, run in CI by
+`busbar-plugin-conformance` against the built image; no test holds `unsafe`.
 
 ## Design
 

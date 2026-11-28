@@ -25,7 +25,3 @@ dropped-in = []
 [dependencies]
 busbar-plugin-sdk = { workspace = true }
 busbar-auth-ldap = { path = "../auth-ldap" }
-
-[dev-dependencies]
-# The safe test host: the host-driven login proof cases.toml cannot state (no directory open, no log echo).
-busbar-plugin-test = { workspace = true }

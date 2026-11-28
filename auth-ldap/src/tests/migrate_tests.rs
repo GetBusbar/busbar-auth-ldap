@@ -3,7 +3,7 @@
 
 //! The settings conversion `open` and `check` run on every load path (IF §7.2, round 31): the released 1.5.5
 //! shapes become the canonical settings, a current bag is a fixed point, and nothing else is converted. The
-//! plugin through the host's `migrate` suite is `auth-ldap-plugin/tests/suite.rs`.
+//! plugin through the host's `migrate` suite is `testing/conformance/cases.toml`.
 
 use serde_json::{json, Value};
 

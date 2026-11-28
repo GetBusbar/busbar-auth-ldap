@@ -5,7 +5,7 @@
 //! injection defense, LDAP filter escaping, the group-DN to role normalization, and the bind logic over a fake
 //! directory (async, driven by `futures::executor::block_on`). The codec and the conversation over a stream have
 //! their own files (`tests/codec_tests.rs`, `tests/conversation_tests.rs`); the plugin through the host's
-//! suites is `auth-ldap-plugin/tests/suite.rs`.
+//! suites is `testing/conformance/cases.toml`.
 
 use crate::escape_filter_value as escape_filter;
 use crate::groups::{first_cn, roles_from_group_dns, validate_username};
