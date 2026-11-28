@@ -617,7 +617,7 @@ fn entry(
                 if held < MAX_VALUES_KEPT {
                     charge(budget, v.content.len().saturating_mul(2))?;
                     if let Some(values) = values.as_mut() {
-                        values.push(hex(v.content));
+                        values.push(busbar_plugin_sdk::codec::hex_lower(v.content));
                     }
                     held += 1;
                 } else {
@@ -660,19 +660,6 @@ fn entry(
         }
     }
     Ok(found)
-}
-
-/// The lowercase hex digits.
-const HEX: &[u8; 16] = b"0123456789abcdef";
-
-/// `bytes` as lowercase hex, in a String of exactly its length: how a binary attribute's value is kept.
-fn hex(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len().saturating_mul(2));
-    for &b in bytes {
-        out.push(char::from(HEX[usize::from(b >> 4)]));
-        out.push(char::from(HEX[usize::from(b & 0x0f)]));
-    }
-    out
 }
 
 /// Count values that fit the remaining attribute slots and decoding budget.

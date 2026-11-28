@@ -382,6 +382,11 @@ fn search_then_bind_validates_service_password_before_connecting() {
             matches!(&result, Err(BindError::Directory(message)) if message.contains(reason)),
             "expected a service password validation error ({reason}), got {result:?}"
         );
+        // The refusal names the reason, never the service password itself.
+        assert!(
+            !format!("{result:?}").contains("sample"),
+            "the refusal echoed the service password: {result:?}"
+        );
         assert_eq!(backend.connects, 0);
         assert!(
             !format!("{result:?}").contains("sample"),
@@ -2550,25 +2555,6 @@ fn fold(dn: &str) -> String {
     let mut out = String::from("ldap:");
     crate::fold_dn_into(&mut out, dn);
     out
-}
-
-/// base64url with no padding (RFC 4648 §10 test vectors, in the URL-safe alphabet).
-#[test]
-fn base64url_is_rfc_4648_without_padding() {
-    for (text, encoded) in [
-        (&b""[..], ""),
-        (b"f", "Zg"),
-        (b"fo", "Zm8"),
-        (b"foo", "Zm9v"),
-        (b"foob", "Zm9vYg"),
-        (b"fooba", "Zm9vYmE"),
-        (b"foobar", "Zm9vYmFy"),
-        (&[0xfb, 0xff, 0xbf][..], "-_-_"),
-    ] {
-        let mut out = String::new();
-        crate::base64url_into(&mut out, text);
-        assert_eq!(out, encoded, "{text:?}");
-    }
 }
 
 /// The subject namespace is the URL's host and the `base_dn`, folded: a casing of either, surrounding

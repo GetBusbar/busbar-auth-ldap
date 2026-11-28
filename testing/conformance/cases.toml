@@ -89,3 +89,23 @@ expect = { refused = "R_CONFIG" }
 name = "a null bag is refused"
 bag = 'null'
 expect = { refused = "R_CONFIG" }
+
+# ---- open: the settings the plugin accepts and refuses ----
+
+[[open]]
+name = "a direct-bind instance opens"
+settings = '{"url":"ldaps://directory.example:636","bind_dn_template":"uid={username},ou=people,dc=example","base_dn":"dc=example"}'
+expect = "ok"
+
+[[open]]
+name = "an unknown setting is refused"
+settings = '{"url":"ldaps://directory.example:636","bind_dn_template":"uid={username},dc=example","base_dn":"dc=example","grp_attr":"memberOf"}'
+expect = "config"
+code = "R_CONFIG"
+text = "unknown field"
+
+[[open]]
+name = "a malformed bag is refused"
+settings = "{ not json"
+expect = "config"
+code = "R_CONFIG"

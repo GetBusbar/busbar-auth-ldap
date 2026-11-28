@@ -24,7 +24,11 @@ roles.
 
 It is a `cdylib` exporting the one `busbar_plugin` symbol of a busbar 1.6.0 plugin (`export!`, over the
 auth kind's `Auth` trait and the `Open` trait of
+<<<<<<< ours
 [`busbar-plugin-sdk`](https://github.com/GetBusbar/busbar/src/branch/main/crates/busbar-plugin-sdk)),
+=======
+[`busbar-plugin-sdk`](https://github.com/GetBusbar/busbar/tree/main/crates/busbar-plugin-sdk)),
+>>>>>>> theirs
 loaded in-process by busbar, or linked into a busbar build as a compiled-in row through the same
 header. It declares `login` alone, with the credential form (`FB_LOGIN_CREDENTIAL`), and states its
 one endpoint through `check` (TRANSPORT-SECURITY-POLICY).
@@ -348,7 +352,10 @@ the version CI uses. busbar is a pinned git dependency (see
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo build --release --locked -p busbar-auth-ldap-plugin --lib --features dropped-in
-BUSBAR_PLUGIN_CDYLIB="$PWD/target/release/libbusbar_auth_ldap_plugin.so" cargo test --release --workspace --locked
+cargo test --release --workspace --locked
+# conformance (data: testing/conformance/cases.toml), against the built image:
+busbar-plugin-conformance --image target/release/libbusbar_auth_ldap_plugin.so --kind auth \
+  --cases testing/conformance/cases.toml --out target/conformance/kind
 ```
 
 ### Dependencies
@@ -357,9 +364,17 @@ BUSBAR_PLUGIN_CDYLIB="$PWD/target/release/libbusbar_auth_ldap_plugin.so" cargo t
 depends on it as a normal workspace path dependency (`../auth-ldap`).
 
 Both crates use `busbar-plugin-sdk` for the plugin interface and export
+<<<<<<< ours
 macros. Conformance runs in CI from `testing/conformance/cases.toml`.
 The workspace pins both git dependencies to the busbar commit in
 `.busbar-ref`. Cargo fetches them directly from the busbar repository.
+=======
+macros; the logic crate also takes its `codec` feature. It is the only busbar
+dependency and there is no busbar dev-dependency: kind conformance is data
+(`testing/conformance/cases.toml`) run by `busbar-plugin-conformance` against the
+built image. The workspace pins the SDK git dependency to the busbar commit in
+`.busbar-ref`.
+>>>>>>> theirs
 The OpenLDAP login flows through a booted core (form flow, LDAPS with a private CA) are
 tested in core's QA suite (`dist/default/tests/auth_ldap_login_flow.rs`,
 GetBusbar/busbar#217), not here.
