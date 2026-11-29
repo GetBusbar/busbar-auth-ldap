@@ -11,6 +11,11 @@ description = "The AD/LDAP auth plugin for busbar: BIND a username/password agai
 [lints]
 workspace = true
 
+[features]
+# Test-only (`[workspace.metadata.busbar] test-only-features`): the SDK host side the plugin crate's wire golden
+# recorder drives this image over. Never in a release build.
+golden = ["busbar-plugin-sdk/host"]
+
 [dependencies]
 # The ONE busbar crate a plugin names (IF §1, rule 1a): the MIN-3 plugin interface, at its default features.
 busbar-plugin-sdk = { workspace = true, features = ["codec"] }
