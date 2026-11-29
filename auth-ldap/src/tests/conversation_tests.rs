@@ -12,11 +12,44 @@ use std::collections::VecDeque;
 use futures::executor::block_on;
 
 use super::{
-    any_attribute, Bound, Endpoint, Op, Over, Security, Stream, MAX_MESSAGES, OP_BYTES_CAP,
+    any_attribute, read_url, Bound, Op, Over, Security, Stream, MAX_MESSAGES, OP_BYTES_CAP,
 };
 use crate::notes::Notes;
 use crate::{ber, codec, Io, LdapBackend, LdapConfig, LdapModule, Login, SearchScope};
 use busbar_plugin_sdk::secure::SecureVec;
+
+/// Where the directory is, as owned text: the stream's target and how it is secured (the form the
+/// tests read a URL in).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Endpoint {
+    /// `host:port` (`[v6]:port` for an IPv6 literal).
+    pub target: String,
+    /// The host alone.
+    pub host: String,
+    /// How the stream is secured.
+    pub security: Security,
+}
+
+impl Endpoint {
+    /// Read a URL as `read_url` does.
+    ///
+    /// # Errors
+    /// As `read_url`.
+    pub fn parse(url: &str, start_tls: bool) -> Result<Self, String> {
+        let url = read_url(url, start_tls).map_err(str::to_string)?;
+        // `host:port`, `[v6]:port` for an IPv6 literal.
+        let target = if url.host.contains(':') {
+            format!("[{}]:{}", url.host, url.port)
+        } else {
+            format!("{}:{}", url.host, url.port)
+        };
+        Ok(Self {
+            target,
+            host: url.host.to_string(),
+            security: url.security,
+        })
+    }
+}
 
 /// THE DIRECTORY, as a stream: `replies` are handed out in order (one per read, `chunk` bytes at a time when
 /// set); once they run out the far end has closed.

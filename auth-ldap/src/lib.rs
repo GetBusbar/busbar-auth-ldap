@@ -161,7 +161,7 @@ pub(crate) mod counts {
 
 pub use ldap::Ldap;
 
-busbar_plugin_sdk::plugin!(Auth, Ldap, former_names: "ldap,busbar-auth-ldap-plugin");
+busbar_plugin_sdk::typed_plugin!(Auth, Ldap, former_names: "ldap,busbar-auth-ldap-plugin");
 
 #[cfg(test)]
 #[path = "tests/lib_tests.rs"]
@@ -781,7 +781,7 @@ pub(crate) enum Login {
     Outage(String),
     /// A host step refused or failed (denied by core's transport policy, unavailable, timed out): the step's
     /// error, which the entry point maps to the matching refusal or failure.
-    Need(busbar_plugin_sdk::need::need::NeedErr),
+    Need(busbar_plugin_sdk::typed::NeedErr),
 }
 
 /// A verified identity: the subject core records and the roles (group names) mapped from the user's group DNs.
@@ -969,7 +969,7 @@ pub(crate) enum BindError {
     /// or the step's error, kept whole so the entry point maps it (IF §6.3).
     Need {
         operation: &'static str,
-        error: busbar_plugin_sdk::need::need::NeedErr,
+        error: busbar_plugin_sdk::typed::NeedErr,
     },
 }
 
@@ -979,7 +979,7 @@ pub(crate) enum Io {
     /// An operational failure, with its text.
     Failed(String),
     /// A host step was refused or failed.
-    Need(busbar_plugin_sdk::need::need::NeedErr),
+    Need(busbar_plugin_sdk::typed::NeedErr),
     /// A search the directory answered with a non-zero SearchResultDone: its result code alone. The
     /// directory's matched DN and diagnostic text are far-end strings that could echo the search filter
     /// (which contains the username), so they are never kept, as the bind path drops them.

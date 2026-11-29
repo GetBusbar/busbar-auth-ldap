@@ -17,7 +17,7 @@
 //!   and writes the reference (IF §12.10 item 3); the plugin never writes a file and never invents a reference.
 //! - `user_search_filter` written as a bare item (no outer parentheses) gains them: the runtime requires RFC 4515.
 
-use busbar_plugin_sdk::records::{core_cfg, settled, Full, Out};
+use busbar_plugin_sdk::typed::{CoreSection, Full, Settled};
 
 use crate::{
     check_settings, escape_filter_value, filter_parses, json_words, parse_settings,
@@ -160,23 +160,21 @@ pub(crate) struct Settled {
 
 impl Settled {
     /// The records `Open::settled` writes after INSTANCE (IF §7.2): CONFIG, then CORE_CFG(LIMITS), then CORE_CFG(LIFT).
-    pub(crate) fn write(&self, w: &mut Out<'_>) -> Result<(), Full> {
+    pub(crate) fn write(&self, w: &mut Settled<'_, '_>) -> Result<(), Full> {
         let Some(bag) = &self.bag else {
             return Ok(());
         };
-        settled::config(w, bag.as_slice())?;
+        w.config(bag.as_slice())?;
         if let Some(ms) = self.timeout_ms {
-            settled::core_cfg(
-                w,
-                core_cfg::LIMITS,
+            w.core(
+                CoreSection::Limits,
                 "",
                 format!("{{\"timeout_ms\":{ms}}}").as_bytes(),
             )?;
         }
         if self.lift {
-            settled::core_cfg(
-                w,
-                core_cfg::LIFT,
+            w.core(
+                CoreSection::Lift,
                 "",
                 format!("\"{PASSWORD_SLOT}\"").as_bytes(),
             )?;
