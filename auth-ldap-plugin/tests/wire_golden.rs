@@ -152,7 +152,7 @@ impl Directory {
     }
 }
 
-fn login(user: Option<&[u8]>, password: Option<&[u8]>) -> AuthCall<'static> {
+fn login(user: Option<&[u8]>, password: Option<&[u8]>) -> AuthCall {
     let mut r = Reply::new();
     if let Some(user) = user {
         r.put(atag::L_USERNAME, user).expect("a record");
@@ -163,7 +163,7 @@ fn login(user: Option<&[u8]>, password: Option<&[u8]>) -> AuthCall<'static> {
     AuthCall::Login(aw::LOGIN_CREDENTIAL, r.as_bytes().to_vec())
 }
 
-fn run(settings: &[u8], calls: &[AuthCall<'_>], mut dir: Directory) -> String {
+fn run(settings: &[u8], calls: &[AuthCall], mut dir: Directory) -> String {
     golden::auth(&busbar_auth_ldap::PLUGIN, settings, calls, move |need| {
         dir.answer(need)
     })
