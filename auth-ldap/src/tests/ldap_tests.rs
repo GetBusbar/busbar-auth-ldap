@@ -124,14 +124,13 @@ fn an_unreadable_field_is_marked() {
 
 #[test]
 fn the_host_can_distinguish_bad_credentials_from_a_directory_outage() {
-    let refused = failed_login(Login::BadCredential).err().expect("refusal");
+    let refused = failed_login(Login::BadCredential).expect_err("refusal");
     assert_eq!(refused.status(), Status::REFUSED);
     assert_eq!(refused.code(), BAD_CREDENTIAL);
 
     let outage_text = "the directory closed the connection";
-    let unavailable = failed_login(Login::Outage(outage_text.to_string()))
-        .err()
-        .expect("directory unavailable");
+    let unavailable =
+        failed_login(Login::Outage(outage_text.to_string())).expect_err("directory unavailable");
     assert_eq!(unavailable.status(), Status::FAILED);
     assert_eq!(unavailable.code(), F_UNAVAILABLE);
     assert_eq!(unavailable.text(), outage_text);
