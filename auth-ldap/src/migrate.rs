@@ -126,13 +126,13 @@ pub(crate) fn convert(bag: &[u8]) -> Result<Converted, String> {
 
 impl Converted {
     /// Splits the conversion into the settings the instance runs on, what `Open::settled` answers, and the report.
-    pub(crate) fn into_parts(self) -> Result<(LdapConfig, Settled, Vec<&'static str>), String> {
+    pub(crate) fn into_parts(self) -> Result<(LdapConfig, Settlement, Vec<&'static str>), String> {
         let bag = if self.changed {
             Some(canonical_bytes(&self.cfg)?)
         } else {
             None
         };
-        let settled = Settled {
+        let settled = Settlement {
             bag,
             timeout_ms: self.timeout_ms,
             lift: self.lift,
@@ -152,13 +152,13 @@ pub(crate) fn canonical_bytes(cfg: &LdapConfig) -> Result<SecureVec, String> {
 
 /// What `Open::settled` answers: the canonical CONFIG (held wiped: it may carry a 1.5.5 literal password until
 /// core lifts it) and the core config the older settings held. Nothing when the bag was already canonical.
-pub(crate) struct Settled {
+pub(crate) struct Settlement {
     bag: Option<SecureVec>,
     timeout_ms: Option<u64>,
     lift: bool,
 }
 
-impl Settled {
+impl Settlement {
     /// The records `Open::settled` writes after INSTANCE (IF §7.2): CONFIG, then CORE_CFG(LIMITS), then CORE_CFG(LIFT).
     pub(crate) fn write(&self, w: &mut Settled<'_, '_>) -> Result<(), Full> {
         let Some(bag) = &self.bag else {

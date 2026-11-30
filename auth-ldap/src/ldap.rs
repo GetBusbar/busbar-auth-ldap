@@ -67,7 +67,7 @@ impl Pool {
 pub struct Ldap {
     module: LdapModule,
     /// What `Open::settled` answers when the settings handed in were an older shape.
-    settled: migrate::Settled,
+    settled: migrate::Settlement,
     pool: Mutex<Pool>,
 }
 

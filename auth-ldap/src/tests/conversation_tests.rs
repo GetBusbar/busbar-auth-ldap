@@ -1331,8 +1331,11 @@ fn borrowed_target_parts_match_directory_targets_at_port_boundaries() {
                 port,
                 security: Security::Plain,
             };
-            let mut expected = String::new();
-            url.write_target(&mut expected);
+            let expected = if host.contains(':') {
+                format!("[{host}]:{port}")
+            } else {
+                format!("{host}:{port}")
+            };
             let mut port_bytes = [0; 5];
             let port = url.port_text(&mut port_bytes);
             let parts = url.target_parts(port);
