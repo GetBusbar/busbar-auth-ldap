@@ -5,7 +5,7 @@
 //! injection defense, LDAP filter escaping, the group-DN to role normalization, and the bind logic over a fake
 //! directory (async, driven by `futures::executor::block_on`). The codec and the conversation over a stream have
 //! their own files (`tests/codec_tests.rs`, `tests/conversation_tests.rs`); the plugin through the host's
-//! suites is `auth-ldap-plugin/tests/suite.rs`.
+//! suites is `testing/conformance/cases.toml`.
 
 use crate::escape_filter_value as escape_filter;
 use crate::groups::{first_cn, roles_from_group_dns, validate_username};
@@ -14,7 +14,7 @@ use crate::{
     BindError, DirEntry, Identity, Io, LdapBackend, LdapConfig, LdapModule, Login, RoleFrom,
     SearchScope,
 };
-use busbar_plugin_abi::secure::SecureVec;
+use busbar_plugin_sdk::secure::SecureVec;
 use futures::executor::block_on;
 use std::collections::BTreeMap;
 
@@ -382,7 +382,16 @@ fn search_then_bind_validates_service_password_before_connecting() {
             matches!(&result, Err(BindError::Directory(message)) if message.contains(reason)),
             "expected a service password validation error ({reason}), got {result:?}"
         );
+        // The refusal names the reason, never the service password itself.
+        assert!(
+            !format!("{result:?}").contains("sample"),
+            "the refusal echoed the service password: {result:?}"
+        );
         assert_eq!(backend.connects, 0);
+        assert!(
+            !format!("{result:?}").contains("sample"),
+            "the refusal never echoes the service password"
+        );
     }
 }
 
@@ -2546,25 +2555,6 @@ fn fold(dn: &str) -> String {
     let mut out = String::from("ldap:");
     crate::fold_dn_into(&mut out, dn);
     out
-}
-
-/// base64url with no padding (RFC 4648 §10 test vectors, in the URL-safe alphabet).
-#[test]
-fn base64url_is_rfc_4648_without_padding() {
-    for (text, encoded) in [
-        (&b""[..], ""),
-        (b"f", "Zg"),
-        (b"fo", "Zm8"),
-        (b"foo", "Zm9v"),
-        (b"foob", "Zm9vYg"),
-        (b"fooba", "Zm9vYmE"),
-        (b"foobar", "Zm9vYmFy"),
-        (&[0xfb, 0xff, 0xbf][..], "-_-_"),
-    ] {
-        let mut out = String::new();
-        crate::base64url_into(&mut out, text);
-        assert_eq!(out, encoded, "{text:?}");
-    }
 }
 
 /// The subject namespace is the URL's host and the `base_dn`, folded: a casing of either, surrounding

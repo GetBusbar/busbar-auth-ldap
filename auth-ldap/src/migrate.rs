@@ -17,13 +17,13 @@
 //!   and writes the reference (IF §12.10 item 3); the plugin never writes a file and never invents a reference.
 //! - `user_search_filter` written as a bare item (no outer parentheses) gains them: the runtime requires RFC 4515.
 
-use busbar_plugin_abi::records::{core_cfg, settled, Full, Out};
+use busbar_plugin_sdk::typed::{CoreSection, Full, Settled};
 
 use crate::{
     check_settings, escape_filter_value, filter_parses, json_words, parse_settings,
     validate_service_password, LdapConfig, ServicePassword, SAMPLE_USERNAME,
 };
-use busbar_plugin_abi::secure::SecureVec;
+use busbar_plugin_sdk::secure::SecureVec;
 
 /// The slot of `bind_service_password` in the answered CONFIG (RFC 6901), the D_SECRET_PATH this plugin declares.
 pub(crate) const PASSWORD_SLOT: &str = "/bind_service_password";
@@ -126,13 +126,13 @@ pub(crate) fn convert(bag: &[u8]) -> Result<Converted, String> {
 
 impl Converted {
     /// Splits the conversion into the settings the instance runs on, what `Open::settled` answers, and the report.
-    pub(crate) fn into_parts(self) -> Result<(LdapConfig, Settled, Vec<&'static str>), String> {
+    pub(crate) fn into_parts(self) -> Result<(LdapConfig, Settlement, Vec<&'static str>), String> {
         let bag = if self.changed {
             Some(canonical_bytes(&self.cfg)?)
         } else {
             None
         };
-        let settled = Settled {
+        let settled = Settlement {
             bag,
             timeout_ms: self.timeout_ms,
             lift: self.lift,
@@ -152,31 +152,29 @@ pub(crate) fn canonical_bytes(cfg: &LdapConfig) -> Result<SecureVec, String> {
 
 /// What `Open::settled` answers: the canonical CONFIG (held wiped: it may carry a 1.5.5 literal password until
 /// core lifts it) and the core config the older settings held. Nothing when the bag was already canonical.
-pub(crate) struct Settled {
+pub(crate) struct Settlement {
     bag: Option<SecureVec>,
     timeout_ms: Option<u64>,
     lift: bool,
 }
 
-impl Settled {
+impl Settlement {
     /// The records `Open::settled` writes after INSTANCE (IF §7.2): CONFIG, then CORE_CFG(LIMITS), then CORE_CFG(LIFT).
-    pub(crate) fn write(&self, w: &mut Out<'_>) -> Result<(), Full> {
+    pub(crate) fn write(&self, w: &mut Settled<'_, '_>) -> Result<(), Full> {
         let Some(bag) = &self.bag else {
             return Ok(());
         };
-        settled::config(w, bag.as_slice())?;
+        w.config(bag.as_slice())?;
         if let Some(ms) = self.timeout_ms {
-            settled::core_cfg(
-                w,
-                core_cfg::LIMITS,
+            w.core(
+                CoreSection::Limits,
                 "",
                 format!("{{\"timeout_ms\":{ms}}}").as_bytes(),
             )?;
         }
         if self.lift {
-            settled::core_cfg(
-                w,
-                core_cfg::LIFT,
+            w.core(
+                CoreSection::Lift,
                 "",
                 format!("\"{PASSWORD_SLOT}\"").as_bytes(),
             )?;

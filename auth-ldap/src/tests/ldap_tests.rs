@@ -3,15 +3,15 @@
 
 //! The plugin type's own pieces: the pooled-connection identity map (IF §6.1, rules (a)-(e), C-POOL-STATE's
 //! auth-ldap arm at unit level), reading the submitted credential off the login input, and the TLS mode each URL
-//! scheme states. The whole plugin through the host is `auth-ldap-plugin/tests/suite.rs`.
+//! scheme states. The whole plugin through the host is `testing/conformance/cases.toml`.
 
-use busbar_plugin_abi::auth::{tag as auth_tag, BAD_CREDENTIAL};
-use busbar_plugin_abi::fail::failed::F_UNAVAILABLE;
-use busbar_plugin_abi::need::need_flag;
-use busbar_plugin_abi::records::{tag, Reply, Writer};
-use busbar_plugin_abi::types::Status;
+use busbar_plugin_sdk::auth::BAD_CREDENTIAL;
+use busbar_plugin_sdk::fail::failed::F_UNAVAILABLE;
+use busbar_plugin_sdk::need::need_flag;
+use busbar_plugin_sdk::typed::auth::LoginRecord;
+use busbar_plugin_sdk::types::Status;
 
-use super::{login_reply, read_submitted, tls_flag, Ldap, Pool, POOL_ENTRIES};
+use super::{failed_login, submitted, tls_flag, Ldap, Pool, POOL_ENTRIES};
 use crate::conversation::Security;
 use crate::{migrate, LdapModule, Login, ServicePassword};
 
@@ -37,7 +37,7 @@ fn the_service_secret_resolver_borrows_a_legacy_literal() {
     let Some(ServicePassword::Literal(stored)) = &ldap.module.config().bind_service_password else {
         panic!("a legacy instance holds the literal");
     };
-    let Ok(resolved) = futures::executor::block_on(ldap.service_secret()) else {
+    let Ok(resolved) = ldap.service_source() else {
         panic!("a stored password resolves locally");
     };
     assert!(!stored.is_empty());
@@ -80,14 +80,19 @@ fn putting_an_id_back_twice_holds_it_once_and_evicts_nothing() {
     assert!(!pool.take(7));
 }
 
-/// The login input is a record list; only `L_USERNAME` and `L_PASSWORD` are read.
+/// The login input's records; only the username and the password are read, the last of each wins.
 #[test]
 fn the_submitted_credential_is_read_off_the_records() {
-    let mut input = Reply::new();
-    input.put_text(auth_tag::L_USERNAME, "alice").unwrap();
-    input.put_text(auth_tag::L_PASSWORD, "pw").unwrap();
-    input.put_text(auth_tag::L_RETURN_TO, "/after").unwrap();
-    let got = read_submitted(input.as_bytes());
+    let got = submitted(
+        [
+            LoginRecord::Username(b"alice"),
+            LoginRecord::Password(b"old"),
+            LoginRecord::Password(b"pw"),
+            LoginRecord::ReturnTo(b"/after"),
+            LoginRecord::Other,
+        ]
+        .into_iter(),
+    );
     assert_eq!(got.username.as_deref(), Some("alice"));
     assert_eq!(
         got.password.as_ref().map(|p| p.as_slice()),
@@ -95,36 +100,37 @@ fn the_submitted_credential_is_read_off_the_records() {
     );
     assert!(got.unreadable.is_none());
 
-    let none = read_submitted(&[]);
+    let none = submitted(std::iter::empty());
     assert!(none.username.is_none() && none.password.is_none() && none.unreadable.is_none());
 }
 
 #[test]
 fn an_unreadable_field_is_marked() {
-    let mut control = Reply::new();
-    control.put_text(auth_tag::L_USERNAME, "alice").unwrap();
-    control.put_text(auth_tag::L_PASSWORD, "p\u{7}w").unwrap();
-    assert!(read_submitted(control.as_bytes()).unreadable.is_some());
-
-    let mut not_text = Reply::new();
-    not_text.put(auth_tag::L_USERNAME, &[0xff, 0xfe]).unwrap();
-    assert!(read_submitted(not_text.as_bytes()).unreadable.is_some());
-
-    let mut other = Reply::new();
-    other.put_text(tag::TEXT, "ignored").unwrap();
-    assert!(read_submitted(other.as_bytes()).unreadable.is_none());
+    for records in [
+        vec![
+            LoginRecord::Username(b"alice"),
+            LoginRecord::Password(b"p\x07w"),
+        ],
+        vec![LoginRecord::Username(&[0xff, 0xfe])],
+        vec![LoginRecord::Password(&[0xff, 0xfe])],
+        vec![LoginRecord::Malformed],
+    ] {
+        assert!(submitted(records.into_iter()).unreadable.is_some());
+    }
+    assert!(submitted([LoginRecord::Other].into_iter())
+        .unreadable
+        .is_none());
 }
 
 #[test]
 fn the_host_can_distinguish_bad_credentials_from_a_directory_outage() {
-    let refused = login_reply(Login::BadCredential).err().expect("refusal");
+    let refused = failed_login(Login::BadCredential).expect_err("refusal");
     assert_eq!(refused.status(), Status::REFUSED);
     assert_eq!(refused.code(), BAD_CREDENTIAL);
 
     let outage_text = "the directory closed the connection";
-    let unavailable = login_reply(Login::Outage(outage_text.to_string()))
-        .err()
-        .expect("directory unavailable");
+    let unavailable =
+        failed_login(Login::Outage(outage_text.to_string())).expect_err("directory unavailable");
     assert_eq!(unavailable.status(), Status::FAILED);
     assert_eq!(unavailable.code(), F_UNAVAILABLE);
     assert_eq!(unavailable.text(), outage_text);

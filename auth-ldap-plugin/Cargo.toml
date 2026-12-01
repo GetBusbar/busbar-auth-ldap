@@ -23,8 +23,9 @@ crate-type = ["cdylib", "rlib"]
 dropped-in = []
 
 [dependencies]
-busbar-plugin-abi = { workspace = true }
+busbar-plugin-sdk = { workspace = true }
 busbar-auth-ldap = { path = "../auth-ldap" }
 
 [dev-dependencies]
-busbar-plugin-test = { workspace = true }
+# The wire golden recorder (tests/golden) drives this image through its real entries over the SDK host side.
+busbar-auth-ldap = { path = "../auth-ldap", features = ["golden"] }

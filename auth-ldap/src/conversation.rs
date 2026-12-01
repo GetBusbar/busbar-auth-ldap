@@ -16,15 +16,13 @@
 //! connection the plugin holds the entry for, left bound as the service account, skips the service
 //! bind; a connection left bound as a user is never handed back (it is closed non-reusable).
 
-#[cfg(test)]
-use std::fmt::Write as _;
 use std::future::Future;
 
 use crate::ber;
 use crate::codec::{self, Message, Reply};
 use crate::notes::Notes;
 use crate::{DirEntry, Found, Io, LdapBackend, SearchScope};
-use busbar_plugin_abi::secure::SecureVec;
+use busbar_plugin_sdk::secure::SecureVec;
 
 /// THE BYTE STREAM a conversation runs over: one host connection (or, in the tests, a script).
 pub(crate) trait Stream: Send {
@@ -86,19 +84,6 @@ impl Url<'_> {
         } else {
             ["", self.host, ":", port]
         }
-    }
-
-    /// Write the stream's target into `out` (cleared first): `host:port`, `[v6]:port` for an IPv6
-    /// literal.
-    #[cfg(test)]
-    pub(crate) fn write_target(&self, out: &mut String) {
-        out.clear();
-        // Writing into a String cannot fail.
-        let _ = if self.host.contains(':') {
-            write!(out, "[{}]:{}", self.host, self.port)
-        } else {
-            write!(out, "{}:{}", self.host, self.port)
-        };
     }
 }
 
@@ -166,37 +151,6 @@ pub(crate) fn read_url(url: &str, start_tls: bool) -> Result<Url<'_>, &'static s
         port,
         security,
     })
-}
-
-/// Where the directory is, as owned text: the stream's target and how it is secured (the form the
-/// tests read a URL in).
-#[cfg(test)]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Endpoint {
-    /// `host:port` (`[v6]:port` for an IPv6 literal).
-    pub target: String,
-    /// The host alone.
-    pub host: String,
-    /// How the stream is secured.
-    pub security: Security,
-}
-
-#[cfg(test)]
-impl Endpoint {
-    /// Read a URL as [`read_url`] does.
-    ///
-    /// # Errors
-    /// As [`read_url`].
-    pub fn parse(url: &str, start_tls: bool) -> Result<Self, String> {
-        let url = read_url(url, start_tls).map_err(str::to_string)?;
-        let mut target = String::new();
-        url.write_target(&mut target);
-        Ok(Self {
-            target,
-            host: url.host.to_string(),
-            security: url.security,
-        })
-    }
 }
 
 pub(crate) use crate::error_text;

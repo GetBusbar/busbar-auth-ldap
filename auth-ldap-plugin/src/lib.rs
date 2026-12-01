@@ -14,5 +14,5 @@ pub use busbar_auth_ldap::PLUGIN;
 /// The exported symbol, behind `dropped-in` (the cdylib build only).
 #[cfg(feature = "dropped-in")]
 mod exported {
-    busbar_plugin_abi::export!(busbar_auth_ldap::PLUGIN);
+    busbar_plugin_sdk::export!(busbar_auth_ldap::PLUGIN);
 }

@@ -137,7 +137,7 @@ pub(crate) mod groups;
 pub(crate) mod ldap;
 pub(crate) mod migrate;
 pub(crate) mod notes;
-use busbar_plugin_abi::secure::SecureVec;
+use busbar_plugin_sdk::secure::SecureVec;
 
 /// Test-only counter for the per-login work WASTE-AUTH-SECRETS W6 bounds: filter renders, on this
 /// thread.
@@ -161,7 +161,7 @@ pub(crate) mod counts {
 
 pub use ldap::Ldap;
 
-busbar_plugin_abi::plugin!(Auth, Ldap, former_names: "ldap,busbar-auth-ldap-plugin");
+busbar_plugin_sdk::typed_plugin!(Auth, Ldap, former_names: "ldap,busbar-auth-ldap-plugin");
 
 #[cfg(test)]
 #[path = "tests/lib_tests.rs"]
@@ -781,7 +781,7 @@ pub(crate) enum Login {
     Outage(String),
     /// A host step refused or failed (denied by core's transport policy, unavailable, timed out): the step's
     /// error, which the entry point maps to the matching refusal or failure.
-    Need(busbar_plugin_abi::need::need::NeedErr),
+    Need(busbar_plugin_sdk::typed::NeedErr),
 }
 
 /// A verified identity: the subject core records and the roles (group names) mapped from the user's group DNs.
@@ -969,7 +969,7 @@ pub(crate) enum BindError {
     /// or the step's error, kept whole so the entry point maps it (IF §6.3).
     Need {
         operation: &'static str,
-        error: busbar_plugin_abi::need::need::NeedErr,
+        error: busbar_plugin_sdk::typed::NeedErr,
     },
 }
 
@@ -979,7 +979,7 @@ pub(crate) enum Io {
     /// An operational failure, with its text.
     Failed(String),
     /// A host step was refused or failed.
-    Need(busbar_plugin_abi::need::need::NeedErr),
+    Need(busbar_plugin_sdk::typed::NeedErr),
     /// A search the directory answered with a non-zero SearchResultDone: its result code alone. The
     /// directory's matched DN and diagnostic text are far-end strings that could echo the search filter
     /// (which contains the username), so they are never kept, as the bind path drops them.
@@ -1174,23 +1174,6 @@ fn fold_dn_into(out: &mut String, dn: &str) {
     }
 }
 
-/// The base64url alphabet (RFC 4648 §5).
-const BASE64URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-
-/// `bytes` as base64url with no padding (RFC 4648 §5), appended to `out`: the encoding the GitHub and OIDC
-/// plugins name their identity namespaces in.
-pub(crate) fn base64url_into(out: &mut String, bytes: &[u8]) {
-    for chunk in bytes.chunks(3) {
-        let at = |i: usize| u32::from(chunk.get(i).copied().unwrap_or(0));
-        let n = (at(0) << 16) | (at(1) << 8) | at(2);
-        // 1, 2 or 3 bytes are 2, 3 or 4 sextets.
-        for i in 0..=chunk.len() {
-            let sextet = (n >> (18 - 6 * i)) & 0x3f;
-            out.push(char::from(BASE64URL[sextet as usize]));
-        }
-    }
-}
-
 /// The prefix of every subject an instance answers: `ldap-v2:` + base64url (no padding) of the directory's
 /// identity + `:`. The directory's identity is the URL's host (lowercased) and the `base_dn` (normalised as
 /// [`fold_dn_into`] does), `<host>/<base_dn>`: the port and the transport (`ldaps://`, `start_tls`) are not part
@@ -1204,7 +1187,7 @@ fn subject_prefix(host: &str, base_dn: &str) -> String {
     fold_dn_into(&mut directory, base_dn);
     let mut prefix = String::with_capacity(PREFIX.len() + directory.len().div_ceil(3) * 4 + 1);
     prefix.push_str(PREFIX);
-    base64url_into(&mut prefix, directory.as_bytes());
+    busbar_plugin_sdk::codec::push_base64url(&mut prefix, directory.as_bytes());
     prefix.push(':');
     prefix
 }

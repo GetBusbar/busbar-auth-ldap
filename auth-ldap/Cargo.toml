@@ -11,9 +11,14 @@ description = "The AD/LDAP auth plugin for busbar: BIND a username/password agai
 [lints]
 workspace = true
 
+[features]
+# Test-only (`[workspace.metadata.busbar] test-only-features`): the SDK host side the plugin crate's wire golden
+# recorder drives this image over. Never in a release build.
+golden = ["busbar-plugin-sdk/host"]
+
 [dependencies]
 # The ONE busbar crate a plugin names (IF §1, rule 1a): the MIN-3 plugin interface, at its default features.
-busbar-plugin-abi = { workspace = true }
+busbar-plugin-sdk = { workspace = true, features = ["codec"] }
 serde = { workspace = true }
 # `arbitrary_precision`: the build core links this crate into has it on (busbar-contract), so a number behind serde
 # buffering arrives as the raw-number map `ServicePassword` reads by `sonic_rs::is_number_token`; on here too, so
@@ -21,8 +26,6 @@ serde = { workspace = true }
 sonic-rs = { workspace = true, features = ["arbitrary_precision"] }
 
 [dev-dependencies]
-# The ONE busbar dev-dependency (rule 1b): the plugin conformance harness.
-busbar-plugin-test = { workspace = true }
 # Dev-only: the tests drive the async logic with `block_on` and hold the embedded schema to the reader.
 futures = { workspace = true }
 jsonschema = { workspace = true }

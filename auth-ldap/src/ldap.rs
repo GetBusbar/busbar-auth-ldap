@@ -14,21 +14,23 @@ use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::sync::{Mutex, PoisonError};
 
-use busbar_plugin_abi::auth::{self, tag as auth_tag};
-use busbar_plugin_abi::fail::{failed, refused, Fail};
-use busbar_plugin_abi::host::{level, Host, HostExt};
-use busbar_plugin_abi::need::need::{self, Conn, NeedErr, Tls};
-use busbar_plugin_abi::need::{egress, need_flag, ChainBytes, SecretHandle, TrustHandle};
-use busbar_plugin_abi::plugin::{Describe, Endpoints, Open};
-use busbar_plugin_abi::records::{endpoint_purpose, tag, Full, Out, Records, Reply, Writer};
-use busbar_plugin_abi::Auth;
+use busbar_plugin_sdk::host::{level, HostExt};
+use busbar_plugin_sdk::need::need_flag;
+use busbar_plugin_sdk::typed::auth::{
+    Answer, Auth, Deny, Facts, Input, Later, Login as LoginOut, LoginIn, LoginRecord, Methods, Step,
+};
+use busbar_plugin_sdk::typed::conn::{self, Conn, Tls};
+use busbar_plugin_sdk::typed::{
+    egress, endpoint_purpose, failed, refused, Ctx, Describe, Endpoints, Fail, Full, Plugin,
+    SecretHandle, Settled, TrustHandle,
+};
 
 use crate::conversation::{Bound, Over, Security, Stream};
 use crate::notes::Notes;
 use crate::{
-    migrate, validate_service_password, Io, LdapModule, Login, LoginPlan, ServicePassword,
+    migrate, validate_service_password, Identity, Io, LdapModule, Login, LoginPlan, ServicePassword,
 };
-use busbar_plugin_abi::secure::SecureVec;
+use busbar_plugin_sdk::secure::SecureVec;
 
 /// The settings schema `describe` hands core (IF §7.2: it covers every shape `check` accepts, the 1.5.5 ones
 /// included).
@@ -65,7 +67,7 @@ impl Pool {
 pub struct Ldap {
     module: LdapModule,
     /// What `Open::settled` answers when the settings handed in were an older shape.
-    settled: migrate::Settled,
+    settled: migrate::Settlement,
     pool: Mutex<Pool>,
 }
 
@@ -75,6 +77,7 @@ fn config_refusal(text: String) -> Fail {
 }
 
 /// The credential a login submitted.
+#[derive(Default)]
 struct Submitted {
     username: Option<String>,
     password: Option<SecureVec>,
@@ -82,30 +85,26 @@ struct Submitted {
     unreadable: Option<&'static str>,
 }
 
-/// Reads the login input's `L_USERNAME` and `L_PASSWORD`; every other record is ignored.
-fn read_submitted(bytes: &[u8]) -> Submitted {
-    let mut submitted = Submitted {
-        username: None,
-        password: None,
-        unreadable: None,
-    };
-    for rec in Records::new(bytes) {
-        let Ok(rec) = rec else {
-            submitted.unreadable = Some("the login input is not a record list");
-            break;
-        };
-        match rec.tag {
-            auth_tag::L_USERNAME => match rec.text() {
+/// The credential a login submitted, from the records it came in (a repeated field: the last wins).
+fn submitted<'a>(records: impl Iterator<Item = LoginRecord<'a>>) -> Submitted {
+    let mut submitted = Submitted::default();
+    for rec in records {
+        match rec {
+            LoginRecord::Username(bytes) => match std::str::from_utf8(bytes) {
                 Ok(text) => submitted.username = Some(crate::owned(text)),
                 Err(_) => submitted.unreadable = Some("the username field is not UTF-8"),
             },
-            auth_tag::L_PASSWORD => match rec.text() {
+            LoginRecord::Password(bytes) => match std::str::from_utf8(bytes) {
                 Ok(text) if text.chars().any(char::is_control) => {
                     submitted.unreadable = Some("the password field contains a control character");
                 }
-                Ok(text) => submitted.password = Some(SecureVec::from(text.as_bytes())),
+                Ok(_) => submitted.password = Some(SecureVec::from(bytes)),
                 Err(_) => submitted.unreadable = Some("the password field is not UTF-8"),
             },
+            LoginRecord::Malformed => {
+                submitted.unreadable = Some("the login input is not a record list");
+                break;
+            }
             _ => {}
         }
     }
@@ -114,6 +113,7 @@ fn read_submitted(bytes: &[u8]) -> Submitted {
 
 /// One host connection as the conversation's byte stream.
 struct HostStream<'a> {
+    cx: Ctx<'static>,
     conn: Conn,
     /// The directory's host name: the SNI of the StartTLS step (exactly the OPEN's, IF §6.1).
     sni: &'a str,
@@ -121,11 +121,12 @@ struct HostStream<'a> {
 
 impl Stream for HostStream<'_> {
     async fn write(&mut self, bytes: &[u8]) -> Result<(), Io> {
-        need::write(&self.conn, bytes).await.map_err(Io::Need)
+        self.cx.write(&self.conn, bytes).await.map_err(Io::Need)
     }
 
     async fn read(&mut self, buf: &mut SecureVec, max: u32) -> Result<bool, Io> {
-        need::read_into(&self.conn, max, buf)
+        self.cx
+            .read_into(&self.conn, max, buf)
             .await
             .map_err(Io::Need)
     }
@@ -136,7 +137,7 @@ impl Stream for HostStream<'_> {
             alpn: &[],
             trust: TrustHandle::NONE,
         };
-        need::starttls(&self.conn, tls).await.map_err(Io::Need)
+        self.cx.starttls(&self.conn, tls).await.map_err(Io::Need)
     }
 }
 
@@ -153,13 +154,13 @@ const fn tls_flag(security: Security) -> u32 {
 
 impl Ldap {
     /// The service account's password, resolved for one search-then-bind login.
-    async fn service_secret(&self) -> Result<Cow<'_, SecureVec>, NeedErr> {
+    /// The service password when no host step reads it (none, or a 1.5.5 literal borrowed as it is stored), else
+    /// the number of the secret handle that holds it.
+    fn service_source(&self) -> Result<Cow<'_, SecureVec>, u32> {
         match &self.module.config().bind_service_password {
             None => Ok(Cow::Owned(SecureVec::new())),
             Some(ServicePassword::Literal(text)) => Ok(Cow::Borrowed(text)),
-            Some(ServicePassword::Handle(slot)) => {
-                need::secret(SecretHandle(slot.n)).await.map(Cow::Owned)
-            }
+            Some(ServicePassword::Handle(slot)) => Err(slot.n),
         }
     }
 
@@ -168,8 +169,14 @@ impl Ldap {
     }
 
     /// One credential submission: what the plugin refuses on its own, then OPEN, the conversation, CLOSE.
-    async fn credential(&self, h: &'static Host, input: ChainBytes) -> Result<Reply, Fail> {
-        let submitted = input.with(read_submitted);
+    async fn credential<'w>(
+        &self,
+        cx: Ctx<'static>,
+        input: Input<LoginIn<'_>>,
+        out: LoginOut<'w, Later>,
+    ) -> Result<Answer<'w>, Fail> {
+        let h = cx.services();
+        let submitted = input.read(|i| submitted(i.records()));
         let mut notes = Notes::default();
         // A submission the plugin refuses itself costs no secret step and no directory connection.
         let plan = if let Some(why) = submitted.unreadable {
@@ -184,11 +191,15 @@ impl Ldap {
         };
         let Some((plan, password)) = plan else {
             notes.flush(h);
-            return Err(Fail::refused(auth::BAD_CREDENTIAL));
+            return Err(Deny::BadCredential.into());
         };
         let service = match &plan {
             LoginPlan::Search(_) => {
-                let service = self.service_secret().await.map_err(|error| {
+                let service = match self.service_source() {
+                    Ok(stored) => Ok(stored),
+                    Err(handle) => cx.need(SecretHandle(handle)).await.map(Cow::Owned),
+                }
+                .map_err(|error| {
                     notes.warn(
                         "host-step-failed",
                         format_args!("service secret: {error:?}"),
@@ -225,7 +236,13 @@ impl Ldap {
         let mut port_bytes = [0; 5];
         let port = url.port_text(&mut port_bytes);
         let target = url.target_parts(port);
-        let opened = need::open_parts(&target, tls, egress::OPERATOR_INFRASTRUCTURE).await;
+        let opened = cx
+            .need(conn::OpenParts {
+                dest: &target,
+                tls,
+                egress: egress::OPERATOR_INFRASTRUCTURE,
+            })
+            .await;
 
         let opened = match opened {
             Ok(opened) => opened,
@@ -247,6 +264,7 @@ impl Ldap {
             Bound::Unknown
         };
         let stream = HostStream {
+            cx,
             conn: opened.conn,
             sni,
         };
@@ -264,7 +282,7 @@ impl Ldap {
             self.pool().put(opened.pooled);
         }
         notes.absorb(over.take_notes());
-        if let Err(e) = need::close(over.into_stream().conn, reusable).await {
+        if let Err(e) = cx.close(over.into_stream().conn, reusable).await {
             notes.debug(
                 "close-failed",
                 format_args!("closing the directory connection: {e:?}"),
@@ -272,33 +290,34 @@ impl Ldap {
         }
         notes.flush(h);
 
-        login_reply(login)
+        let identity = failed_login(login)?;
+        let mut id = out.allow(&identity.subject)?;
+        for role in &identity.roles {
+            id.group(role)?;
+        }
+        Ok(id.done())
     }
 }
 
-fn login_reply(login: Login) -> Result<Reply, Fail> {
+/// The identity a login admitted, or the refusal or failure it came to.
+fn failed_login(login: Login) -> Result<Identity, Fail> {
     match login {
-        Login::Identity(identity) => {
-            let mut reply = Reply::new();
-            reply.put_text(tag::ID_SUBJECT, &identity.subject)?;
-            for role in &identity.roles {
-                reply.put_text(tag::ID_GROUP, role)?;
-            }
-            Ok(reply)
-        }
-        Login::BadCredential => Err(Fail::refused(auth::BAD_CREDENTIAL)),
+        Login::Identity(identity) => Ok(identity),
+        Login::BadCredential => Err(Deny::BadCredential.into()),
         Login::Outage(text) => Err(Fail::failed_because(failed::F_UNAVAILABLE, text)),
         Login::Need(e) => Err(Fail::from(e)),
     }
 }
 
-impl Open for Ldap {
-    async fn open(h: &'static Host, config: ChainBytes) -> Result<Self, Fail> {
-        let (cfg, settled, report) = config
-            .with(|bag| migrate::convert(bag).and_then(migrate::Converted::into_parts))
+impl Plugin for Ldap {
+    const SCHEMA: &'static str = SETTINGS_SCHEMA;
+
+    fn open(cx: Ctx<'static>, bag: &[u8]) -> Result<Self, Fail> {
+        let (cfg, settled, report) = migrate::convert(bag)
+            .and_then(migrate::Converted::into_parts)
             .map_err(config_refusal)?;
         for line in &report {
-            h.log(level::WARN, line);
+            cx.services().log(level::WARN, line);
         }
         Ok(Self {
             module: LdapModule::checked(cfg).map_err(config_refusal)?,
@@ -307,11 +326,11 @@ impl Open for Ldap {
         })
     }
 
-    fn settled(&self, w: &mut Out<'_>) -> Result<(), Full> {
-        self.settled.write(w)
+    fn settled(&self, out: &mut Settled<'_, '_>) -> Result<(), Full> {
+        self.settled.write(out)
     }
 
-    fn check(_h: &Host, config: &[u8], ends: &mut Endpoints<'_>) -> Result<(), Fail> {
+    fn check(_cx: Ctx<'static>, config: &[u8], ends: &mut Endpoints<'_>) -> Result<(), Fail> {
         let converted = migrate::convert(config).map_err(config_refusal)?;
         let module = LdapModule::checked(converted.cfg).map_err(config_refusal)?;
         let url = module.url();
@@ -327,25 +346,31 @@ impl Open for Ldap {
     }
 
     fn describe(d: &mut Describe<'_>) {
-        d.methods(auth::M_LOGIN)
-            .facts(auth::FB_LOGIN_CREDENTIAL)
-            .schema(SETTINGS_SCHEMA)
-            .secret_path(migrate::PASSWORD_SLOT)
-            // INTERFACE-MOVE row 17: the directory the operator names is the host core dials for this instance.
+        // INTERFACE-MOVE row 17: the directory the operator names is the host core dials for this instance.
+        d.secret_path(migrate::PASSWORD_SLOT)
             .endpoint_path(endpoint_purpose::FETCH, "/url");
     }
 }
 
 impl Auth for Ldap {
-    /// The credential form's submission (`LOGIN_CREDENTIAL`, step 3): BIND as the user (after finding the entry
-    /// with the service account in search-then-bind), read the groups, answer `ID_SUBJECT` and one `ID_GROUP`
+    const METHODS: Methods = Methods::LOGIN;
+    const FACTS: Facts = Facts::LOGIN_CREDENTIAL;
+
+    /// The credential form's submission (`Step::Credential`): BIND as the user (after finding the entry
+    /// with the service account in search-then-bind), read the groups, answer the subject and one group
     /// per role. A rejected credential is REFUSED BAD_CREDENTIAL; a directory that could not answer is FAILED
     /// (core renders the outage and decides the retry); a refusal of the connection is core's policy.
-    async fn login(&self, h: &'static Host, step: u32, input: ChainBytes) -> Result<Reply, Fail> {
-        if step != auth::LOGIN_CREDENTIAL {
+    async fn login<'w>(
+        &self,
+        cx: Ctx<'static>,
+        step: Step,
+        input: Input<LoginIn<'_>>,
+        out: LoginOut<'w, Later>,
+    ) -> Result<Answer<'w>, Fail> {
+        if step != Step::Credential {
             return Err(Fail::unsupported());
         }
-        self.credential(h, input).await
+        self.credential(cx, input, out).await
     }
 }
 

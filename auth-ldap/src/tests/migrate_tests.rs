@@ -3,7 +3,7 @@
 
 //! The settings conversion `open` and `check` run on every load path (IF §7.2, round 31): the released 1.5.5
 //! shapes become the canonical settings, a current bag is a fixed point, and nothing else is converted. The
-//! plugin through the host's `migrate` suite is `auth-ldap-plugin/tests/suite.rs`.
+//! plugin through the host's `migrate` suite is `testing/conformance/cases.toml`.
 
 use serde_json::{json, Value};
 
@@ -238,7 +238,7 @@ fn the_canonical_bag_is_written_into_a_wiped_block() {
         settings["timeout_secs"] = json!(30);
         let converted = convert(&bag(&settings)).expect("converts");
         assert!(converted.changed);
-        let bytes: busbar_plugin_abi::secure::SecureVec =
+        let bytes: busbar_plugin_sdk::secure::SecureVec =
             super::canonical_bytes(&converted.cfg).expect("serializes");
         let written: Value = serde_json::from_slice(bytes.as_slice()).expect("canonical JSON");
         assert_eq!(written, serde_json::to_value(&converted.cfg).unwrap());

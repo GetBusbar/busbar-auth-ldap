@@ -14,7 +14,7 @@ use super::{
 };
 use crate::ber::{self, BerError};
 use crate::notes::Notes;
-use busbar_plugin_abi::secure::{Overflow, SecureVec};
+use busbar_plugin_sdk::secure::{Overflow, SecureVec};
 
 /// Decode one whole message within a fresh [`DECODE_BUDGET`], as the first message of an operation.
 fn decode(bytes: &[u8]) -> Result<Message, BerError> {
@@ -974,7 +974,7 @@ fn the_search_reservation_covers_expansion_of_substring_items() {
 #[test]
 fn a_long_bind_message_uses_shared_secure_custody() {
     let password = "p".repeat(4097);
-    let message: busbar_plugin_abi::secure::SecureVec =
+    let message: busbar_plugin_sdk::secure::SecureVec =
         super::simple_bind(17, "cn=long,dc=x", &SecureVec::from(password.as_bytes()))
             .expect("encodes bind");
     let (outer, rest) = ber::expect(&message, ber::SEQUENCE, "message").expect("message");

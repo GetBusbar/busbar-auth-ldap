@@ -8,7 +8,7 @@
 
 use core::fmt::Arguments;
 
-use busbar_plugin_abi::host::{level, HostExt};
+use busbar_plugin_sdk::host::{level, HostExt};
 
 /// One collected line: the host's log level and the text.
 #[derive(Debug, Clone, PartialEq, Eq)]
