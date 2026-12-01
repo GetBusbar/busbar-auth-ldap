@@ -86,29 +86,59 @@ fn begin_message(out: &mut Vec<u8>, id: i32) -> usize {
     at
 }
 
-/// An LDAPv3 simple BIND, built into a block that is wiped when it drops: the message carries the
-/// password, so it is held like one. Every length is known before a byte is written, so the block is
-/// reserved to exactly the message's size and written once, front to back (a regrowth would leave a
-/// copy of the password behind, unwiped).
+/// The least a BIND block is reserved to: far above any DN and password a login binds with, so the
+/// login's one block serves every bind it makes.
+const BIND_BLOCK: usize = 512;
+
+/// An LDAPv3 simple BIND, built into a block of its own (the tests' form of [`simple_bind_into`]).
 ///
 /// # Errors
 /// The secure buffer could not reserve enough space for the message.
+#[cfg(test)]
 pub(crate) fn simple_bind(id: i32, dn: &str, password: &SecureVec) -> Result<SecureVec, Overflow> {
     simple_bind_with_allocator(id, dn, password, SecureVec::with_capacity)
 }
 
+#[cfg(test)]
 fn simple_bind_with_allocator(
     id: i32,
     dn: &str,
     password: &SecureVec,
     allocate: impl FnOnce(usize) -> Result<SecureVec, Overflow>,
 ) -> Result<SecureVec, Overflow> {
+    let mut message = SecureVec::new();
+    simple_bind_into(&mut message, id, dn, password, allocate)?;
+    Ok(message)
+}
+
+/// An LDAPv3 simple BIND, built into `message` (its bytes wiped first, so the login's one block serves
+/// each of its binds): the message carries the password, so it is held like one, in a block that is
+/// wiped when it drops. Every length is known before a byte is written, so a block too small for the
+/// message is replaced by one reserved (through `allocate`) to at least its size, and the message is
+/// written once, front to back (a regrowth would leave a copy of the password behind, unwiped).
+///
+/// # Errors
+/// The secure buffer could not reserve enough space for the message.
+pub(crate) fn simple_bind_into(
+    message: &mut SecureVec,
+    id: i32,
+    dn: &str,
+    password: &SecureVec,
+    allocate: impl FnOnce(usize) -> Result<SecureVec, Overflow>,
+) -> Result<(), Overflow> {
     let head = |n: usize| ber::tlv_len(n) - n;
     let bind_public = ber::int_len(3) + ber::tlv_len(dn.len()) + head(password.len());
     let op_len = bind_public + password.len();
     let content_len = ber::int_len(i64::from(id)) + head(op_len) + op_len;
-    let mut message = allocate(ber::tlv_len(content_len))?;
-    let out = &mut message;
+    let size = ber::tlv_len(content_len);
+    message.clear();
+    if message.capacity() < size {
+        // The block this login keeps for its BINDs (the old one, wiped, drops here).
+        #[cfg(test)]
+        crate::counts::copy();
+        *message = allocate(size.max(BIND_BLOCK))?;
+    }
+    let out = message;
     ber::push_header(out, ber::SEQUENCE, content_len);
     ber::int(out, ber::INTEGER, i64::from(id));
     ber::push_header(out, 0x60, op_len); // BindRequest
@@ -116,7 +146,7 @@ fn simple_bind_with_allocator(
     ber::tlv(out, ber::OCTET_STRING, dn.as_bytes());
     ber::push_header(out, 0x80, password.len()); // authentication: simple [0]
     out.extend_from_slice(password.as_slice());
-    Ok(message)
+    Ok(())
 }
 
 /// A SEARCH under `base` at `scope` (`SCOPE_*`) for `filter`, asking for `attrs`, written into the

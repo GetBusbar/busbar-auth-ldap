@@ -93,7 +93,7 @@ fn the_submitted_credential_is_read_off_the_records() {
         ]
         .into_iter(),
     );
-    assert_eq!(got.username.as_deref(), Some("alice"));
+    assert_eq!(got.username, Some("alice"));
     assert_eq!(
         got.password.as_ref().map(|p| p.as_slice()),
         Some(&b"pw"[..])
@@ -102,6 +102,26 @@ fn the_submitted_credential_is_read_off_the_records() {
 
     let none = submitted(std::iter::empty());
     assert!(none.username.is_none() && none.password.is_none() && none.unreadable.is_none());
+}
+
+/// PERF-HOTPATH guard: the username is read in place off the login input (the login plans while the input is
+/// in hand), never copied; the password alone is copied, into a block that is wiped when it drops.
+#[test]
+fn the_submission_is_read_without_copying_the_username() {
+    let username = b"alice";
+    let before = crate::counts::copies();
+    let got = submitted(
+        [
+            LoginRecord::Username(username),
+            LoginRecord::Password(b"pw"),
+        ]
+        .into_iter(),
+    );
+    let copies = crate::counts::copies() - before;
+    println!("PERF-HOTPATH submission copies: {copies}");
+    assert!(got.username.iter().any(|name| *name == "alice"));
+    assert_eq!(copies, 0, "reading the submission copied the username");
+    assert_eq!(got.username.unwrap().as_ptr(), username.as_ptr());
 }
 
 #[test]

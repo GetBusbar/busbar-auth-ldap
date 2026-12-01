@@ -1290,6 +1290,52 @@ fn a_login_builds_its_prologue_once() {
     assert_eq!(after - before, 1, "the filter renders once");
 }
 
+/// PERF-HOTPATH guard: a login makes the copies it keeps (the decoded entries' text, the roles) and no
+/// other. Its BIND messages share one wiped block, a search that singles out no user binds a DN the
+/// instance rendered at load, and its notes share one text buffer.
+#[test]
+fn a_login_copies_only_what_it_keeps() {
+    let m = search_module("ldap://127.0.0.1");
+    let dir = Directory::new(vec![
+        bind_response(1, 0),
+        entry(2, ALICE, "entryUUID", &[UUID]),
+        done(2, 0),
+        bind_response(3, 0),
+        entry(4, ALICE, "memberOf", &["cn=admins,dc=corp"]),
+        done(4, 0),
+        bind_response(5, 0),
+    ]);
+    let before = crate::counts::copies();
+    let run = login(&m, dir, "pw");
+    let found = crate::counts::copies() - before;
+    assert!(matches!(run.login, Login::Identity(_)), "{:?}", run.login);
+
+    let dir = Directory::new(vec![bind_response(1, 0), done(2, 0), bind_response(3, 49)]);
+    let before = crate::counts::copies();
+    let run = login(&m, dir, "pw");
+    let absent = crate::counts::copies() - before;
+    assert_eq!(run.login, Login::BadCredential);
+    assert!(run.notes.contains("no-match"), "{:?}", run.notes.lines());
+
+    let mut notes = Notes::default();
+    let before = crate::counts::copies();
+    for line in 0..8 {
+        notes.warn("guard", format_args!("line {line} of eight"));
+    }
+    let noted = crate::counts::copies() - before;
+    assert_eq!(notes.lines().len(), 8);
+
+    println!(
+        "PERF-HOTPATH login copies: found={found} absent={absent} notes8={noted} total={}",
+        found + absent + noted
+    );
+    // Found: 3 per decoded entry (DN, attribute name, value) x 2 entries, 1 role, 1 BIND block for 3 binds.
+    assert_eq!(found, 8, "a found user's login copies");
+    // Absent: 1 BIND block for 2 binds, 1 note buffer; the absent DN is the instance's.
+    assert_eq!(absent, 2, "an absent user's login copies");
+    assert_eq!(noted, 1, "8 notes' text buffers");
+}
+
 /// A search's entries are kept once and read in place (outside the tests an entry cannot be copied at all:
 /// it is not `Clone`): a 4096-value group read maps every group to its role.
 #[test]
