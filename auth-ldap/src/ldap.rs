@@ -207,10 +207,9 @@ impl Ldap {
                     notes.flush(h);
                     Fail::from(error)
                 })?;
-                if let Err(why) = validate_service_password(&service) {
-                    notes.warn("directory-error", format_args!("{why}"));
+                if let Err(refused) = service_refusal(&service) {
                     notes.flush(h);
-                    return Err(Fail::failed_because(failed::F_UNAVAILABLE, why));
+                    return Err(refused);
                 }
                 service
             }
@@ -297,6 +296,14 @@ impl Ldap {
         }
         Ok(id.done())
     }
+}
+
+/// A resolved service password the directory could never accept stops a search-then-bind login before OPEN: the
+/// login FAILs F_UNAVAILABLE and the failure carries why. That failure is the one record of it (core renders it), so
+/// the plugin writes no line of its own (conformance `login.0` observes only_logs).
+fn service_refusal(service: &[u8]) -> Result<(), Fail> {
+    validate_service_password(service)
+        .map_err(|why| Fail::failed_because(failed::F_UNAVAILABLE, why))
 }
 
 /// The identity a login admitted, or the refusal or failure it came to.

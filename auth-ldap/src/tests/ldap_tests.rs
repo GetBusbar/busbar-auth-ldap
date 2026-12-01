@@ -11,7 +11,7 @@ use busbar_plugin_sdk::need::need_flag;
 use busbar_plugin_sdk::typed::auth::LoginRecord;
 use busbar_plugin_sdk::types::Status;
 
-use super::{failed_login, submitted, tls_flag, Ldap, Pool, POOL_ENTRIES};
+use super::{failed_login, service_refusal, submitted, tls_flag, Ldap, Pool, POOL_ENTRIES};
 use crate::conversation::Security;
 use crate::{migrate, LdapModule, Login, ServicePassword};
 
@@ -134,6 +134,29 @@ fn the_host_can_distinguish_bad_credentials_from_a_directory_outage() {
     assert_eq!(unavailable.status(), Status::FAILED);
     assert_eq!(unavailable.code(), F_UNAVAILABLE);
     assert_eq!(unavailable.text(), outage_text);
+}
+
+/// A resolved service password the directory could never accept (unresolved, not UTF-8, a control character)
+/// stops a search-then-bind login before the directory is opened: the login FAILs F_UNAVAILABLE and the failure's
+/// text is the one record of why. The refusal is decided host-free, so it writes no log line (conformance
+/// `login.0`, "an invalid service password stops before the directory open", observes only_logs).
+#[test]
+fn an_invalid_service_password_fails_before_the_directory_without_a_log_line() {
+    for (password, why) in [
+        (&b""[..], "was not resolved"),
+        (&[0xff, 0xfe][..], "is not UTF-8"),
+        (
+            &b"sample service setting\n"[..],
+            "contains a control character",
+        ),
+    ] {
+        let refused =
+            service_refusal(password).expect_err("an unusable service password is refused");
+        assert_eq!(refused.status(), Status::FAILED);
+        assert_eq!(refused.code(), F_UNAVAILABLE);
+        assert!(refused.text().contains(why), "{why}");
+    }
+    assert!(service_refusal(b"fixture password").is_ok());
 }
 
 /// TRANSPORT-SECURITY-POLICY §5, auth-ldap row: `ldaps://` is TLS_REQUIRED, `ldap://` with `start_tls` is
