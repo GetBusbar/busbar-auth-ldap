@@ -514,7 +514,8 @@ impl LdapModule {
                 count += values.len();
                 if let Some(range) = partial_range(description) {
                     partial += 1;
-                    first_partial.get_or_insert((description.as_str(), &range["range=".len()..]));
+                    first_partial
+                        .get_or_insert_with(|| (description.as_str(), &range["range=".len()..]));
                 }
             }
             if !found {

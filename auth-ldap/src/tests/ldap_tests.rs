@@ -93,7 +93,7 @@ fn the_submitted_credential_is_read_off_the_records() {
         ]
         .into_iter(),
     );
-    assert_eq!(got.username.as_deref(), Some("alice"));
+    assert_eq!(got.username, Some("alice"));
     assert_eq!(
         got.password.as_ref().map(|p| p.as_slice()),
         Some(&b"pw"[..])
