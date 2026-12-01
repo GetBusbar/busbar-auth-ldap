@@ -12,6 +12,7 @@ mod golden;
 use std::collections::VecDeque;
 
 use busbar_plugin_sdk::auth::{self as aw, tag as atag};
+use busbar_plugin_sdk::codec;
 use busbar_plugin_sdk::need::{need_status, op};
 use busbar_plugin_sdk::records::{tag, Records, Reply, Writer};
 use golden::AuthCall;
@@ -233,6 +234,9 @@ fn the_wire_is_the_recorded_golden() {
         &[alice()],
         Directory::new("", vec![bind_response(1, 0), vec![0xff, 0xff]]),
     );
+    // The unserved Verify carries alice's Basic credential, encoded here from the login above (no encoded credential
+    // is committed).
+    let basic = format!("Basic {}", codec::base64_encode(b"alice:s3cret"));
     // Refused before any directory step, and a step this plugin does not serve.
     wire += &run(
         DIRECT,
@@ -249,7 +253,7 @@ fn the_wire_is_the_recorded_golden() {
                 method: "GET",
                 path: "/v1/x",
                 authority: "api.example",
-                headers: &[("authorization", &b"Basic YWxpY2U6czNjcmV0"[..])],
+                headers: &[("authorization", basic.as_bytes())],
                 body: b"",
                 issued: b"",
                 flags: 0,

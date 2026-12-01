@@ -21,13 +21,13 @@ use busbar_plugin_sdk::secure::SecureVec;
 /// Where the directory is, as owned text: the stream's target and how it is secured (the form the
 /// tests read a URL in).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Endpoint {
+struct Endpoint {
     /// `host:port` (`[v6]:port` for an IPv6 literal).
-    pub target: String,
+    target: String,
     /// The host alone.
-    pub host: String,
+    host: String,
     /// How the stream is secured.
-    pub security: Security,
+    security: Security,
 }
 
 impl Endpoint {
@@ -35,7 +35,7 @@ impl Endpoint {
     ///
     /// # Errors
     /// As `read_url`.
-    pub fn parse(url: &str, start_tls: bool) -> Result<Self, String> {
+    fn parse(url: &str, start_tls: bool) -> Result<Self, String> {
         let url = read_url(url, start_tls).map_err(str::to_string)?;
         // `host:port`, `[v6]:port` for an IPv6 literal.
         let target = if url.host.contains(':') {
