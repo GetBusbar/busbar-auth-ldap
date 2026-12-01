@@ -76,22 +76,28 @@ fn config_refusal(text: String) -> Fail {
     Fail::refused_because(refused::R_CONFIG, text)
 }
 
-/// The credential a login submitted.
-#[derive(Default)]
-struct Submitted {
-    username: Option<String>,
+/// The credential a login submitted: the username lent from the login input, the password in wiping
+/// custody.
+struct Submitted<'a> {
+    username: Option<&'a str>,
+
     password: Option<SecureVec>,
     /// A field was present but not text.
     unreadable: Option<&'static str>,
 }
 
 /// The credential a login submitted, from the records it came in (a repeated field: the last wins).
-fn submitted<'a>(records: impl Iterator<Item = LoginRecord<'a>>) -> Submitted {
-    let mut submitted = Submitted::default();
+fn submitted<'a>(records: impl Iterator<Item = LoginRecord<'a>>) -> Submitted<'a> {
+    let mut submitted = Submitted {
+        username: None,
+        password: None,
+        unreadable: None,
+    };
     for rec in records {
         match rec {
             LoginRecord::Username(bytes) => match std::str::from_utf8(bytes) {
-                Ok(text) => submitted.username = Some(crate::owned(text)),
+                Ok(text) => submitted.username = Some(text),
+
                 Err(_) => submitted.unreadable = Some("the username field is not UTF-8"),
             },
             LoginRecord::Password(bytes) => match std::str::from_utf8(bytes) {
@@ -176,20 +182,24 @@ impl Ldap {
         out: LoginOut<'w, Later>,
     ) -> Result<Answer<'w>, Fail> {
         let h = cx.services();
-        let submitted = input.read(|i| submitted(i.records()));
+
         let mut notes = Notes::default();
-        // A submission the plugin refuses itself costs no secret step and no directory connection.
-        let plan = if let Some(why) = submitted.unreadable {
-            notes.info("invalid-field", format_args!("login refused: {why}"));
-            None
-        } else {
-            self.module.plan(
-                &mut notes,
-                submitted.username.as_deref(),
-                submitted.password.as_ref(),
-            )
-        };
-        let Some((plan, password)) = plan else {
+        // The login plans while its input is in hand: the username is read in place off it and never
+        // copied, and only the plan and the password leave.
+        let planned = input.read(|i| {
+            let submitted = submitted(i.records());
+            // A submission the plugin refuses itself costs no secret step and no directory connection.
+            let plan = if let Some(why) = submitted.unreadable {
+                notes.info("invalid-field", format_args!("login refused: {why}"));
+                None
+            } else {
+                self.module
+                    .plan(&mut notes, submitted.username, submitted.password.as_ref())
+                    .map(|(plan, _)| plan)
+            };
+            plan.zip(submitted.password)
+        });
+        let Some((plan, password)) = planned else {
             notes.flush(h);
             return Err(Deny::BadCredential.into());
         };
@@ -271,7 +281,7 @@ impl Ldap {
 
         let login = self
             .module
-            .login_over(&mut over, &plan, password, &service)
+            .login_over(&mut over, &plan, &password, &service)
             .await;
 
         // IF §6.1 (d): hand the connection back only bound as the service account, healthy: the state

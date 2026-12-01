@@ -425,6 +425,61 @@ fn bind_dn_templating_substitutes_username() {
     );
 }
 
+/// PERF-HOTPATH golden: the bind DN, written piece by piece, is the template with the username in each
+/// placeholder exactly as `str::replace` wrote it.
+#[test]
+fn the_bind_dn_is_the_template_replaced() {
+    for template in [
+        "uid={username},ou=people,dc=corp,dc=example",
+        "{username}",
+        "{username},dc=x",
+        "x={username}",
+        "cn={username}+uid={username},dc=x",
+        "{username}{username}",
+        "{user{username}name}",
+        "{username",
+        "cn=\u{fc}{username}\u{e9},dc=x",
+    ] {
+        let mut cfg = base_cfg();
+        cfg.bind_dn_template = template.to_string();
+        let m = LdapModule::checked(cfg).expect("the module builds");
+        for user in ["alice", "a", "j.doe", "\u{fc}-ser", "x y", "{username}"] {
+            assert_eq!(
+                m.bind_dn_for(user).unwrap(),
+                template.replace("{username}", user),
+                "{template:?} {user:?}"
+            );
+        }
+    }
+}
+
+/// PERF-HOTPATH golden: a role folded char by char (and a capital sigma by `str::to_lowercase` itself) is
+/// `str::to_lowercase`'s fold.
+#[test]
+fn a_folded_value_is_its_to_lowercase() {
+    for s in [
+        "",
+        "abc",
+        "CN=Engineers,OU=Groups,DC=corp",
+        "CN=\u{dc}n\u{ef}c\u{f6}d\u{e9},DC=x",
+        "\u{3a3}",
+        "\u{391}\u{3a3}",
+        "\u{3a3}\u{391}\u{3a3}",
+        "a\u{3a3} b",
+        "CN=\u{39f}\u{394}\u{3a5}\u{3a3}\u{3a3}\u{395}\u{3a5}\u{3a3},DC=x",
+        "a\u{301}\u{3a3}",
+        "\u{130}stanbul",
+        "\u{1c5}",
+        "\u{1e9e}",
+        "\u{2126}",
+        "CN=\u{216b}",
+        "\u{fb03}",
+        "\u{10400}",
+    ] {
+        assert_eq!(crate::folded(s), s.to_lowercase(), "{s:?}");
+    }
+}
+
 #[test]
 fn bind_dn_rejects_injection_username() {
     let m = LdapModule::new(base_cfg()).unwrap();

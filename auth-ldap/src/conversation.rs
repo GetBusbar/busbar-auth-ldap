@@ -8,7 +8,7 @@
 //! machinery: a step the host answers later parks the chain and resumes it where it stopped (IF §6.4).
 //!
 //! The connection: `ldap://` is a plain stream; `ldaps://` is secured by the host from the first byte;
-//! `ldap://` with `start_tls` is opened for an in-band upgrade (TLS_INBAND), the StartTLS extended request is
+//! `ldap://` with `starttls` is opened for an in-band upgrade (TLS_INBAND), the StartTLS extended request is
 //! sent in the clear, its answer read, then the host is asked to secure the stream (the one STARTTLS step).
 //! Deadlines are core's (`limits.timeout_ms`, the chain deadline): the plugin has no timer.
 //!
@@ -212,6 +212,9 @@ pub(crate) struct Over<S: Stream> {
     inbound: SecureVec,
     /// Reused non-secret StartTLS, search and unbind request encoding.
     request: Vec<u8>,
+    /// The login's one BIND message block, wiped after each write and built again for the next bind: the
+    /// message carries the password.
+    bind: SecureVec,
     next_id: i32,
     bound: Bound,
     notes: Notes,
@@ -231,6 +234,7 @@ impl<S: Stream> Over<S> {
             secured,
             inbound: SecureVec::new(),
             request: Vec::new(),
+            bind: SecureVec::new(),
             next_id: 0,
             bound,
             notes: Notes::default(),
@@ -254,18 +258,18 @@ impl<S: Stream> Over<S> {
         self.stream
     }
 
-    /// Writes `bytes`; a failure breaks the connection.
-    async fn put(&mut self, bytes: &[u8]) -> Result<(), Io> {
-        self.stream
-            .write(bytes)
-            .await
-            .inspect_err(|_| self.broken = true)
-    }
-
     /// Writes the prepared non-secret request; a failure breaks the connection.
     async fn put_request(&mut self) -> Result<(), Io> {
         self.stream
             .write(&self.request)
+            .await
+            .inspect_err(|_| self.broken = true)
+    }
+
+    /// Writes the prepared BIND message; a failure breaks the connection.
+    async fn put_bind(&mut self) -> Result<(), Io> {
+        self.stream
+            .write(self.bind.as_slice())
             .await
             .inspect_err(|_| self.broken = true)
     }
@@ -441,10 +445,12 @@ impl<S: Stream> LdapBackend for Over<S> {
         self.bound = Bound::Unknown;
         let id = self.next_id();
         let mut op = Op::new(id);
-        let message = codec::simple_bind(id, dn, password)
+        codec::simple_bind_into(&mut self.bind, id, dn, password, SecureVec::with_capacity)
             .map_err(|_| Io::Failed("could not allocate the BIND message".into()))?;
-        self.put(message.as_slice()).await?;
-        drop(message);
+        let written = self.put_bind().await;
+        // The password leaves the block as soon as the message is written, whatever the write came to.
+        self.bind.clear();
+        written?;
         match self.reply(&mut op, &any_attribute).await? {
             Reply::Bind(r) => {
                 if r.ad_account_locked() {
