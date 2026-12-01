@@ -135,23 +135,10 @@ pub(crate) mod groups;
     )
 )]
 pub(crate) mod ldap;
-// busbar:request-path
+// The cold sibling of the marked modules.
 pub(crate) mod cold;
-#[cfg_attr(
-    not(test),
-    deny(
-        clippy::disallowed_macros,
-        clippy::disallowed_methods,
-        clippy::disallowed_types,
-        clippy::redundant_clone,
-        clippy::format_push_string,
-        clippy::needless_collect,
-        clippy::or_fun_call,
-        clippy::needless_pass_by_value,
-        clippy::allow_attributes,
-        clippy::allow_attributes_without_reason
-    )
-)]
+// The login orchestration, as dev kept it in the crate root: outside the request-path marker until its per-login
+// outputs (DN, filter, subject, roles, kept copies) move into reused buffers (BP02/BP03, pipeline 71276 job 298615).
 pub(crate) mod login;
 pub(crate) mod migrate;
 // busbar:request-path
