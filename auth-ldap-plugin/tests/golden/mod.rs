@@ -16,8 +16,10 @@ use busbar_plugin_sdk::ffi::host::{ChainBufs, OpenAnswer, OutLease, Resumed, Sta
 use busbar_plugin_sdk::ffi::image::Admitted;
 use busbar_plugin_sdk::ffi::LinkedPlugin;
 use busbar_plugin_sdk::host::{alg, Host};
+use busbar_plugin_sdk::host_side::entry;
 use busbar_plugin_sdk::host_side::host_vt::{host, CryptoOut, HostCrypto, Req, StreamDigest};
-use busbar_plugin_sdk::types::{Call, Status};
+use busbar_plugin_sdk::host_side::watch::{ENTRY_DESCRIBE, ENTRY_OPEN, ENTRY_RESUME};
+use busbar_plugin_sdk::types::{Bytes, Call, Pair, Slice, Status, Str};
 
 /// Deterministic host crypto: a digest or MAC of N bytes is `key ‖ data` cut or zero-padded to N (SHA-256 of
 /// "tok" is `746f6b` then 29 zero bytes); a signature verifies when it equals the message; random bytes are 0x5a;
@@ -81,11 +83,30 @@ static HOST: Host = host::<Fixed>();
 /// The answer block every crossing writes into (16 MiB, the reply cap).
 const MAX_OUT: usize = 16 << 20;
 
-/// One crossing, recorded as a line. Returns its answer bytes.
-fn cross(log: &mut String, label: &str, f: impl FnOnce(&mut OutLease) -> Status) -> Vec<u8> {
-    let mut lease = OutLease::new(vec![0; MAX_OUT], MAX_OUT).expect("an out lease");
-    let status = f(&mut lease);
-    let bytes = lease.with_answer(<[u8]>::to_vec);
+/// The instance slot every crossing runs as. Core runs each entry under the SDK's entry guard
+/// (`entry::guard_fixed`, IF §10.7): the slot is the thread's entry owner for the call, so host `random` and
+/// `crypto` serve it (outside an entry they answer RNG) and their arena is reclaimed at the entry's exit.
+const SLOT: u32 = 1;
+
+/// A method's entry index (its slot), as core's guard records it.
+fn method(slot: usize) -> u8 {
+    u8::try_from(slot).expect("a method slot below 56")
+}
+
+/// One crossing, recorded as a line: `f` runs as entry
+/// `entry_index` of [`SLOT`] inside the entry guard. Returns its answer bytes.
+fn cross(
+    log: &mut String,
+    label: &str,
+    entry_index: u8,
+    f: impl FnOnce(&mut OutLease) -> Status,
+) -> Vec<u8> {
+    let mut block = vec![0; MAX_OUT];
+    let (status, bytes) = entry::guard_fixed(SLOT, entry_index, &mut block, |lease| {
+        let status = f(lease);
+        (status, lease.with_answer(<[u8]>::to_vec))
+    })
+    .expect("the entry guard ran");
     let _ = write!(log, "{label} {} ", status.0);
     for b in &recorded(label, &bytes) {
         let _ = write!(log, "{b:02x}");
@@ -121,9 +142,21 @@ fn record_head(bytes: &[u8], at: usize) -> Option<(u16, usize)> {
     Some((rec_tag, usize::try_from(len).ok()?))
 }
 /// One crossing of an auth transcript.
-pub enum AuthCall {
-    /// The async `login` at a step, over its request records, as core encodes them.
+pub enum AuthCall<'a> {
+    /// The sync `verify` over an `AuthReq` view: method, path, authority, headers, body, issued, flags, now_s.
+    Verify {
+        method: &'a str,
+        path: &'a str,
+        authority: &'a str,
+        headers: &'a [(&'a str, &'a [u8])],
+        body: &'a [u8],
+        issued: &'a [u8],
+        flags: u32,
+        now_s: u64,
+    },
+    /// An async method over its request records, as core encodes them.
     Login(u32, Vec<u8>),
+    Refresh,
 }
 
 /// An auth image's transcript: describe; check, then open, with `settings`; then each of `calls`, answering each
@@ -131,15 +164,17 @@ pub enum AuthCall {
 pub fn auth(
     plugin: &'static LinkedPlugin,
     settings: &[u8],
-    calls: &[AuthCall],
+    calls: &[AuthCall<'_>],
     mut answer: impl FnMut(&[u8]) -> Vec<u8>,
 ) -> String {
     let mut log = String::new();
     let image = Admitted::linked(plugin).expect("a linked image");
-    cross(&mut log, "describe", |lease| image.describe(&HOST, lease));
+    cross(&mut log, "describe", ENTRY_DESCRIBE, |lease| {
+        image.describe(&HOST, lease)
+    });
     let open = |label: &str, flags, log: &mut String, answer: &mut dyn FnMut(&[u8]) -> Vec<u8>| {
         let (mut inst, mut chain) = (None, None);
-        let mut need = cross(log, label, |lease| {
+        let mut need = cross(log, label, ENTRY_OPEN, |lease| {
             match image.open::<aw::Marker>(&HOST, settings.to_vec(), flags, lease) {
                 OpenAnswer::Done(status, opened) => {
                     inst = opened;
@@ -155,16 +190,19 @@ pub fn auth(
             let Some(c) = chain.as_mut() else { break };
             let results = answer(&need);
             let mut done = false;
-            need = cross(log, &format!("{label}.{step}"), |lease| {
-                match c.resume(results, lease) {
+            need = cross(
+                log,
+                &format!("{label}.{step}"),
+                ENTRY_RESUME,
+                |lease| match c.resume(results, lease) {
                     Resumed::Need => Status::NEED,
                     Resumed::Done(status, opened) => {
                         done = true;
                         inst = opened;
                         status
                     }
-                }
-            });
+                },
+            );
             if done {
                 chain = None;
             }
@@ -175,14 +213,56 @@ pub fn auth(
     let inst = open("open", 0, &mut log, &mut answer);
     let Some(inst) = inst else { return log };
     for (n, call) in calls.iter().enumerate() {
-        let AuthCall::Login(step, request) = call;
-        let (label, slot) = ("login", aw::slot::login);
+        let (label, slot, request, step) = match call {
+            AuthCall::Verify {
+                method: verb,
+                path,
+                authority,
+                headers,
+                body,
+                issued,
+                flags,
+                now_s,
+            } => {
+                let pairs: Vec<Pair<'_>> = headers
+                    .iter()
+                    .map(|(name, value)| Pair {
+                        name: Str::new(name),
+                        value: Bytes::new(value),
+                    })
+                    .collect();
+                let req = aw::AuthReq {
+                    flags: *flags,
+                    _r: 0,
+                    method: Str::new(verb),
+                    path: Str::new(path),
+                    query: Str::new(""),
+                    authority: Str::new(authority),
+                    headers: Slice::new(&pairs),
+                    peer: Str::new("192.0.2.7"),
+                    tls_peer_cert: Bytes::new(b""),
+                    body: Bytes::new(body),
+                    issued: Bytes::new(issued),
+                    now_s: *now_s,
+                };
+                cross(
+                    &mut log,
+                    &format!("verify.{n}"),
+                    method(aw::slot::verify),
+                    |lease| aw::pack::verify(0, &req, |c| inst.call(aw::slot::verify, c, lease)),
+                );
+                continue;
+            }
+            AuthCall::Login(step, r) => ("login", aw::slot::login, r.clone(), *step),
+            AuthCall::Refresh => ("refresh", aw::slot::refresh, Vec::new(), 0),
+        };
         let mut bufs = ChainBufs::new();
-        let at = bufs.push(request.clone());
+        let at = bufs.push(request);
         let mut chain = None;
-        let mut need = cross(&mut log, &format!("{label}.{n}"), |lease| {
-            let pack = |b: &ChainBufs, f: &mut dyn FnMut(&Call<'_>) -> Status| {
-                aw::pack::login(0, *step, b.get(at), |c| f(c))
+        let mut need = cross(&mut log, &format!("{label}.{n}"), method(slot), |lease| {
+            let pack = |b: &ChainBufs, f: &mut dyn FnMut(&Call<'_>) -> Status| match call {
+                AuthCall::Login(..) => aw::pack::login(0, step, b.get(at), |c| f(c)),
+                _ => aw::pack::refresh(0, |c| f(c)),
             };
             match inst.start(slot, bufs, pack, lease) {
                 Started::Done(status) => status,
@@ -196,15 +276,18 @@ pub fn auth(
             let Some(c) = chain.as_mut() else { break };
             let results = answer(&need);
             let mut done = false;
-            need = cross(&mut log, &format!("{label}.{n}.{i}"), |lease| {
-                match c.resume(results, lease) {
+            need = cross(
+                &mut log,
+                &format!("{label}.{n}.{i}"),
+                ENTRY_RESUME,
+                |lease| match c.resume(results, lease) {
                     Resumed::Need => Status::NEED,
                     Resumed::Done(status, _) => {
                         done = true;
                         status
                     }
-                }
-            });
+                },
+            );
             if done {
                 chain = None;
             }

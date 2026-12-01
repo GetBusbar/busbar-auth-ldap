@@ -152,7 +152,7 @@ impl Directory {
     }
 }
 
-fn login(user: Option<&[u8]>, password: Option<&[u8]>) -> AuthCall {
+fn login(user: Option<&[u8]>, password: Option<&[u8]>) -> AuthCall<'static> {
     let mut r = Reply::new();
     if let Some(user) = user {
         r.put(atag::L_USERNAME, user).expect("a record");
@@ -244,6 +244,18 @@ fn the_wire_is_the_recorded_golden() {
             login(Some(b"al\xffice"), Some(b"x")),
             login(Some(b"al,ice"), Some(b"x")),
             AuthCall::Login(aw::LOGIN_BEGIN, Vec::new()),
+            // Verify and refresh are not served: each is refused as unsupported.
+            AuthCall::Verify {
+                method: "GET",
+                path: "/v1/x",
+                authority: "api.example",
+                headers: &[("authorization", &b"Basic YWxpY2U6czNjcmV0"[..])],
+                body: b"",
+                issued: b"",
+                flags: 0,
+                now_s: 1_800_000_000,
+            },
+            AuthCall::Refresh,
         ],
         Directory::new("", vec![]),
     );
