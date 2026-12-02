@@ -61,6 +61,10 @@ large_futures = "deny"
 stable_sort_primitive = "deny"
 cloned_instead_of_copied = "deny"
 
+# No `unsafe` in first-party source (the plugin `export!` macro compiles under forbid).
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
 [workspace.dependencies]
 busbar-plugin-sdk = { git = "https://github.com/GetBusbar/busbar.git", rev = "6015e74e2d07b096bb4dc88bfa54b2469d01502a", version = "=1.6.0-rc.2", features = ["json"] }
 # busbar's root [workspace.dependencies], third-party rows, at 767e236d8b98e04805366b11dac31446d7723dba
