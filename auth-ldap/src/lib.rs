@@ -27,6 +27,7 @@
 //! structurally have no such field and `deny_unknown_fields` rejects one.
 
 #![forbid(unsafe_code)]
+#![doc(test(attr(forbid(unsafe_code))))]
 #![deny(missing_docs)]
 
 use core::fmt;
