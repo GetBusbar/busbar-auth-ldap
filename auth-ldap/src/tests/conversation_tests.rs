@@ -1662,3 +1662,276 @@ fn an_object_guid_that_is_not_16_bytes_is_refused_on_the_wire() {
         assert!(run.dir.replies.is_empty(), "{} bytes", raw.len());
     }
 }
+
+/// The rc1 promise suite's LDAP rows, each asserted whole against one login's conversation:
+/// PROM-bfbdd38d93b15aea / PROM-f5fc270f7231f24d (the three signed differences), PROM-c4c48ceb2163a337 (fails
+/// closed), PROM-d5eb966f61c04b0e (an overrunning nested length is refused at once), PROM-fc78fa9ab5c68963 (the
+/// 16 MiB inbound cap: one just over is refused, one at the cap is read) and PROM-e21f5e8d0373e3d1 (a directory
+/// username and password is what admits a developer).
+mod rc1_promises {
+    use super::*;
+
+    /// Whether `needle` occurs in `hay`.
+    fn has(hay: &[u8], needle: &[u8]) -> bool {
+        hay.windows(needle.len()).any(|w| w == needle)
+    }
+
+    /// The outage text a login came to; any other answer fails the test.
+    fn outage(run: &Run) -> &str {
+        match &run.login {
+            Login::Outage(text) => text,
+            other => panic!("expected the login to fail closed as an outage, got {other:?}"),
+        }
+    }
+
+    /// A direct-bind conversation that admits Alice: her bind, her entry, the search's end.
+    fn admitting_conversation() -> Vec<u8> {
+        [bind_response(1, 0), bound_entry(2), done(2, 0)].concat()
+    }
+
+    /// A BindResponse (message 1, rc 0) of exactly `total` bytes: the LDAPResult then an opaque
+    /// serverSaslCreds ([7]) padding it out, which the plugin validates but never decodes.
+    fn bind_response_of(total: usize) -> Vec<u8> {
+        let result_len = result(0).len();
+        let message_len = |pad: usize| {
+            ber::tlv_len(ber::int_len(1) + ber::tlv_len(result_len + ber::tlv_len(pad)))
+        };
+        let mut pad = total;
+        while message_len(pad) > total {
+            pad -= 1;
+        }
+        assert_eq!(message_len(pad), total, "a message of {total} bytes");
+        let mut op = result(0);
+        ber::tlv(&mut op, 0x87, &vec![0_u8; pad]);
+        let msg = message(1, ber::element(0x61, &op));
+        assert_eq!(msg.len(), total);
+        msg
+    }
+
+    /// PROM-bfbdd38d93b15aea, PROM-f5fc270f7231f24d, PROM-c4c48ceb2163a337: a malformed reply fails closed (an
+    /// outage, never an identity, the connection never handed back) and never panics.
+    #[test]
+    fn promise_ldap_fails_closed_on_a_malformed_reply_without_panicking() {
+        let m = module("ldap://127.0.0.1", serde_json::json!({}));
+        let malformed: [Vec<u8>; 5] = [
+            // A BindResponse whose LDAPResult lacks its code.
+            message(1, ber::element(0x61, &ber::element(ber::OCTET_STRING, b""))),
+            // Not a SEQUENCE at all.
+            vec![0x04, 0x01, 0x00],
+            // An indefinite length.
+            vec![0x30, 0x80, 0x00, 0x00],
+            // A multi-byte tag.
+            vec![0x30, 0x03, 0x1f, 0x01, 0x00],
+            // A negative message id.
+            message(-1, ber::element(0x61, &result(0))),
+        ];
+        for reply in malformed {
+            let mut replies = vec![reply.clone()];
+            replies.extend([bound_entry(2), done(2, 0)]);
+            let run = login(&m, Directory::new(replies), "pw");
+            outage(&run);
+            assert!(
+                !run.reusable,
+                "{reply:02x?}: a broken stream is never pooled"
+            );
+            assert_eq!(
+                run.dir.written,
+                bind(1, ALICE, "pw"),
+                "{reply:02x?}: nothing is sent after a malformed reply"
+            );
+        }
+
+        // Every truncation of a conversation that would admit Alice fails closed; only the whole one admits.
+        let all = admitting_conversation();
+        for n in 0..all.len() {
+            let run = login(&m, Directory::new(vec![all[..n].to_vec()]), "pw");
+            outage(&run);
+        }
+        assert!(matches!(
+            login(&m, Directory::new(vec![all.clone()]), "pw").login,
+            Login::Identity(_)
+        ));
+
+        // Any single corrupted byte is an answer, never a panic.
+        for at in 0..all.len() {
+            for b in [0x00, 0x01, 0x30, 0x7f, 0x80, 0x84, 0x88, 0xff] {
+                let mut corrupt = all.clone();
+                corrupt[at] = b;
+                let _ = login(&m, Directory::new(vec![corrupt]), "pw");
+            }
+        }
+    }
+
+    /// PROM-bfbdd38d93b15aea, PROM-f5fc270f7231f24d, PROM-c4c48ceb2163a337: a hostless URL fails closed. The
+    /// plugin's open and check convert the settings and build the module exactly so: each refuses it as an
+    /// R_CONFIG text naming `settings.url`, before any directory is dialled, and never panics.
+    #[test]
+    fn promise_ldap_fails_closed_on_a_hostless_url_without_panicking() {
+        for url in [
+            "ldap://",
+            "ldaps://",
+            "ldap:///dc=x",
+            "ldaps://:636",
+            "ldap://user@:389",
+            "ldap://?uid",
+        ] {
+            let bag = serde_json::to_vec(&serde_json::json!({
+                "url": url,
+                "bind_dn_template": "uid={username},ou=people,dc=corp,dc=example",
+                "base_dn": "dc=corp,dc=example",
+            }))
+            .expect("a settings bag");
+            let opened = crate::migrate::convert(&bag)
+                .and_then(crate::migrate::Converted::into_parts)
+                .and_then(|(cfg, _, _)| LdapModule::checked(cfg));
+            let refused = opened
+                .err()
+                .unwrap_or_else(|| panic!("{url}: a hostless URL opened"));
+            assert!(
+                refused.contains("settings.url") && refused.contains("names no host"),
+                "{url}: {refused}"
+            );
+        }
+    }
+
+    /// PROM-d5eb966f61c04b0e, PROM-bfbdd38d93b15aea, PROM-f5fc270f7231f24d: a nested length that overruns the
+    /// element holding it is refused immediately: the login fails closed on the one read that carried it,
+    /// without waiting for the bytes it promises, reading further, or sending anything more.
+    #[test]
+    fn promise_ldap_parser_refuses_an_overrunning_nested_length_immediately() {
+        let m = module("ldap://127.0.0.1", serde_json::json!({}));
+        for overrun in [
+            // The BindResponse claims 127 bytes inside a message that holds 3.
+            message(1, vec![0x61, 0x7f, 0x0a, 0x01, 0x00]),
+            // A long-form length far past the message.
+            message(
+                1,
+                vec![0x61, 0x84, 0x7f, 0xff, 0xff, 0xff, 0x0a, 0x01, 0x00],
+            ),
+            // An LDAPResult field overrunning its BindResponse.
+            message(1, ber::element(0x61, &[0x0a, 0x01, 0x00, 0x04, 0x40, 0x41])),
+        ] {
+            let replies = vec![overrun.clone(), bound_entry(2), done(2, 0)];
+            let run = login(&m, Directory::new(replies), "pw");
+            let text = outage(&run);
+            assert!(
+                text.contains("overruns its parent"),
+                "{overrun:02x?}: {text}"
+            );
+            assert_eq!(
+                run.dir.read_max.len(),
+                1,
+                "{overrun:02x?}: one read, no more"
+            );
+            assert_eq!(
+                run.dir.replies.len(),
+                2,
+                "{overrun:02x?}: the rest was never read"
+            );
+            assert_eq!(run.dir.written, bind(1, ALICE, "pw"), "{overrun:02x?}");
+            assert!(!run.reusable);
+        }
+    }
+
+    /// PROM-fc78fa9ab5c68963, PROM-bfbdd38d93b15aea, PROM-f5fc270f7231f24d: a reply one byte over 16 MiB is refused
+    /// from its header (its body is never read) and the login fails closed.
+    #[test]
+    fn promise_ldap_caps_inbound_replies_at_16_mib_refusing_one_just_over() {
+        let m = module("ldap://127.0.0.1", serde_json::json!({}));
+        let content = u32::try_from(ber::INBOUND_CAP - 6 + 1).expect("fits");
+        let mut header = vec![0x30, 0x84];
+        header.extend_from_slice(&content.to_be_bytes());
+        header.extend_from_slice(&[0x02, 0x01, 0x01]);
+        let replies = vec![header, vec![0; 64 * 1024], bound_entry(2), done(2, 0)];
+        let run = login(&m, Directory::new(replies), "pw");
+        let text = outage(&run);
+        assert!(text.contains("16 MiB inbound cap"), "{text}");
+        assert!(
+            text.contains(&(ber::INBOUND_CAP + 1).to_string()),
+            "the refusal names the stated size: {text}"
+        );
+        assert_eq!(run.dir.read_max.len(), 1, "refused from the header's read");
+        assert_eq!(run.dir.replies.len(), 3, "the body was never read");
+        assert_eq!(run.dir.written, bind(1, ALICE, "pw"));
+        assert!(!run.reusable);
+    }
+
+    /// PROM-fc78fa9ab5c68963: a reply of exactly 16 MiB is read whole and the login it answers goes on to admit
+    /// Alice.
+    #[test]
+    fn promise_ldap_reads_a_reply_of_exactly_16_mib() {
+        let m = module("ldap://127.0.0.1", serde_json::json!({}));
+        let at_cap = bind_response_of(ber::INBOUND_CAP);
+        // Handed over in 16 KiB reads, the size the plugin asks for.
+        let mut replies: Vec<Vec<u8>> = at_cap.chunks(16 * 1024).map(<[u8]>::to_vec).collect();
+        replies.extend([bound_entry(2), done(2, 0)]);
+        let run = login(&m, Directory::new(replies), "pw");
+        let Login::Identity(p) = run.login else {
+            panic!("a 16 MiB reply is within the cap: {:?}", run.login);
+        };
+        assert_eq!(
+            p.subject,
+            format!("ldap-v2:{LOCAL_NAMESPACE}:entryuuid:{UUID}")
+        );
+        assert!(run.dir.replies.is_empty(), "every reply was read");
+    }
+
+    /// PROM-e21f5e8d0373e3d1: a directory username and password is what admits a developer. Direct bind and
+    /// search-then-bind each bind as the user with exactly the submitted password and answer the user's subject
+    /// and groups; the wrong password is refused as a bad credential.
+    #[test]
+    fn promise_ldap_admits_a_directory_username_and_password_and_refuses_a_wrong_one() {
+        let groups = ["cn=Engineers,ou=g,dc=corp"];
+        let direct = module("ldap://127.0.0.1", serde_json::json!({}));
+        let dir = Directory::new(vec![
+            bind_response(1, 0),
+            entry_attrs(
+                2,
+                ALICE,
+                &[("memberOf", &groups[..]), ("entryUUID", &[UUID][..])],
+            ),
+            done(2, 0),
+        ]);
+        let run = login(&direct, dir, "alice-pw");
+        let Login::Identity(p) = run.login else {
+            panic!("direct bind admits alice: {:?}", run.login);
+        };
+        assert_eq!(
+            p.subject,
+            format!("ldap-v2:{LOCAL_NAMESPACE}:entryuuid:{UUID}")
+        );
+        assert_eq!(p.roles, ["Engineers"]);
+        assert!(has(&run.dir.written, &bind(1, ALICE, "alice-pw")));
+        let run = login(&direct, Directory::new(vec![bind_response(1, 49)]), "wrong");
+        assert_eq!(run.login, Login::BadCredential);
+        assert!(has(&run.dir.written, &bind(1, ALICE, "wrong")));
+
+        let search = search_module("ldap://127.0.0.1");
+        let dir = Directory::new(vec![
+            bind_response(1, 0),
+            bound_entry(2),
+            done(2, 0),
+            bind_response(3, 0),
+            entries(4, ALICE, &[("memberOf", "CN=eng,DC=x")]),
+            done(4, 0),
+            bind_response(5, 0),
+        ]);
+        let run = login(&search, dir, "alice-pw");
+        let Login::Identity(p) = run.login else {
+            panic!("search-then-bind admits alice: {:?}", run.login);
+        };
+        assert_eq!(
+            p.subject,
+            format!("ldap-v2:{LOCAL_NAMESPACE}:entryuuid:{UUID}")
+        );
+        assert_eq!(p.roles, ["eng"]);
+        assert!(has(&run.dir.written, &bind(3, ALICE, "alice-pw")));
+        let dir = Directory::new(vec![
+            bind_response(1, 0),
+            bound_entry(2),
+            done(2, 0),
+            bind_response(3, 49),
+        ]);
+        assert_eq!(login(&search, dir, "wrong").login, Login::BadCredential);
+    }
+}
