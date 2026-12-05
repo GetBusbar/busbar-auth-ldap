@@ -187,3 +187,59 @@ fn each_scheme_states_its_tls_mode() {
     assert_eq!(tls_flag(Security::StartTls), need_flag::TLS_INBAND);
     assert_eq!(tls_flag(Security::Plain), need_flag::TLS_NONE);
 }
+
+/// The rc1 promise suite's share of PROM-aa6d007e2154b8e1 that this plugin owns: LDAP signs in through Busbar's
+/// username and password form (a credential login, not a redirect), and of what that form hands the plugin only
+/// the username and the password are read.
+mod rc1_promises {
+    use super::*;
+    use busbar_plugin_sdk::typed::auth::{Auth, Facts, Methods};
+
+    /// PROM-aa6d007e2154b8e1: the plugin declares a login, and that login is the credential form.
+    #[test]
+    fn promise_ldap_declares_the_username_and_password_form_login() {
+        assert_eq!(<Ldap as Auth>::METHODS, Methods::LOGIN);
+        assert_eq!(<Ldap as Auth>::FACTS, Facts::LOGIN_CREDENTIAL);
+        assert_ne!(<Ldap as Auth>::FACTS, Facts::LOGIN_REDIRECT);
+    }
+
+    /// PROM-aa6d007e2154b8e1: of a submission carrying every other login record, the plugin reads the username
+    /// and the password alone; the rest neither changes the credential nor marks it unreadable.
+    #[test]
+    fn promise_ldap_reads_only_the_username_and_password_fields() {
+        let got = submitted(
+            [
+                LoginRecord::ReturnTo(b"/after"),
+                LoginRecord::RedirectUri(b"https://evil.example/cb"),
+                LoginRecord::StateKey(b"k"),
+                LoginRecord::Nonce(b"n"),
+                LoginRecord::CallbackQuery(b"code=x"),
+                LoginRecord::State(b"s"),
+                LoginRecord::Username(b"alice"),
+                LoginRecord::Connect(b"c"),
+                LoginRecord::Scope(b"admin"),
+                LoginRecord::Password(b"pw"),
+                LoginRecord::Other,
+            ]
+            .into_iter(),
+        );
+        assert_eq!(got.username, Some("alice"));
+        assert_eq!(
+            got.password.as_ref().map(|p| p.as_slice()),
+            Some(&b"pw"[..])
+        );
+        assert!(got.unreadable.is_none());
+
+        let without = submitted(
+            [
+                LoginRecord::ReturnTo(b"/after"),
+                LoginRecord::State(b"s"),
+                LoginRecord::Nonce(b"n"),
+                LoginRecord::Other,
+            ]
+            .into_iter(),
+        );
+        assert!(without.username.is_none() && without.password.is_none());
+        assert!(without.unreadable.is_none());
+    }
+}
