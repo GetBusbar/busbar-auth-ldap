@@ -37,44 +37,98 @@ pub fn roles_from_group_dns(group_dns: &[String], mode: RoleFrom) -> Vec<String>
 /// The most roles one call maps: one past the group cap, so the module still sees a truncation.
 const MAX_ROLES: usize = crate::MAX_GROUP_VALUES + 1;
 
-/// Map the raw group-membership DN values off the directory to role strings,
-/// honoring [`RoleFrom`], de-duplicated and order-preserving, appended to the caller's `out` (the
-/// list the identity carries). The module hands it the values borrowed from the directory's entry,
-/// so a group DN is never copied before it becomes its role. A CN is unescaped into the login's one buffer ([`crate::notes::Notes::cn_buffer`], cleared per
-/// value) and copied out once at its exact size, so a role is one allocation with no spare room.
+/// [`crate::Identity::map_roles`] appending to `out` (the tests' form).
+#[cfg(test)]
 pub(crate) fn roles_of<'a>(
     group_dns: impl Iterator<Item = &'a str>,
     mode: RoleFrom,
     out: &mut Vec<String>,
     notes: &mut crate::notes::Notes,
 ) {
-    let mut omitted = 0_usize;
-    for dn in group_dns.take(MAX_ROLES) {
-        let role = match mode {
-            RoleFrom::Cn => {
-                let scratch = notes.cn_buffer();
-                if first_cn_into(dn, scratch) && !scratch.is_empty() {
-                    crate::owned(scratch)
-                } else {
+    let mut identity = crate::Identity {
+        subject: String::new(),
+        roles: std::mem::take(out),
+    };
+    identity.map_roles(group_dns, mode, notes);
+    *out = identity.roles;
+}
+
+impl crate::Identity {
+    /// Map the raw group-membership DN values off the directory to role strings, honoring [`RoleFrom`],
+    /// de-duplicated and order-preserving, appended to the identity's roles. The module hands it the values
+    /// borrowed from the directory's entry, so a group DN is never copied before it becomes its role. A CN is
+    /// unescaped into the login's one buffer ([`crate::notes::Notes::cn_buffer`], cleared per value) and
+    /// copied once, at its exact size, into the roles that keep it: a role is one allocation with no spare
+    /// room, and no other.
+    pub(crate) fn map_roles<'a>(
+        &mut self,
+        group_dns: impl Iterator<Item = &'a str>,
+        mode: RoleFrom,
+        notes: &mut crate::notes::Notes,
+    ) {
+        let mut omitted = 0_usize;
+        for dn in group_dns.take(MAX_ROLES) {
+            match mode {
+                RoleFrom::Cn => {
+                    let scratch = notes.cn_buffer();
+                    if first_cn_into(dn, scratch) && !scratch.is_empty() {
+                        #[cfg(test)]
+                        crate::counts::copied(scratch);
+                        self.roles.push(String::from(scratch.as_str()));
+                        continue;
+                    }
                     // A memberOf value with no usable CN (no CN RDN, or an empty one) falls back
                     // to the whole trimmed value so membership is never silently dropped.
-                    crate::owned(dn.trim())
+                    let whole = dn.trim();
+                    if whole.is_empty() {
+                        omitted += 1;
+                    } else {
+                        #[cfg(test)]
+                        crate::counts::copied(whole);
+                        self.roles.push(String::from(whole));
+                    }
+                }
+                RoleFrom::Dn => {
+                    let whole = dn.trim();
+                    if whole.is_empty() {
+                        omitted += 1;
+                    } else {
+                        self.push_folded(whole);
+                    }
                 }
             }
-            RoleFrom::Dn => crate::folded(dn.trim()),
-        };
-        if role.is_empty() {
-            omitted += 1;
-        } else {
-            out.push(role);
+        }
+        dedup_keeping_first(&mut self.roles);
+        if omitted > 0 {
+            notes.warn(
+                "empty-group-role",
+                format_args!("{omitted} group values map to an empty role and were omitted"),
+            );
         }
     }
-    dedup_keeping_first(out);
-    if omitted > 0 {
-        notes.warn(
-            "empty-group-role",
-            format_args!("{omitted} group values map to an empty role and were omitted"),
-        );
+
+    /// `s` folded to lower case exactly as `str::to_lowercase` folds it (Unicode rules, final sigma included),
+    /// appended to the roles as its one copy: an ASCII value is lowered in place, any other char by char as
+    /// `str::to_lowercase` lowers it, but for a capital sigma, whose final form reads the letters around it
+    /// ([`crate::cold::sigma_folded`]).
+    pub(crate) fn push_folded(&mut self, s: &str) {
+        if s.is_ascii() {
+            #[cfg(test)]
+            crate::counts::copied(s);
+            self.roles.push(String::from(s));
+            if let Some(role) = self.roles.last_mut() {
+                role.make_ascii_lowercase();
+            }
+        } else if s.contains('Σ') {
+            self.roles.push(crate::cold::sigma_folded(s));
+        } else {
+            self.roles.push(String::with_capacity(s.len()));
+            if let Some(role) = self.roles.last_mut() {
+                for c in s.chars() {
+                    role.extend(c.to_lowercase());
+                }
+            }
+        }
     }
 }
 

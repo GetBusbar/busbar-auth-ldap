@@ -72,7 +72,7 @@ impl Notes {
         self.put(level::DEBUG, reason, text);
     }
 
-    /// The login's CN buffer: the group mapping unescapes each CN into it ([`crate::groups::roles_of`]).
+    /// The login's CN buffer: the group mapping unescapes each CN into it ([`crate::Identity::map_roles`]).
     pub(crate) fn cn_buffer(&mut self) -> &mut String {
         &mut self.cn
     }

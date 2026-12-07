@@ -138,8 +138,22 @@ pub(crate) mod groups;
 pub(crate) mod ldap;
 // The cold sibling of the marked modules.
 pub(crate) mod cold;
-// The login orchestration, as dev kept it in the crate root: outside the request-path marker until its per-login
-// outputs (DN, filter, subject, roles, kept copies) move into reused buffers (BP02/BP03, pipeline 71276 job 298615).
+// busbar:request-path
+#[cfg_attr(
+    not(test),
+    deny(
+        clippy::disallowed_macros,
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        clippy::redundant_clone,
+        clippy::format_push_string,
+        clippy::needless_collect,
+        clippy::or_fun_call,
+        clippy::needless_pass_by_value,
+        clippy::allow_attributes,
+        clippy::allow_attributes_without_reason
+    )
+)]
 pub(crate) mod login;
 pub(crate) mod migrate;
 // busbar:request-path
@@ -161,11 +175,9 @@ pub(crate) mod migrate;
 pub(crate) mod notes;
 use busbar_plugin_sdk::secure::SecureVec;
 pub(crate) use cold::error_text;
-pub(crate) use login::{
-    attribute_type, folded, is_binary_attribute, owned, validate_service_password,
-};
+pub(crate) use login::{attribute_type, is_binary_attribute, validate_service_password};
 #[cfg(test)]
-pub(crate) use login::{group_read_entries, is_outage};
+pub(crate) use login::{folded, group_read_entries, is_outage};
 
 /// Test-only counter for the per-login work WASTE-AUTH-SECRETS W6 bounds: filter renders, on this
 /// thread.
@@ -195,6 +207,13 @@ pub(crate) mod counts {
 
     pub(crate) fn copy() {
         COPIES.with(|c| c.set(c.get() + 1));
+    }
+
+    /// One owned copy of `s` the login keeps, counted when it holds any text.
+    pub(crate) fn copied(s: &str) {
+        if !s.is_empty() {
+            copy();
+        }
     }
 }
 
@@ -609,7 +628,9 @@ impl LdapModule {
     pub(crate) fn checked(cfg: LdapConfig) -> Result<Self, String> {
         let url = conversation::read_url(&cfg.url, cfg.start_tls)
             .map_err(|why| error_text(&format_args!("settings.url: {why}")))?;
-        let (host, port, security) = (owned(url.host), url.port, url.security);
+        #[cfg(test)]
+        counts::copied(url.host);
+        let (host, port, security) = (String::from(url.host), url.port, url.security);
         let subject_prefix = subject_prefix(&host, &cfg.base_dn);
         let absent_dn = absent_user_dn(&cfg.base_dn);
         let subject_ids = subject_ids(&cfg.subject_attribute);

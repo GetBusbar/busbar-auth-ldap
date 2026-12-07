@@ -459,13 +459,9 @@ pub struct Message {
     pub reply: Reply,
 }
 
-fn text(bytes: &[u8], what: &'static str) -> Result<String, BerError> {
-    std::str::from_utf8(bytes)
-        .map(crate::owned)
-        .map_err(|_| BerError::Malformed(what))
-}
-
-fn lossy_text(bytes: &[u8], budget: &mut usize) -> Result<String, BerError> {
+/// The length of `bytes` read as text with each invalid UTF-8 sequence replaced by U+FFFD, as
+/// `String::from_utf8_lossy` reads it: what the text costs the decode budget.
+fn lossy_len(bytes: &[u8]) -> usize {
     let mut remaining = bytes;
     let mut len = 0;
     loop {
@@ -483,12 +479,38 @@ fn lossy_text(bytes: &[u8], budget: &mut usize) -> Result<String, BerError> {
             }
         }
     }
-    charge(budget, len)?;
-    // Text that is UTF-8 already is copied once; repaired text is the one String the repair made.
-    Ok(match String::from_utf8_lossy(bytes) {
-        Cow::Borrowed(valid) => crate::owned(valid),
-        Cow::Owned(repaired) => repaired,
-    })
+    len
+}
+
+impl LdapResult {
+    /// The result's matched DN and diagnostic, each charged to `budget` and kept in its own field: text that is
+    /// UTF-8 already is copied once, at its exact size; repaired text is the one String the repair made.
+    fn keep_texts(
+        &mut self,
+        matched: &[u8],
+        diag: &[u8],
+        budget: &mut usize,
+    ) -> Result<(), BerError> {
+        charge(budget, lossy_len(matched))?;
+        self.matched = match String::from_utf8_lossy(matched) {
+            Cow::Borrowed(valid) => {
+                #[cfg(test)]
+                crate::counts::copied(valid);
+                String::from(valid)
+            }
+            Cow::Owned(repaired) => repaired,
+        };
+        charge(budget, lossy_len(diag))?;
+        self.text = match String::from_utf8_lossy(diag) {
+            Cow::Borrowed(valid) => {
+                #[cfg(test)]
+                crate::counts::copied(valid);
+                String::from(valid)
+            }
+            Cow::Owned(repaired) => repaired,
+        };
+        Ok(())
+    }
 }
 
 /// An LDAPResult's three leading components and the remaining optional fields.
@@ -501,16 +523,13 @@ fn ldap_result<'a>(
         .map_err(|_| BerError::Malformed("a result code out of range"))?;
     let (matched, rest) = ber::expect(rest, ber::OCTET_STRING, "a result without its matched DN")?;
     let (diag, rest) = ber::expect(rest, ber::OCTET_STRING, "a result without its diagnostic")?;
-    let matched = lossy_text(matched, budget)?;
-    let diag = lossy_text(diag, budget)?;
-    Ok((
-        LdapResult {
-            rc,
-            matched,
-            text: diag,
-        },
-        rest,
-    ))
+    let mut result = LdapResult {
+        rc,
+        matched: String::new(),
+        text: String::new(),
+    };
+    result.keep_texts(matched, diag, budget)?;
+    Ok((result, rest))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -586,12 +605,11 @@ fn entry(
 ) -> Result<Entry, BerError> {
     let (dn, rest) = ber::expect(content, ber::OCTET_STRING, "an entry without its DN")?;
     charge(budget, dn.len())?;
-    let dn = text(dn, "an entry DN that is not UTF-8")?;
+    let dn = std::str::from_utf8(dn)
+        .map_err(|_| BerError::Malformed("an entry DN that is not UTF-8"))?;
     let (mut list, _) = ber::expect(rest, ber::SEQUENCE, "an entry without its attributes")?;
-    let mut found = Entry {
-        dn,
-        ..Entry::default()
-    };
+    let mut found = Entry::default();
+    found.keep_dn(dn);
     while !list.is_empty() {
         let (Tlv { tag, content }, next) = ber::read(list)?;
         list = next;
@@ -603,24 +621,41 @@ fn entry(
         charge(budget, name.len())?;
         let name = std::str::from_utf8(name)
             .map_err(|_| BerError::Malformed("an attribute type that is not UTF-8"))?;
-        let (mut vals, _) = ber::expect(rest, ber::SET, "an attribute without its values")?;
+        let (vals, _) = ber::expect(rest, ber::SET, "an attribute without its values")?;
+        found.read_attribute(name, vals, budget, warned, notes, wanted)?;
+    }
+    Ok(found)
+}
+
+impl Entry {
+    /// The entry's DN, copied once at its exact size into the entry that keeps it.
+    fn keep_dn(&mut self, dn: &str) {
+        #[cfg(test)]
+        crate::counts::copied(dn);
+        self.dn = String::from(dn);
+    }
+
+    /// One attribute of the entry: its values (`vals`, a SET) read within `budget`, kept only when
+    /// `wanted` names the attribute, each copied once at its exact size into the entry's own list.
+    fn read_attribute(
+        &mut self,
+        name: &str,
+        mut vals: &[u8],
+        budget: &mut usize,
+        warned: &mut u32,
+        notes: &mut Notes,
+        wanted: &dyn Fn(&str) -> bool,
+    ) -> Result<(), BerError> {
         // The name is copied once, for the map's own key (only when it is new and wanted); the
         // warn lines below read the borrowed one. The key is kept even when every value is then
         // dropped: the attribute was on the entry, and the subject reads presence from the key.
-        let mut values = if wanted(name) {
-            if !found.attrs.contains_key(name) {
-                found.attrs.insert(crate::owned(name), Vec::new());
-            }
-            Some(
-                found
-                    .attrs
-                    .get_mut(name)
-                    .ok_or(BerError::Malformed("an attribute type"))?,
-            )
-        } else {
-            None
-        };
-        // How many values the attribute keeps (or, unwanted, would keep): the cap counts them.
+        // An attribute the operation does not want is never a key, so it has no values here.
+        if wanted(name) && !self.attrs.contains_key(name) {
+            #[cfg(test)]
+            crate::counts::copied(name);
+            self.attrs.insert(String::from(name), Vec::new());
+        }
+        let mut values = self.attrs.get_mut(name);
         let mut held = values.as_ref().map_or(0, |v| v.len());
         if let Some(values) = values.as_mut() {
             let room = MAX_VALUES_KEPT.saturating_sub(held);
@@ -659,7 +694,9 @@ fn entry(
                 Ok(s) if held < MAX_VALUES_KEPT => {
                     charge(budget, s.len())?;
                     if let Some(values) = values.as_mut() {
-                        values.push(crate::owned(s));
+                        #[cfg(test)]
+                        crate::counts::copied(s);
+                        values.push(String::from(s));
                     }
                     held += 1;
                 }
@@ -688,8 +725,8 @@ fn entry(
                 ),
             );
         }
+        Ok(())
     }
-    Ok(found)
 }
 
 /// Count values that fit the remaining attribute slots and decoding budget.

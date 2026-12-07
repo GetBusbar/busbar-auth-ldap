@@ -29,20 +29,28 @@ pub(crate) fn is_binary_attribute(description: &str) -> bool {
 }
 
 impl LdapModule {
-    /// Expand `bind_dn_template` with a validated username. Returns `Err` if the username contains
-    /// characters that would break out of a DN component (LDAP injection defense).
-    pub(crate) fn bind_dn_for(&self, username: &str) -> Result<String, &'static str> {
+    /// Expand `bind_dn_template` with a validated username into `dn`, the plan's own (empty) text. Returns
+    /// `Err`, writing nothing, if the username contains characters that would break out of a DN component
+    /// (LDAP injection defense).
+    pub(crate) fn bind_dn_into(&self, username: &str, dn: &mut String) -> Result<(), &'static str> {
         let safe = groups::validate_username(username)?;
         // The template with the username written into each placeholder, as `str::replace` writes it.
         let template = self.cfg.bind_dn_template.as_str();
-        let mut dn = String::with_capacity(template.len() + safe.len());
+        dn.reserve_exact(template.len() + safe.len());
         let mut parts = template.split("{username}");
         dn.push_str(parts.next().unwrap_or_default());
         for part in parts {
             dn.push_str(safe);
             dn.push_str(part);
         }
-        Ok(dn)
+        Ok(())
+    }
+
+    /// [`Self::bind_dn_into`] into a DN of its own (the tests' form).
+    #[cfg(test)]
+    pub(crate) fn bind_dn_for(&self, username: &str) -> Result<String, &'static str> {
+        let mut dn = String::new();
+        self.bind_dn_into(username, &mut dn).map(|()| dn)
     }
 }
 
@@ -84,19 +92,22 @@ impl LdapModule {
             }
             #[cfg(test)]
             counts::filter_render();
-            // The template with the username escaped into each placeholder, written once into the one
-            // String the filter is: no escaped copy of the username is made apart.
-            let mut filter = String::with_capacity(filter_tpl.len() + username.len());
+            // The template with the username escaped into each placeholder, written once into the plan's
+            // own text: no escaped copy of the username is made apart.
+            let mut plan =
+                LoginPlan::Search(String::with_capacity(filter_tpl.len() + username.len()));
+            let filter = plan.text_mut();
             let mut parts = filter_tpl.split("{username}");
             filter.push_str(parts.next().unwrap_or_default());
             for part in parts {
-                groups::escape_into(&mut filter, username);
+                groups::escape_into(filter, username);
                 filter.push_str(part);
             }
-            LoginPlan::Search(filter)
+            plan
         } else {
-            match self.bind_dn_for(username) {
-                Ok(dn) => LoginPlan::Direct(dn),
+            let mut plan = LoginPlan::Direct(String::new());
+            match self.bind_dn_into(username, plan.text_mut()) {
+                Ok(()) => plan,
                 Err(reason) => {
                     notes.info(
                         "bad-username",
@@ -205,35 +216,24 @@ pub(crate) fn group_read_entries(read: Result<Found, Io>) -> Result<Found, BindE
     Ok(entries)
 }
 
-/// `s` as an owned String of exactly its length: the one copy of directory or submitted text a
-/// login keeps past the bytes it was read from.
-pub(crate) fn owned(s: &str) -> String {
-    #[cfg(test)]
-    if !s.is_empty() {
-        counts::copy();
-    }
-    let mut out = String::with_capacity(s.len());
-    out.push_str(s);
-    out
+/// `s` folded to lower case exactly as `str::to_lowercase` folds it, as a role of its own (the tests' form of
+/// [`Identity::push_folded`]).
+#[cfg(test)]
+pub(crate) fn folded(s: &str) -> String {
+    let mut identity = Identity {
+        subject: String::new(),
+        roles: Vec::new(),
+    };
+    identity.push_folded(s);
+    identity.roles.pop().unwrap_or_default()
 }
 
-/// `s` folded to lower case exactly as `str::to_lowercase` folds it (Unicode rules, final sigma
-/// included), in its one copy: an ASCII value is lowered in place, any other char by char as
-/// `str::to_lowercase` lowers it, but for a capital sigma, whose final form reads the letters around it
-/// ([`cold::sigma_folded`]).
-pub(crate) fn folded(s: &str) -> String {
-    if s.is_ascii() {
-        let mut out = owned(s);
-        out.make_ascii_lowercase();
-        out
-    } else if s.contains('Σ') {
-        cold::sigma_folded(s)
-    } else {
-        let mut out = String::with_capacity(s.len());
-        for c in s.chars() {
-            out.extend(c.to_lowercase());
+impl LoginPlan {
+    /// The plan's own text: the bind DN (direct bind) or the rendered search filter (search-then-bind).
+    pub(crate) fn text_mut(&mut self) -> &mut String {
+        match self {
+            Self::Direct(text) | Self::Search(text) => text,
         }
-        out
     }
 }
 
@@ -346,8 +346,12 @@ impl LdapModule {
         // or direct bind's read of the bound entry). Until then, why there is none.
         let attribute = self.cfg.subject_attribute.as_str();
         let ids = self.subject_ids;
-        let mut subject = String::with_capacity(self.subject_prefix.len() + 48);
-        subject.push_str(&self.subject_prefix);
+        // The identity the login answers is built in place: the subject in its own field, the roles in theirs.
+        let mut identity = Identity {
+            subject: String::with_capacity(self.subject_prefix.len() + 48),
+            roles: Vec::new(),
+        };
+        identity.subject.push_str(&self.subject_prefix);
         let mut id: Result<(), &'static str> =
             Err("absent: the read of the user's entry answered no entry");
         let service_dn = self.cfg.bind_service_dn.as_deref().unwrap_or("");
@@ -375,7 +379,7 @@ impl LdapModule {
 
                 match entries {
                     [entry] if !entry.dn.trim().is_empty() => {
-                        id = immutable_id_into(&mut subject, entry, ids);
+                        id = immutable_id_into(&mut identity.subject, entry, ids);
                         &entry.dn
                     }
                     _ => {
@@ -480,7 +484,6 @@ impl LdapModule {
             );
         }
 
-        let mut roles = Vec::new();
         if entries.is_empty() && refused.is_none() {
             ldap.note().warn(
                 "no-entry",
@@ -493,7 +496,7 @@ impl LdapModule {
         }
         if let Some(entry) = entries.first() {
             if direct {
-                id = immutable_id_into(&mut subject, entry, ids);
+                id = immutable_id_into(&mut identity.subject, entry, ids);
             }
 
             // The group attribute's descriptions (the directory may split it by `;range=`), in the order of
@@ -549,14 +552,13 @@ impl LdapModule {
                 );
             }
             // Each group value becomes its role string (its own allocation) once.
-            roles.reserve(count.min(MAX_GROUP_VALUES));
-            groups::roles_of(
+            identity.roles.reserve(count.min(MAX_GROUP_VALUES));
+            identity.map_roles(
                 attributes()
                     .flat_map(|(_, values)| values)
                     .map(String::as_str)
                     .take(MAX_GROUP_VALUES),
                 self.cfg.role_from,
-                &mut roles,
                 ldap.note(),
             );
         }
@@ -574,6 +576,6 @@ impl LdapModule {
             );
             return Err(BindError::InvalidCredentials);
         }
-        Ok(Identity { subject, roles })
+        Ok(identity)
     }
 }
