@@ -49,6 +49,7 @@ client can also call the `login` step directly with a username and password. The
 identity-providers:
   corp-ldap:                 # the NAME is the instance; `module:` is the plugin behind it
     module: ldap
+    private_reach: ["tcp://ad.corp.example:636"]   # a directory on a private address: its exact host:port
     settings:
       url: "ldaps://ad.corp.example:636"
       bind_dn_template: "cn={username},cn=users,dc=corp,dc=example"
@@ -61,6 +62,10 @@ identity-providers:
 auth:
   chain: [keys]
 ```
+
+A directory on a private, loopback or cluster address (the usual case) is reached only through the instance's
+`private_reach`, which lists each server's exact `tcp://host:port` (core's key beside `module`, never in
+`settings`); without it the bind is refused with BUSBAR-5051.
 
 Group-to-role mapping is keyed by that same provider name:
 
@@ -105,6 +110,7 @@ identity-providers:
   corp-ldap:
     module: ldap
     insecure_transport: { accept: plaintext, reason: "lab directory, no TLS" }
+    private_reach: ["tcp://ldap.lab.example:389"]
     settings:
       url: ldap://ldap.lab.example:389
 ```
