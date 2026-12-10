@@ -440,8 +440,9 @@ impl LdapModule {
             return Err(BindError::Rejected { rc });
         }
 
-        // Direct bind resolved the user with no search, so its one read of the bound entry asks for the
-        // immutable id (each `auto` may key on) beside the groups; search-then-bind read it in the user search.
+        // Always ask for the immutable id(s) beside the groups on the post-bind base read:
+        // direct bind resolves the subject here, and search-then-bind verifies continuity against
+        // the pre-bind id so a reassigned DN cannot authenticate as the previous account.
         let direct = matches!(plan, LoginPlan::Direct(_));
         let mut asked = [self.cfg.group_attr.as_str(); 1 + SUBJECT_ID_COUNT];
         asked[1..=ids.len()].copy_from_slice(ids);
@@ -451,11 +452,7 @@ impl LdapModule {
                 user_dn,
                 SearchScope::Base,
                 "(objectClass=*)",
-                if direct {
-                    &asked[..=ids.len()]
-                } else {
-                    &asked[..1]
-                },
+                &asked[..=ids.len()],
             )
             .await
         {
@@ -497,6 +494,25 @@ impl LdapModule {
         if let Some(entry) = entries.first() {
             if direct {
                 id = immutable_id_into(&mut identity.subject, entry, ids);
+            } else if id.is_ok() {
+                let prefix_len = self.subject_prefix.len();
+                let pre_len = identity.subject.len();
+                match immutable_id_into(&mut identity.subject, entry, ids) {
+                    Ok(()) => {
+                        let matched =
+                            identity.subject[prefix_len..pre_len] == identity.subject[pre_len..];
+                        identity.subject.truncate(pre_len);
+                        if !matched {
+                            id = Err(
+                                "changed between the user search and the user bind (the DN was reassigned)",
+                            );
+                        }
+                    }
+                    Err(why) => {
+                        identity.subject.truncate(pre_len);
+                        id = Err(why);
+                    }
+                }
             }
 
             // The group attribute's descriptions (the directory may split it by `;range=`), in the order of
@@ -560,6 +576,10 @@ impl LdapModule {
                     .take(MAX_GROUP_VALUES),
                 self.cfg.role_from,
                 ldap.note(),
+            );
+        } else if !direct && id.is_ok() {
+            id = Err(
+                "absent: the post-bind read of the user's entry answered no entry (an ACL may hide it)",
             );
         }
 

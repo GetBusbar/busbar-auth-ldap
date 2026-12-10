@@ -782,6 +782,9 @@ struct FakeLdap {
     /// The Base (group read) search answers no entry at all (an ACL hiding the bound user's own
     /// entry).
     base_empty: bool,
+    /// The Base (group read) search omits every subject attribute (an ACL hiding the immutable id
+    /// from the bound user).
+    base_no_subject: bool,
     /// The UNBIND fails (a directory that drops the connection after the group read).
     unbind_err: bool,
     /// The DN the Base (group read) search answers its entry under, as the directory spells it;
@@ -912,7 +915,22 @@ impl LdapBackend for FakeLdap {
                         .unwrap_or_default(),
                     attrs,
                 };
-                self.with_subject(&mut entry, attrs_asked);
+                if !self.base_no_subject {
+                    if self.entry_dn.is_none() && self.search_entries.len() == 1 {
+                        for asked in attrs_asked {
+                            if fake_subject_value(asked).is_some()
+                                && !entry.attrs.keys().any(|k| k.eq_ignore_ascii_case(asked))
+                            {
+                                for (k, v) in &self.search_entries[0].attrs {
+                                    if crate::attribute_type(k).eq_ignore_ascii_case(asked) {
+                                        entry.attrs.insert(k.clone(), v.clone());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    self.with_subject(&mut entry, attrs_asked);
+                }
                 Ok(crate::Found::from([entry]))
             }
         }
@@ -1103,7 +1121,12 @@ fn successful_bind_identifies_with_roles_and_normalized_id() {
             (
                 "CN=Alice,OU=People,DC=corp,DC=example".to_string(),
                 "base",
-                vec!["memberOf".to_string()],
+                vec![
+                    "memberOf".to_string(),
+                    "entryUUID".to_string(),
+                    "objectGUID".to_string(),
+                    "nsUniqueId".to_string(),
+                ],
             ),
         ]
     );
@@ -1315,8 +1338,8 @@ fn the_subject_names_neither_the_typed_username_nor_the_dn() {
     }
 }
 
-/// A group read that answers no entry: search-then-bind keeps the subject it read in the user search (the
-/// login carries no roles); direct bind, which reads the id in that read, has none and is refused.
+/// A group read that answers no entry refuses both direct bind and search-then-bind: continuity of
+/// the bound entry's immutable id cannot be established when the post-bind read returns no entry.
 #[test]
 fn with_no_group_entry_only_search_then_bind_has_its_subject() {
     let m = LdapModule::new(base_cfg()).unwrap();
@@ -1338,12 +1361,10 @@ fn with_no_group_entry_only_search_then_bind_has_its_subject() {
         base_empty: true,
         ..Default::default()
     };
-    let p = m.bind_and_identify_on(&mut fake, "jsmith", "pw").unwrap();
-    assert_eq!(
-        p.subject,
-        format!("ldap-v2:{AD_NAMESPACE}:entryuuid:{FAKE_UUID}")
-    );
-    assert!(p.roles.is_empty());
+    assert!(matches!(
+        m.bind_and_identify_on(&mut fake, "jsmith", "pw"),
+        Err(BindError::InvalidCredentials)
+    ));
 }
 
 /// An oversized `memberOf` is capped so a hostile directory cannot exhaust memory.
@@ -1886,8 +1907,8 @@ fn direct_bind_unknown_user_and_wrong_password_get_the_same_answer() {
     assert_eq!(run(32), wrong, "noSuchObject answers as invalidCredentials");
 }
 
-/// A group read the bound user's ACL hides answers no entry: search-then-bind (whose subject the user search
-/// read) stands with no roles and says so at warn.
+/// A group read the bound user's ACL hides answers no entry: it is noted at warn and refused
+/// because post-bind immutable-id continuity cannot be established.
 #[test]
 fn a_group_read_with_no_entry_is_noted() {
     let m = LdapModule::new(search_cfg()).unwrap();
@@ -1897,11 +1918,76 @@ fn a_group_read_with_no_entry_is_noted() {
         group_attr: "memberOf".to_string(),
         ..Default::default()
     };
-    let p = m
-        .bind_and_identify_on(&mut fake, "alice", "pw")
-        .expect("binds");
-    assert!(p.roles.is_empty());
+    assert!(matches!(
+        m.bind_and_identify_on(&mut fake, "alice", "pw"),
+        Err(BindError::InvalidCredentials)
+    ));
     assert!(fake.notes.contains("no-entry"), "{:?}", fake.notes.lines());
+    assert!(
+        fake.notes.contains("no-subject"),
+        "{:?}",
+        fake.notes.lines()
+    );
+}
+
+/// Search-mode login verifies immutable-id continuity across the bind: if the DN was reassigned
+/// between the user search and the user bind, or if an ACL hides the immutable id on the post-bind
+/// base read, the login is refused instead of issuing the pre-bind account's subject.
+#[test]
+fn search_mode_refuses_reassigned_dn_or_hidden_post_bind_id() {
+    let m = LdapModule::new(search_cfg()).unwrap();
+    let alice = "CN=Alice,OU=People,DC=corp,DC=example";
+    let pre_uuid = "11111111-2222-4333-8444-555555555555";
+    let post_uuid = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+
+    // DN reassigned to a different entry between search and bind.
+    let mut reassigned = FakeLdap {
+        search_entries: vec![entry_with(alice, "entryUUID", &[pre_uuid])],
+        extra_attrs: vec![("entryUUID".to_string(), vec![post_uuid.to_string()])],
+        group_attr: "memberOf".to_string(),
+        ..Default::default()
+    };
+    assert!(matches!(
+        m.bind_and_identify_on(&mut reassigned, "alice", "pw"),
+        Err(BindError::InvalidCredentials)
+    ));
+    assert!(
+        reassigned.notes.contains("no-subject"),
+        "{:?}",
+        reassigned.notes.lines()
+    );
+
+    // ACL hides the immutable id from the bound user on the post-bind read.
+    let mut hidden = FakeLdap {
+        search_entries: vec![entry_with(alice, "entryUUID", &[pre_uuid])],
+        base_no_subject: true,
+        group_attr: "memberOf".to_string(),
+        ..Default::default()
+    };
+    assert!(matches!(
+        m.bind_and_identify_on(&mut hidden, "alice", "pw"),
+        Err(BindError::InvalidCredentials)
+    ));
+    assert!(
+        hidden.notes.contains("no-subject"),
+        "{:?}",
+        hidden.notes.lines()
+    );
+
+    // Same immutable id (case-insensitively) establishes continuity and succeeds.
+    let mut same = FakeLdap {
+        search_entries: vec![entry_with(alice, "entryUUID", &[pre_uuid])],
+        extra_attrs: vec![("entryUUID".to_string(), vec![pre_uuid.to_ascii_uppercase()])],
+        group_attr: "memberOf".to_string(),
+        ..Default::default()
+    };
+    let p = m
+        .bind_and_identify_on(&mut same, "alice", "pw")
+        .expect("matching post-bind immutable id succeeds");
+    assert_eq!(
+        p.subject,
+        format!("ldap-v2:{AD_NAMESPACE}:entryuuid:{pre_uuid}")
+    );
 }
 
 /// A search-then-bind connection a pool handed back already bound as the service account skips the service bind
