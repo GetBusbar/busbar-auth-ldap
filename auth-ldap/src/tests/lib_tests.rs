@@ -2755,3 +2755,72 @@ fn auto_direct_bind_asks_for_every_id_beside_the_groups() {
         ["memberOf", "entryUUID", "objectGUID", "nsUniqueId"]
     );
 }
+
+#[test]
+fn sonic_rs_buffered_number_deserialization_handles_secret_slots() {
+    use serde::Deserialize;
+
+    let value: sonic_rs::Value = sonic_rs::from_str(
+        r#"{
+            "url": "ldaps://ad.corp.example:636",
+            "bind_dn_template": "uid={username},ou=people,dc=corp,dc=example",
+            "base_dn": "dc=corp,dc=example",
+            "bind_service_password": {"$secret": 42}
+        }"#,
+    )
+    .expect("sonic_rs::Value parses");
+    let cfg: LdapConfig = sonic_rs::from_value(&value).expect("LdapConfig from sonic_rs::Value");
+    assert!(matches!(
+        cfg.bind_service_password,
+        Some(crate::ServicePassword::Handle(crate::SecretSlot { n: 42 }))
+    ));
+
+    let num_map = serde::de::value::MapDeserializer::<_, serde::de::value::Error>::new(
+        [(sonic_rs::NUMBER_TOKEN, "42")].into_iter(),
+    );
+    let handle_map = serde::de::value::MapDeserializer::<_, serde::de::value::Error>::new(
+        [("$secret", num_map)].into_iter(),
+    );
+    let parsed = crate::ServicePassword::deserialize(handle_map).expect("buffered number slot");
+    assert!(matches!(
+        parsed,
+        crate::ServicePassword::Handle(crate::SecretSlot { n: 42 })
+    ));
+
+    let mut raw_number_de = sonic_rs::Deserializer::from_str("42").use_rawnumber();
+    let err =
+        crate::ServicePassword::deserialize(&mut raw_number_de).expect_err("bare number refused");
+    assert!(err.to_string().contains("invalid type"), "{err}");
+
+    let bare_num_map = serde::de::value::MapDeserializer::<_, serde::de::value::Error>::new(
+        [(sonic_rs::NUMBER_TOKEN, "42")].into_iter(),
+    );
+    let err = crate::ServicePassword::deserialize(bare_num_map)
+        .expect_err("buffered bare number refused");
+    assert!(err.to_string().contains("invalid type"), "{err}");
+
+    let overflow_num_map = serde::de::value::MapDeserializer::<_, serde::de::value::Error>::new(
+        [(sonic_rs::NUMBER_TOKEN, "5368709120")].into_iter(),
+    );
+    let overflow_handle = serde::de::value::MapDeserializer::<_, serde::de::value::Error>::new(
+        [("$secret", overflow_num_map)].into_iter(),
+    );
+    assert!(crate::ServicePassword::deserialize(overflow_handle).is_err());
+
+    let extra_num_map = serde::de::value::MapDeserializer::<_, serde::de::value::Error>::new(
+        [(sonic_rs::NUMBER_TOKEN, "42"), ("extra", "1")].into_iter(),
+    );
+    let extra_handle = serde::de::value::MapDeserializer::<_, serde::de::value::Error>::new(
+        [("$secret", extra_num_map)].into_iter(),
+    );
+    assert!(crate::ServicePassword::deserialize(extra_handle).is_err());
+
+    let spoofed_key = sonic_rs::NUMBER_TOKEN.to_string();
+    let spoofed_num_map = serde::de::value::MapDeserializer::<_, serde::de::value::Error>::new(
+        [(spoofed_key.as_str(), "42")].into_iter(),
+    );
+    let spoofed_handle = serde::de::value::MapDeserializer::<_, serde::de::value::Error>::new(
+        [("$secret", spoofed_num_map)].into_iter(),
+    );
+    assert!(crate::ServicePassword::deserialize(spoofed_handle).is_err());
+}
