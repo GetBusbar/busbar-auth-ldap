@@ -707,11 +707,74 @@ fn a_host_failure_during_service_rebind_keeps_the_login() {
     let run = login_bound(&module, directory, "pw", Bound::Service);
     assert!(matches!(run.login, Login::Identity(_)));
     assert!(!run.reusable);
-    assert!(run.dir.written.ends_with(&codec::unbind(5)));
+    assert!(!run.dir.written.ends_with(&codec::unbind(5)));
     assert!(run.notes.lines().iter().any(|note| {
         note.level == busbar_plugin_sdk::host::level::DEBUG
             && note.text == "ldap service-rebind-failed: host step failed: Timeout"
     }));
+}
+
+#[test]
+fn conclude_skips_unbind_when_service_rebind_breaks_the_stream() {
+    let module = search_module("ldaps://directory.example");
+    let mut directory = Directory::new(vec![
+        entry(1, ALICE, "entryUUID", &[UUID]),
+        done(1, 0),
+        bind_response(2, 0),
+        done(3, 0),
+    ]);
+    directory.read_error = Some(Io::Failed("stream reset".into()));
+    let run = login_bound(&module, directory, "pw", Bound::Service);
+    assert!(matches!(run.login, Login::Identity(_)));
+    assert!(!run.reusable);
+    assert!(!run.dir.written.ends_with(&codec::unbind(5)));
+    assert!(run.notes.lines().iter().any(|note| {
+        note.level == busbar_plugin_sdk::host::level::DEBUG
+            && note.text == "ldap service-rebind-failed: directory operation failed"
+    }));
+}
+
+#[test]
+fn receive_wanted_fails_when_stream_reads_zero_bytes_without_eof() {
+    let mut over = Over::new(
+        Directory::new(vec![Vec::new()]),
+        Security::Plain,
+        false,
+        Bound::Service,
+    );
+    let mut op = Op::new(1);
+
+    let result = block_on(over.reply(&mut op, &any_attribute));
+    assert_eq!(
+        result,
+        Err(Io::Failed(
+            "the directory stream returned zero bytes without EOF".into()
+        ))
+    );
+    assert_eq!(over.stream.read_max.len(), 1);
+    assert!(over.broken);
+    assert!(!over.reusable());
+}
+
+#[test]
+fn trailing_bytes_after_start_tls_reply_break_the_connection() {
+    let trailing = [extended(1, 0), bind_response(2, 0)].concat();
+    let mut over = Over::new(
+        Directory::new(vec![trailing]),
+        Security::StartTls,
+        false,
+        Bound::Service,
+    );
+
+    let result = block_on(over.connect());
+    assert_eq!(
+        result,
+        Err(Io::Failed(
+            "the directory sent data after the StartTLS response, before TLS".into()
+        ))
+    );
+    assert!(over.broken);
+    assert!(!over.reusable());
 }
 
 /// IF §6.1 (d): a connection is handed back only in step. An operation cut off before its answer (a flood of
