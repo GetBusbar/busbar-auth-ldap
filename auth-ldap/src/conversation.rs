@@ -347,6 +347,11 @@ impl<S: Stream> Over<S> {
             let before = self.inbound.len();
             self.pull(READ_CHUNK.min(remaining as u32)).await?;
             let got = self.inbound.len().saturating_sub(before);
+            if got == 0 && !self.eof {
+                return Err(Io::Failed(
+                    "the directory stream returned zero bytes without EOF".into(),
+                ));
+            }
             if got > remaining {
                 break;
             }
@@ -427,6 +432,7 @@ impl<S: Stream> LdapBackend for Over<S> {
         let reply = self.reply(&mut op, &any_attribute).await?;
         self.check_start_tls_reply(reply)?;
         if !self.inbound.is_empty() {
+            self.broken = true;
             return Err(Io::Failed(
                 "the directory sent data after the StartTLS response, before TLS".into(),
             ));
@@ -559,6 +565,9 @@ impl<S: Stream> LdapBackend for Over<S> {
             }
         }
         // Direct bind (or a failed re-bind): the session stays bound as a user, so it is never handed back.
+        if self.broken {
+            return Ok(());
+        }
         self.unbind().await
     }
 

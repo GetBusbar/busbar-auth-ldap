@@ -414,7 +414,8 @@ image-level cases (auth, open, migrate, login, the R131 scan) are data in `testi
 
 ### The login flow
 
-1. A client submits a username and password to the host (1.6.0 has no hosted browser sign-in page).
+1. A client submits a username and password to the host (directly or through the hosted sign-in form at
+   `/auth/token` when `browser_login` is configured).
    The plugin declares `FB_LOGIN_CREDENTIAL`, the credential-form shape of login rather than a redirect
    flow; core owns the host side.
 2. Core calls `login` (`LOGIN_CREDENTIAL`, step 3) with `L_USERNAME` and `L_PASSWORD`; the password is held in

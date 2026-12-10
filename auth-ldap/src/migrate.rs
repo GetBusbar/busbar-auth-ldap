@@ -6,7 +6,7 @@
 //! nothing to convert, nothing returned). There is no `migrate` method, slot or entry: `open` converts what it
 //! is handed, serves, and answers the canonical settings and the core config its older settings held through
 //! `Open::settled` ([`Converted::into_parts`]). Runtime parsing stays strict ([`crate::parse_settings`],
-//! `deny_unknown_fields`); only the three released 1.5.5 shapes below are converted, and nothing else is.
+//! `deny_unknown_fields`); only the four released 1.5.5 shapes below are converted, and nothing else is.
 //!
 //! - `timeout_secs` (seconds) is core's now (`limits.timeout_ms`): the key leaves the bag and
 //!   CORE_CFG(LIMITS, "", `{"timeout_ms": n}`) carries it (no `plaintext`, rule 14).
