@@ -347,3 +347,138 @@ fn the_wire_is_the_recorded_golden() {
         "the wire moved; this image answers:\n<<<GOLDEN\n{wire}GOLDEN>>>"
     );
 }
+
+#[test]
+fn pooled_starttls_connection_reuse_skips_starttls_and_service_bind() {
+    use busbar_plugin_sdk::need::{need_flag, open_flag};
+
+    const STARTTLS_SEARCH: &[u8] = br#"{"url":"ldap://dir.example","bind_dn_template":"x={username}","base_dn":"dc=example","user_search_filter":"(sAMAccountName={username})","bind_service_dn":"cn=svc,dc=example","bind_service_password":{"$secret":1},"start_tls":true}"#;
+    let alice = || login(Some(b"alice"), Some(b"s3cret"));
+
+    let mut reads: VecDeque<Vec<u8>> = VecDeque::from([
+        // Login 0 (fresh connection): StartTLS, service bind, user search, user bind, group read, service rebind.
+        start_tls_response(1),
+        bind_response(2, 0),
+        [
+            entry(
+                3,
+                "uid=alice,ou=people,dc=example",
+                &[("entryUUID", &[UUID])],
+            ),
+            done(3, 0),
+        ]
+        .concat(),
+        bind_response(4, 0),
+        user_entry(5),
+        bind_response(6, 0),
+        // Login 1 (reused + TLS_DONE): user search (id 1), user bind (id 2), group read (id 3), service rebind (id 4).
+        [
+            entry(
+                1,
+                "uid=alice,ou=people,dc=example",
+                &[("entryUUID", &[UUID])],
+            ),
+            done(1, 0),
+        ]
+        .concat(),
+        bind_response(2, 0),
+        user_entry(3),
+        bind_response(4, 0),
+    ]);
+
+    let mut open_count = 0_u32;
+    let mut ops_per_login: Vec<Vec<u32>> = Vec::new();
+    let mut writes_per_login: Vec<Vec<Vec<u8>>> = Vec::new();
+    let mut close_flags: Vec<u32> = Vec::new();
+
+    let transcript = golden::auth(
+        &busbar_auth_ldap::PLUGIN,
+        STARTTLS_SEARCH,
+        &[alice(), alice()],
+        |need| {
+            let rec = Records::new(need)
+                .map_while(Result::ok)
+                .find(|r| r.tag == tag::NEED)
+                .expect("a NEED record");
+            let kind = u32::from_ne_bytes(rec.body[0..4].try_into().expect("op"));
+            let flags = u32::from_ne_bytes(rec.body[4..8].try_into().expect("flags"));
+            let len0 = u32::from_ne_bytes(rec.body[32..36].try_into().expect("len0")) as usize;
+            let arg0 = &rec.body[48..48 + len0];
+
+            if !matches!(kind, op::SECRET | op::OPEN) {
+                if let Some(ops) = ops_per_login.last_mut() {
+                    ops.push(kind);
+                }
+            }
+
+            match kind {
+                op::SECRET => res(op::SECRET, 0, 0, 0, b"svcpw", &[]),
+                op::OPEN => {
+                    open_count += 1;
+                    ops_per_login.push(vec![op::OPEN]);
+                    writes_per_login.push(Vec::new());
+                    let open_flags = if open_count == 1 {
+                        0
+                    } else {
+                        open_flag::REUSED | open_flag::TLS_DONE
+                    };
+                    res(
+                        op::OPEN,
+                        0,
+                        u64::from(open_count + 6),
+                        open_flags,
+                        &[],
+                        &9u64.to_le_bytes(),
+                    )
+                }
+                op::WRITE => {
+                    writes_per_login
+                        .last_mut()
+                        .expect("open before write")
+                        .push(arg0.to_vec());
+                    res(op::WRITE, 0, 0, 0, &[], &[])
+                }
+                op::READ => match reads.pop_front() {
+                    Some(bytes) => res(op::READ, 0, 0, 0, &bytes, &[]),
+                    None => res(op::READ, 0, 0, 1, &[], &[]),
+                },
+                op::CLOSE => {
+                    close_flags.push(flags);
+                    res(op::CLOSE, 0, 0, 0, &[], &[])
+                }
+                other => res(other, 0, 0, 0, &[], &[]),
+            }
+        },
+    );
+
+    assert!(reads.is_empty(), "every scripted LDAP reply was consumed");
+    assert_eq!(open_count, 2);
+    assert_eq!(ops_per_login.len(), 2);
+    assert!(
+        ops_per_login[0].contains(&op::STARTTLS),
+        "first login upgrades with StartTLS: {:?}",
+        ops_per_login[0]
+    );
+    assert!(
+        !ops_per_login[1].contains(&op::STARTTLS),
+        "reused TLS_DONE login skips StartTLS: {:?}",
+        ops_per_login[1]
+    );
+    assert_eq!(writes_per_login[0].len(), 6);
+    assert_eq!(writes_per_login[1].len(), 4);
+    assert_eq!(close_flags.len(), 2);
+    assert_ne!(close_flags[0] & need_flag::REUSABLE, 0);
+    assert_ne!(close_flags[1] & need_flag::REUSABLE, 0);
+    assert!(
+        transcript
+            .lines()
+            .any(|l| l.starts_with("login.0.") && l.contains(" 0 ")),
+        "first login admitted:\n{transcript}"
+    );
+    assert!(
+        transcript
+            .lines()
+            .any(|l| l.starts_with("login.1.") && l.contains(" 0 ")),
+        "second login admitted:\n{transcript}"
+    );
+}
