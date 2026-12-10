@@ -331,9 +331,9 @@ fn rc_49_is_a_bad_credential_and_another_code_an_outage() {
     assert!(matches!(run.login, Login::Outage(_)), "{:?}", run.login);
 }
 
-/// A read of the bound entry refused for access (noSuchObject, insufficientAccessRights): search-then-bind,
-/// whose subject the user search read, logs in with no roles; direct bind, which reads its subject in that
-/// read, has none and is refused (never keyed on the DN instead).
+/// A read of the bound entry refused for access (noSuchObject, insufficientAccessRights): both
+/// search-then-bind (which must confirm post-bind immutable id continuity) and direct bind refuse
+/// the login as a bad credential (never keyed on the DN or an unverified pre-bind subject).
 #[test]
 fn a_group_read_refused_for_access_is_a_login_with_no_roles() {
     let s = search_module("ldap://127.0.0.1");
@@ -347,17 +347,20 @@ fn a_group_read_refused_for_access_is_a_login_with_no_roles() {
             bind_response(5, 0),
         ]);
         let run = login(&s, dir, "pw");
-        let Login::Identity(p) = run.login else {
-            panic!("rc {rc}: the bound user logs in: {:?}", run.login);
-        };
-        assert!(p.roles.is_empty(), "rc {rc}: {:?}", p.roles);
-        assert_eq!(
-            p.subject,
-            format!("ldap-v2:{LOCAL_NAMESPACE}:entryuuid:{UUID}")
+        assert_eq!(run.login, Login::BadCredential, "rc {rc}");
+        assert!(
+            run.notes.contains("subject_attribute=auto"),
+            "{:?}",
+            run.notes.lines()
         );
         assert!(
             run.notes.contains(&format!("rc={rc}")),
             "{:?}",
+            run.notes.lines()
+        );
+        assert!(
+            !run.notes.contains(ALICE),
+            "operator log must not echo DN: {:?}",
             run.notes.lines()
         );
     }
@@ -576,7 +579,11 @@ fn search_then_bind_speaks_in_1_5_5s_order() {
         entry(2, ALICE, "entryUUID", &[UUID]),
         done(2, 0),
         bind_response(3, 0),
-        entry(4, ALICE, "memberOf", &["cn=admins,dc=corp"]),
+        entries(
+            4,
+            ALICE,
+            &[("memberOf", "cn=admins,dc=corp"), ("entryUUID", UUID)],
+        ),
         done(4, 0),
         bind_response(5, 0),
     ]);
@@ -601,7 +608,7 @@ fn search_then_bind_speaks_in_1_5_5s_order() {
             ALICE,
             codec::SCOPE_BASE,
             "(objectClass=*)",
-            &["memberOf"],
+            &["memberOf", "entryUUID", "objectGUID", "nsUniqueId"],
         )
         .unwrap(),
         // The login ends by binding the service account again, so the pooled connection goes back in a known state.
@@ -622,7 +629,11 @@ fn a_pooled_connection_bound_as_the_service_skips_the_service_bind() {
         entry(1, ALICE, "entryUUID", &[UUID]),
         done(1, 0),
         bind_response(2, 0),
-        entry(3, ALICE, "memberOf", &["cn=admins,dc=corp"]),
+        entries(
+            3,
+            ALICE,
+            &[("memberOf", "cn=admins,dc=corp"), ("entryUUID", UUID)],
+        ),
         done(3, 0),
         bind_response(4, 0),
     ];
@@ -643,7 +654,7 @@ fn a_pooled_connection_bound_as_the_service_skips_the_service_bind() {
             ALICE,
             codec::SCOPE_BASE,
             "(objectClass=*)",
-            &["memberOf"],
+            &["memberOf", "entryUUID", "objectGUID", "nsUniqueId"],
         )
         .unwrap(),
         bind(4, "cn=svc,dc=corp,dc=example", "svc-pw"),
@@ -672,7 +683,11 @@ fn a_connection_left_bound_as_a_user_is_never_reusable() {
         entry(2, ALICE, "entryUUID", &[UUID]),
         done(2, 0),
         bind_response(3, 0),
-        entry(4, ALICE, "memberOf", &["cn=admins,dc=corp"]),
+        entries(
+            4,
+            ALICE,
+            &[("memberOf", "cn=admins,dc=corp"), ("entryUUID", UUID)],
+        ),
         done(4, 0),
         bind_response(5, 49),
     ]);
@@ -701,6 +716,7 @@ fn a_host_failure_during_service_rebind_keeps_the_login() {
         entry(1, ALICE, "entryUUID", &[UUID]),
         done(1, 0),
         bind_response(2, 0),
+        entry(3, ALICE, "entryUUID", &[UUID]),
         done(3, 0),
     ]);
     directory.read_error = Some(Io::Need(NeedErr::Timeout));
@@ -721,6 +737,7 @@ fn conclude_skips_unbind_when_service_rebind_breaks_the_stream() {
         entry(1, ALICE, "entryUUID", &[UUID]),
         done(1, 0),
         bind_response(2, 0),
+        entry(3, ALICE, "entryUUID", &[UUID]),
         done(3, 0),
     ]);
     directory.read_error = Some(Io::Failed("stream reset".into()));
@@ -931,7 +948,11 @@ fn a_search_reference_is_skipped() {
         done(2, 0),
         bind_response(3, 0),
         reference(4, b"ldap://elsewhere/"),
-        entry(4, ALICE, "memberOf", &["cn=admins,dc=corp"]),
+        entries(
+            4,
+            ALICE,
+            &[("memberOf", "cn=admins,dc=corp"), ("entryUUID", UUID)],
+        ),
         done(4, 0),
     ]);
     let run = login(&m, dir, "pw");
@@ -1259,6 +1280,7 @@ fn a_search_keeps_only_the_attributes_it_asked_for() {
             &[
                 ("memberOf", "CN=eng,DC=x"),
                 ("MEMBEROF;range=0-0", "CN=ops,DC=x"),
+                ("entryUUID", UUID),
                 ("description", "unrequested"),
             ],
         ),
@@ -1342,7 +1364,11 @@ fn a_login_builds_its_prologue_once() {
         entry(2, ALICE, "entryUUID", &[UUID]),
         done(2, 0),
         bind_response(3, 0),
-        entry(4, ALICE, "memberOf", &["cn=admins,dc=corp"]),
+        entries(
+            4,
+            ALICE,
+            &[("memberOf", "cn=admins,dc=corp"), ("entryUUID", UUID)],
+        ),
         done(4, 0),
         bind_response(5, 0),
     ]);
@@ -1364,7 +1390,11 @@ fn a_login_copies_only_what_it_keeps() {
         entry(2, ALICE, "entryUUID", &[UUID]),
         done(2, 0),
         bind_response(3, 0),
-        entry(4, ALICE, "memberOf", &["cn=admins,dc=corp"]),
+        entries(
+            4,
+            ALICE,
+            &[("memberOf", "cn=admins,dc=corp"), ("entryUUID", UUID)],
+        ),
         done(4, 0),
         bind_response(5, 0),
     ]);
@@ -1392,8 +1422,9 @@ fn a_login_copies_only_what_it_keeps() {
         "PERF-HOTPATH login copies: found={found} absent={absent} notes8={noted} total={}",
         found + absent + noted
     );
-    // Found: 3 per decoded entry (DN, attribute name, value) x 2 entries, 1 role, 1 BIND block for 3 binds.
-    assert_eq!(found, 8, "a found user's login copies");
+    // Found: 3 for the user-search entry (DN, entryUUID name & value), 5 for the post-bind entry
+    // (DN, memberOf & entryUUID names & values), 1 role, 1 BIND block for 3 binds.
+    assert_eq!(found, 10, "a found user's login copies");
     // Absent: 1 BIND block for 2 binds, 1 note buffer; the absent DN is the instance's.
     assert_eq!(absent, 2, "an absent user's login copies");
     assert_eq!(noted, 1, "8 notes' text buffers");
@@ -1543,7 +1574,14 @@ fn an_object_guid_is_read_as_binary_and_named_as_its_guid_string() {
             binary_entry(2, ALICE, "objectGUID", &[bytes]),
             done(2, 0),
             bind_response(3, 0),
-            entry(4, ALICE, "memberOf", &["cn=admins,dc=corp"]),
+            raw_entry(
+                4,
+                ALICE,
+                &[
+                    ("memberOf", &[&b"cn=admins,dc=corp"[..]]),
+                    ("objectGUID", &[bytes]),
+                ],
+            ),
             done(4, 0),
             bind_response(5, 0),
         ]);
@@ -1614,7 +1652,14 @@ fn a_1_5_5_ad_config_signs_in_under_auto() {
         binary_entry(2, ALICE, "objectGUID", &[&raw[..]]),
         done(2, 0),
         bind_response(3, 0),
-        entry(4, ALICE, "memberOf", &["cn=admins,dc=corp"]),
+        raw_entry(
+            4,
+            ALICE,
+            &[
+                ("memberOf", &[&b"cn=admins,dc=corp"[..]]),
+                ("objectGUID", &[&raw[..]]),
+            ],
+        ),
         done(4, 0),
         bind_response(5, 0),
     ]);
@@ -1975,7 +2020,11 @@ mod rc1_promises {
             bound_entry(2),
             done(2, 0),
             bind_response(3, 0),
-            entries(4, ALICE, &[("memberOf", "CN=eng,DC=x")]),
+            entries(
+                4,
+                ALICE,
+                &[("memberOf", "CN=eng,DC=x"), ("entryUUID", UUID)],
+            ),
             done(4, 0),
             bind_response(5, 0),
         ]);
