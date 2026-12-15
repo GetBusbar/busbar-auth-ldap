@@ -598,6 +598,11 @@ fn first_cn_skips_a_bad_rdn_and_splits_a_multi_valued_one() {
     assert_eq!(first_cn("UID=e1+CN=eng,OU=g,DC=x"), Some("eng".to_string()));
     assert_eq!(first_cn("CN=a\\+b,DC=x"), Some("a+b".to_string()));
     assert_eq!(first_cn("OU=g+UID=x,DC=x"), None);
+    assert_eq!(first_cn("OU=Team,CN=Admins,DC=example"), None);
+    assert_eq!(
+        roles_from_group_dns(&["OU=Team,CN=Admins,DC=example".to_string()], RoleFrom::Cn),
+        vec!["OU=Team,CN=Admins,DC=example".to_string()]
+    );
 }
 
 #[test]
