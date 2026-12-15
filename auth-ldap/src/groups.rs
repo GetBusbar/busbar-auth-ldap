@@ -163,21 +163,29 @@ fn dedup_keeping_first(roles: &mut Vec<String>) {
     roles.truncate(kept);
 }
 
-/// Extract the value of the first `CN=` attribute of a DN, unescaping its RFC 4514 escapes (every
-/// `\c` single-character escape and `\XX` hex pair). Case-insensitive on the `CN` attribute name (LDAP is). A
-/// multi-valued RDN (`CN=a+UID=b`) is split at its unescaped `+`, and an RDN with no `=` is
-/// skipped. `false` if there is no CN component, or if its hex escapes do not decode as UTF-8 (the
-/// caller then uses the whole value); the value is written into `out`, cleared first.
+/// Extract the value of the `CN=` attribute from the leaf (first valid) RDN of a DN, unescaping
+/// its RFC 4514 escapes (every `\c` single-character escape and `\XX` hex pair). Case-insensitive
+/// on the `CN` attribute name (LDAP is). A multi-valued RDN (`CN=a+UID=b`) is split at its
+/// unescaped `+`, and a leading malformed RDN with no `=` is skipped, while a valid non-CN leaf
+/// RDN (such as `OU=Team,CN=Admins,DC=example`) stops the search so ancestor CNs are never
+/// mistaken for the group's own name. `false` if there is no leaf CN component, or if its hex
+/// escapes do not decode as UTF-8 (the caller then uses the whole value); the value is written
+/// into `out`, cleared first.
 pub(crate) fn first_cn_into(dn: &str, out: &mut String) -> bool {
     out.clear();
     for rdn in split_unescaped(dn, b',') {
+        let mut saw_ava = false;
         for ava in split_unescaped(rdn, b'+') {
             let Some((attr, val)) = ava.split_once('=') else {
                 continue;
             };
+            saw_ava = true;
             if attr.trim().eq_ignore_ascii_case("cn") {
                 return unescape_rdn_value(trim_unescaped(val), out);
             }
+        }
+        if saw_ava {
+            return false;
         }
     }
     false
