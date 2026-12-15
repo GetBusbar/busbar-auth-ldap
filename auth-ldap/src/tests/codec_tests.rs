@@ -232,6 +232,10 @@ fn a_search_entry_keeps_its_text_values_and_warns_of_the_rest() {
     assert_eq!(id, 2);
     assert_eq!(entry.dn, "uid=alice,dc=x");
     assert_eq!(entry.attrs, want);
+    assert_eq!(
+        entry.dropped,
+        BTreeMap::from([("jpegPhoto".to_string(), 1), ("mixed".to_string(), 1)])
+    );
     assert_eq!(notes.count("not UTF-8"), 2, "{:?}", notes.lines());
     assert!(notes.contains("attribute mixed"), "{:?}", notes.lines());
     assert!(
@@ -719,6 +723,47 @@ fn warnings_about_dropped_values_are_bounded_per_operation() {
     }
     assert_eq!(notes.count("not UTF-8"), 64, "the cap spans the operation");
     assert_eq!(warned, super::MAX_VALUE_WARNS);
+}
+
+#[test]
+fn dropped_counts_accumulate_for_wanted_attributes_and_ignore_unwanted_ones() {
+    fn attr(name: &[u8], vals: &[&[u8]]) -> Vec<u8> {
+        let vals: Vec<u8> = vals.iter().flat_map(|v| tlv(0x04, v)).collect();
+        tlv(0x30, &[tlv(0x04, name), tlv(0x31, &vals)].concat())
+    }
+    let attrs = [
+        attr(
+            b"entryUUID",
+            &[b"0b5c1d2e-3f40-4a5b-8c6d-7e8f90a1b2c3", b"\xff"],
+        ),
+        attr(b"entryUUID", &[b"\xfe", b"\x80"]),
+        attr(b"ignored", &[b"\xff"]),
+    ]
+    .concat();
+    let m = msg(
+        2,
+        &tlv(
+            0x64,
+            &[tlv(0x04, b"uid=alice,dc=x"), tlv(0x30, &attrs)].concat(),
+        ),
+    );
+    let mut notes = Notes::default();
+    let (mut budget, mut warned) = (DECODE_BUDGET, 0);
+    let Ok(Message {
+        reply: Reply::Entry(entry),
+        ..
+    }) = super::decode_filtered(&m, &mut budget, &mut warned, &mut notes, &|name| {
+        name.eq_ignore_ascii_case("entryUUID")
+    })
+    else {
+        panic!("expected SearchResultEntry");
+    };
+    assert_eq!(
+        entry.attrs["entryUUID"],
+        vec!["0b5c1d2e-3f40-4a5b-8c6d-7e8f90a1b2c3"]
+    );
+    assert_eq!(entry.dropped.get("entryUUID"), Some(&3));
+    assert!(!entry.dropped.contains_key("ignored"));
 }
 
 /// Active Directory ends a bind's diagnosticMessage with a NUL byte
