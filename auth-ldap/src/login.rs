@@ -254,6 +254,14 @@ fn values_of<'a>(entry: &'a DirEntry, attribute: &'a str) -> impl Iterator<Item 
         .flat_map(|(_, values)| values)
 }
 
+/// Whether the codec dropped any non-UTF-8 value for `attribute` on `entry`, across its descriptions
+/// (matched by type, case-insensitively, options ignored).
+fn has_dropped(entry: &DirEntry, attribute: &str) -> bool {
+    entry.dropped.iter().any(|(description, &n)| {
+        n > 0 && attribute_type(description).eq_ignore_ascii_case(attribute)
+    })
+}
+
 /// The user's IMMUTABLE id as the subject names it, appended to `out`: `<tag>:<id>`. The attribute is the first
 /// of `ids` ([`subject_ids`], in preference order) that is ON the entry, its descriptions matched by type,
 /// case-insensitively, options ignored. Presence is the description, not a kept value: an attribute whose values
@@ -279,7 +287,7 @@ fn immutable_id_into(out: &mut String, entry: &DirEntry, ids: &[&str]) -> Result
             "has no readable value on the user's entry (a value that is not UTF-8 is dropped)",
         );
     };
-    if values.next().is_some() {
+    if values.next().is_some() || has_dropped(entry, attribute) {
         return Err("has more than one value on the user's entry");
     }
     let value = value.trim();

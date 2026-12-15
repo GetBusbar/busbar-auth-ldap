@@ -707,6 +707,15 @@ impl Entry {
                 Err(_) => dropped += 1,
             }
         }
+        if dropped > 0 && wanted(name) {
+            if let Some(count) = self.dropped.get_mut(name) {
+                *count = count.saturating_add(dropped);
+            } else {
+                #[cfg(test)]
+                crate::counts::copied(name);
+                self.dropped.insert(String::from(name), dropped);
+            }
+        }
         if dropped > 0 && may_warn(warned) {
             notes.warn(
                 "not-utf8-values",
