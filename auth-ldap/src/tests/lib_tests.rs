@@ -914,6 +914,7 @@ impl LdapBackend for FakeLdap {
                         .or_else(|| self.binds.last().cloned())
                         .unwrap_or_default(),
                     attrs,
+                    ..Default::default()
                 };
                 if !self.base_no_subject {
                     if self.entry_dn.is_none() && self.search_entries.len() == 1 {
@@ -1088,6 +1089,7 @@ fn successful_bind_identifies_with_roles_and_normalized_id() {
         search_entries: vec![DirEntry {
             dn: "CN=Alice,OU=People,DC=corp,DC=example".to_string(),
             attrs: BTreeMap::new(),
+            ..Default::default()
         }],
         group_values: vec![
             "CN=engineers,OU=Groups,DC=corp,DC=example".to_string(),
@@ -1280,10 +1282,12 @@ fn ambiguous_search_is_rejected() {
             DirEntry {
                 dn: "CN=Alice1,DC=corp,DC=example".to_string(),
                 attrs: BTreeMap::new(),
+                ..Default::default()
             },
             DirEntry {
                 dn: "CN=Alice2,DC=corp,DC=example".to_string(),
                 attrs: BTreeMap::new(),
+                ..Default::default()
             },
         ],
         group_attr: "memberOf".to_string(),
@@ -1357,6 +1361,7 @@ fn with_no_group_entry_only_search_then_bind_has_its_subject() {
         search_entries: vec![DirEntry {
             dn: "CN=John  Smith,OU=People,DC=corp,DC=example".to_string(),
             attrs: BTreeMap::new(),
+            ..Default::default()
         }],
         base_empty: true,
         ..Default::default()
@@ -1467,6 +1472,7 @@ fn user_bind_error_rejects() {
         search_entries: vec![DirEntry {
             dn: "CN=Alice,DC=corp,DC=example".to_string(),
             attrs: BTreeMap::new(),
+            ..Default::default()
         }],
         bind_err_on: Some("CN=Alice,DC=corp,DC=example".to_string()),
         group_attr: "memberOf".to_string(),
@@ -1484,6 +1490,7 @@ fn group_read_error_rejects() {
         search_entries: vec![DirEntry {
             dn: "CN=Alice,DC=corp,DC=example".to_string(),
             attrs: BTreeMap::new(),
+            ..Default::default()
         }],
         base_err: true,
         group_attr: "memberOf".to_string(),
@@ -1519,6 +1526,7 @@ fn search_path_rejects_empty_username() {
         search_entries: vec![DirEntry {
             dn: "CN=Someone,DC=corp,DC=example".to_string(),
             attrs: BTreeMap::new(),
+            ..Default::default()
         }],
         group_attr: "memberOf".to_string(),
         ..Default::default()
@@ -1539,6 +1547,7 @@ fn search_path_rejects_empty_resolved_dn() {
         search_entries: vec![DirEntry {
             dn: String::new(),
             attrs: BTreeMap::new(),
+            ..Default::default()
         }],
         group_attr: "memberOf".to_string(),
         ..Default::default()
@@ -1575,6 +1584,7 @@ fn search_then_bind_authenticates_with_the_submitted_password() {
         search_entries: vec![DirEntry {
             dn: "CN=Alice,OU=People,DC=corp,DC=example".to_string(),
             attrs: BTreeMap::new(),
+            ..Default::default()
         }],
         group_attr: "memberOf".to_string(),
         ..Default::default()
@@ -1645,6 +1655,7 @@ fn the_user_search_filter_is_escaped_as_applied_not_just_in_isolation() {
         search_entries: vec![DirEntry {
             dn: "CN=Alice,OU=People,DC=corp,DC=example".to_string(),
             attrs: BTreeMap::new(),
+            ..Default::default()
         }],
         group_attr: "memberOf".to_string(),
         ..Default::default()
@@ -1778,6 +1789,7 @@ fn search_refusals_are_noted() {
     let entry = |dn: &str| DirEntry {
         dn: dn.to_string(),
         attrs: BTreeMap::new(),
+        ..Default::default()
     };
     for (entries, line) in [
         (vec![], "no-match"),
@@ -1830,6 +1842,7 @@ fn an_unknown_user_and_a_wrong_password_get_the_same_answer_and_the_same_binds()
         search_entries: vec![DirEntry {
             dn: "CN=Alice,OU=People,DC=corp,DC=example".to_string(),
             attrs: BTreeMap::new(),
+            ..Default::default()
         }],
         reject_password: Some("not-alices-password".to_string()),
         group_attr: "memberOf".to_string(),
@@ -1856,6 +1869,7 @@ fn a_user_the_search_did_not_single_out_costs_one_ignored_bind() {
     let entry = |dn: &str| DirEntry {
         dn: dn.to_string(),
         attrs: BTreeMap::new(),
+        ..Default::default()
     };
     for (entries, line) in [
         (vec![], "no-match"),
@@ -2026,6 +2040,7 @@ fn a_pooled_connection_bound_as_the_service_skips_the_service_bind() {
         search_entries: vec![DirEntry {
             dn: "CN=Alice,OU=People,DC=corp,DC=example".to_string(),
             attrs: BTreeMap::new(),
+            ..Default::default()
         }],
         group_attr: "memberOf".to_string(),
         ..Default::default()
@@ -2045,6 +2060,7 @@ fn a_pooled_connection_bound_as_the_service_skips_the_service_bind() {
         search_entries: vec![DirEntry {
             dn: "CN=Alice,OU=People,DC=corp,DC=example".to_string(),
             attrs: BTreeMap::new(),
+            ..Default::default()
         }],
         group_attr: "memberOf".to_string(),
         ..Default::default()
@@ -2128,6 +2144,7 @@ fn a_user_search_entry_with_a_blank_dn_is_refused() {
         search_entries: vec![DirEntry {
             dn: "   ".to_string(),
             attrs: BTreeMap::new(),
+            ..Default::default()
         }],
         group_attr: "memberOf".to_string(),
         ..Default::default()
@@ -2348,6 +2365,7 @@ fn entry_with(dn: &str, attr: &str, values: &[&str]) -> DirEntry {
             attr.to_string(),
             values.iter().map(|s| s.to_string()).collect(),
         )]),
+        ..Default::default()
     }
 }
 
@@ -2356,6 +2374,7 @@ fn bare_entry(dn: &str) -> DirEntry {
     DirEntry {
         dn: dn.to_string(),
         attrs: BTreeMap::new(),
+        ..Default::default()
     }
 }
 

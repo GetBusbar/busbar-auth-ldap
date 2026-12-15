@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 
 use super::{
-    decode_within, search, start_tls, unbind, Entry, LdapResult, Message, Reply, StartTlsShape,
+    decode_within, search, start_tls, unbind, LdapResult, Message, Reply, StartTlsShape,
     CONSTRUCTED_BIT, DECODE_BUDGET, RESPONSE_NAME, RESPONSE_VALUE, SCOPE_BASE, SCOPE_SUBTREE,
     START_TLS_OID,
 };
@@ -222,16 +222,16 @@ fn a_search_entry_keeps_its_text_values_and_warns_of_the_rest() {
     .into_iter()
     .collect();
     let (got, notes) = decode_noted(&m);
-    assert_eq!(
-        got,
-        Ok(Message {
-            id: 2,
-            reply: Reply::Entry(Entry {
-                dn: "uid=alice,dc=x".into(),
-                attrs: want
-            })
-        })
-    );
+    let Ok(Message {
+        id,
+        reply: Reply::Entry(entry),
+    }) = got
+    else {
+        panic!("a search entry: {got:?}");
+    };
+    assert_eq!(id, 2);
+    assert_eq!(entry.dn, "uid=alice,dc=x");
+    assert_eq!(entry.attrs, want);
     assert_eq!(notes.count("not UTF-8"), 2, "{:?}", notes.lines());
     assert!(notes.contains("attribute mixed"), "{:?}", notes.lines());
     assert!(
@@ -240,13 +240,6 @@ fn a_search_entry_keeps_its_text_values_and_warns_of_the_rest() {
         notes.lines()
     );
     assert!(!notes.contains("attribute memberOf"), "{:?}", notes.lines());
-    let Ok(Message {
-        reply: Reply::Entry(entry),
-        ..
-    }) = got
-    else {
-        panic!("a search entry");
-    };
     assert_eq!(
         entry.attrs["jpegPhoto"].capacity(),
         0,
