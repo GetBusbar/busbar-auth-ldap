@@ -903,6 +903,8 @@ pub(crate) struct Entry {
     pub dn: String,
     /// Its attributes, by the server's spelling of their names, in the order of those names.
     pub attrs: std::collections::BTreeMap<String, Vec<String>>,
+    /// Per wanted attribute, how many non-UTF-8 text values the codec dropped.
+    pub dropped: std::collections::BTreeMap<String, usize>,
 }
 
 /// A directory entry reduced to what the plugin reads: its DN and requested attributes.

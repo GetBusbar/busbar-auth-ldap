@@ -1738,6 +1738,110 @@ fn auto_refuses_a_present_entry_uuid_whose_value_was_dropped() {
     assert!(run.dir.replies.is_empty(), "five operations, no more");
 }
 
+/// Issue #5: a mixed readable + non-UTF-8 immutable ID attribute must be refused as multi-valued
+/// rather than appearing single-valued after the codec drops the unreadable value, while keeping
+/// all-invalid diagnostics, ordinary group decoding, and bind sequencing unchanged.
+#[test]
+fn mixed_readable_and_unreadable_immutable_id_is_refused_as_multivalued_on_the_wire() {
+    let direct = module("ldap://127.0.0.1", serde_json::json!({}));
+
+    // 1. Direct bind: single readable UUID + one non-UTF-8 value on the same description.
+    let mixed: &[&[u8]] = &[UUID.as_bytes(), b"\xff\xfe".as_slice()];
+    let run = login(
+        &direct,
+        Directory::new(vec![
+            bind_response(1, 0),
+            raw_entry(2, ALICE, &[("entryUUID", mixed)]),
+            done(2, 0),
+        ]),
+        "pw",
+    );
+    assert_eq!(run.login, Login::BadCredential);
+    assert!(
+        run.notes
+            .contains("has more than one value on the user's entry"),
+        "{:?}",
+        run.notes.lines()
+    );
+
+    // 2. Direct bind: readable UUID on `entryUUID` + unreadable value on optioned `entryUUID;x-alt`.
+    let one_valid: &[&[u8]] = &[UUID.as_bytes()];
+    let one_bad: &[&[u8]] = &[b"\xff\xfe".as_slice()];
+    let run = login(
+        &direct,
+        Directory::new(vec![
+            bind_response(1, 0),
+            raw_entry(
+                2,
+                ALICE,
+                &[("entryUUID", one_valid), ("entryUUID;x-alt", one_bad)],
+            ),
+            done(2, 0),
+        ]),
+        "pw",
+    );
+    assert_eq!(run.login, Login::BadCredential);
+    assert!(
+        run.notes
+            .contains("has more than one value on the user's entry"),
+        "{:?}",
+        run.notes.lines()
+    );
+
+    // 3. All-invalid immutable ID keeps the existing no-readable-value diagnostic.
+    let all_bad: &[&[u8]] = &[b"\xff\xfe".as_slice(), b"\x80\x81".as_slice()];
+    let run = login(
+        &direct,
+        Directory::new(vec![
+            bind_response(1, 0),
+            raw_entry(2, ALICE, &[("entryUUID", all_bad)]),
+            done(2, 0),
+        ]),
+        "pw",
+    );
+    assert_eq!(run.login, Login::BadCredential);
+    assert!(
+        run.notes
+            .contains("has no readable value on the user's entry"),
+        "{:?}",
+        run.notes.lines()
+    );
+
+    // 4. Ordinary group decoding with mixed readable/unreadable values still succeeds.
+    let mixed_groups: &[&[u8]] = &[b"cn=admins,dc=corp".as_slice(), b"\xff\xfe".as_slice()];
+    let run = login(
+        &direct,
+        Directory::new(vec![
+            bind_response(1, 0),
+            raw_entry(
+                2,
+                ALICE,
+                &[("entryUUID", one_valid), ("memberOf", mixed_groups)],
+            ),
+            done(2, 0),
+        ]),
+        "pw",
+    );
+    let Login::Identity(p) = run.login else {
+        panic!(
+            "mixed group values must still admit valid single-valued id: {:?}",
+            run.login
+        );
+    };
+    assert_eq!(p.roles, ["admins"]);
+
+    // 5. Search-then-bind: mixed immutable ID is refused as multi-valued without altering bind sequencing.
+    let run = auto_login_over(&[("entryUUID", mixed)]);
+    assert_eq!(run.login, Login::BadCredential);
+    assert!(
+        run.notes
+            .contains("has more than one value on the user's entry"),
+        "{:?}",
+        run.notes.lines()
+    );
+    assert!(run.dir.replies.is_empty(), "five operations, no more");
+}
+
 /// A text id that is not hex digits and dashes refuses: never keyed on as text, never passed over for the next
 /// attribute (FINISH-g4 review 15:30 point 4).
 #[test]
