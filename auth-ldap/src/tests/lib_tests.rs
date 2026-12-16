@@ -741,7 +741,6 @@ fn config_rejects_client_secret() {
 
 /// A scriptable in-memory [`LdapBackend`] standing in for a live directory, so the post-connect bind
 /// logic — result-code handling, ambiguity, group cap, roles, principal id — is unit-testable.
-#[derive(Default)]
 struct FakeLdap {
     connects: usize,
     connect_err: bool,
@@ -754,7 +753,7 @@ struct FakeLdap {
     search_entries: Vec<DirEntry>,
     /// Group values returned on the Base (group read) search.
     group_values: Vec<String>,
-    /// The attribute name under which `group_values` are returned.
+    /// The attribute name under which `group_values` are returned; `memberOf` by default.
     group_attr: String,
     /// Further attribute descriptions returned on the group read, beside `group_values`.
     extra_attrs: Vec<(String, Vec<String>)>,
@@ -801,6 +800,35 @@ struct FakeLdap {
     no_subject: bool,
     /// The diagnostic lines the logic noted.
     notes: Notes,
+}
+
+impl Default for FakeLdap {
+    fn default() -> Self {
+        Self {
+            connects: 0,
+            connect_err: false,
+            reject_password: None,
+            reject_rc: None,
+            search_entries: Vec::new(),
+            group_values: Vec::new(),
+            group_attr: "memberOf".to_string(),
+            extra_attrs: Vec::new(),
+            binds: Vec::new(),
+            filters: Vec::new(),
+            bind_pairs: Vec::new(),
+            searches: Vec::new(),
+            unbound: false,
+            bind_err_on: None,
+            subtree_err: false,
+            base_err: false,
+            base_empty: false,
+            base_no_subject: false,
+            unbind_err: false,
+            entry_dn: None,
+            no_subject: false,
+            notes: Notes::default(),
+        }
+    }
 }
 
 /// The `entryUUID` every fake entry carries unless a test says otherwise.
@@ -962,7 +990,6 @@ fn a_failed_unbind_is_ignored() {
     let m = LdapModule::new(base_cfg()).unwrap();
     let mut fake = FakeLdap {
         group_values: vec!["CN=engineers,OU=Groups,DC=corp,DC=example".to_string()],
-        group_attr: "memberOf".to_string(),
         unbind_err: true,
         ..Default::default()
     };
@@ -1005,7 +1032,6 @@ fn bind_wrong_password_is_invalid_credentials() {
     let m = LdapModule::new(base_cfg()).unwrap();
     let mut fake = FakeLdap {
         reject_password: Some("wrongpw".to_string()),
-        group_attr: "memberOf".to_string(),
         ..Default::default()
     };
     let r = m.bind_and_identify_on(&mut fake, "alice", "wrongpw");
@@ -1019,7 +1045,6 @@ fn a_non_49_user_bind_rc_is_an_outage_only_for_a_server_condition() {
         let mut fake = FakeLdap {
             reject_password: Some("pw-secret".to_string()),
             reject_rc: Some(rc),
-            group_attr: "memberOf".to_string(),
             ..Default::default()
         };
         m.bind_and_identify_on(&mut fake, "alice", "pw-secret")
@@ -1078,7 +1103,6 @@ fn search_no_match_is_invalid_credentials() {
     let m = LdapModule::new(search_cfg()).unwrap();
     let mut fake = FakeLdap {
         search_entries: vec![],
-        group_attr: "memberOf".to_string(),
         ..Default::default()
     };
     let r = m.bind_and_identify_on(&mut fake, "ghost", "pw");
@@ -1100,7 +1124,6 @@ fn successful_bind_identifies_with_roles_and_normalized_id() {
             "CN=engineers,OU=Groups,DC=corp,DC=example".to_string(),
             "CN=sre,OU=Groups,DC=corp,DC=example".to_string(),
         ],
-        group_attr: "memberOf".to_string(),
         ..Default::default()
     };
     let p = m
@@ -1177,7 +1200,6 @@ fn the_group_attr_is_matched_case_insensitively() {
     let m = LdapModule::new(cfg).unwrap();
     let mut fake = FakeLdap {
         group_values: vec!["cn=admins,ou=groups,dc=corp,dc=example".to_string()],
-        group_attr: "memberOf".to_string(),
         ..Default::default()
     };
     let p = m.bind_and_identify_on(&mut fake, "alice", "pw").unwrap();
@@ -1217,7 +1239,6 @@ fn every_description_of_the_group_attribute_is_read_deterministically() {
     for _ in 0..40 {
         let mut fake = FakeLdap {
             group_values: vec!["CN=a,DC=x".to_string()],
-            group_attr: "memberOf".to_string(),
             extra_attrs: vec![
                 ("memberOf;x-opt".to_string(), vec!["CN=b,DC=x".to_string()]),
                 (
@@ -1295,7 +1316,6 @@ fn ambiguous_search_is_rejected() {
                 ..Default::default()
             },
         ],
-        group_attr: "memberOf".to_string(),
         ..Default::default()
     };
     let r = m.bind_and_identify_on(&mut fake, "alice", "pw");
@@ -1311,10 +1331,7 @@ fn ambiguous_search_is_rejected() {
 fn username_casing_yields_same_principal_id() {
     let m = LdapModule::new(base_cfg()).unwrap();
     let id_for = |u: &str| {
-        let mut fake = FakeLdap {
-            group_attr: "memberOf".to_string(),
-            ..Default::default()
-        };
+        let mut fake = FakeLdap::default();
         m.bind_and_identify_on(&mut fake, u, "pw").unwrap().subject
     };
     assert_eq!(id_for("Alice"), id_for("alice"));
@@ -1387,7 +1404,6 @@ fn group_values_are_capped() {
         .collect();
     let mut fake = FakeLdap {
         group_values: vals,
-        group_attr: "memberOf".to_string(),
         ..Default::default()
     };
     let p = m.bind_and_identify_on(&mut fake, "alice", "pw").unwrap();
@@ -1436,7 +1452,6 @@ fn service_bind_error_rejects() {
     let m = LdapModule::new(search_cfg()).unwrap();
     let mut fake = FakeLdap {
         bind_err_on: Some("cn=svc,dc=corp,dc=example".to_string()),
-        group_attr: "memberOf".to_string(),
         ..Default::default()
     };
     let r = m.bind_and_identify_on(&mut fake, "alice", "pw");
@@ -1449,7 +1464,6 @@ fn service_bind_nonzero_rc_rejects() {
     let m = LdapModule::new(search_cfg()).unwrap();
     let mut fake = FakeLdap {
         reject_password: Some("svc-secret".to_string()),
-        group_attr: "memberOf".to_string(),
         ..Default::default()
     };
     let r = m.bind_and_identify_on(&mut fake, "alice", "pw");
@@ -1462,7 +1476,6 @@ fn user_search_error_rejects() {
     let m = LdapModule::new(search_cfg()).unwrap();
     let mut fake = FakeLdap {
         subtree_err: true,
-        group_attr: "memberOf".to_string(),
         ..Default::default()
     };
     let r = m.bind_and_identify_on(&mut fake, "alice", "pw");
@@ -1480,7 +1493,6 @@ fn user_bind_error_rejects() {
             ..Default::default()
         }],
         bind_err_on: Some("CN=Alice,DC=corp,DC=example".to_string()),
-        group_attr: "memberOf".to_string(),
         ..Default::default()
     };
     let r = m.bind_and_identify_on(&mut fake, "alice", "pw");
@@ -1498,7 +1510,6 @@ fn group_read_error_rejects() {
             ..Default::default()
         }],
         base_err: true,
-        group_attr: "memberOf".to_string(),
         ..Default::default()
     };
     let r = m.bind_and_identify_on(&mut fake, "alice", "pw");
@@ -1533,7 +1544,6 @@ fn search_path_rejects_empty_username() {
             attrs: BTreeMap::new(),
             ..Default::default()
         }],
-        group_attr: "memberOf".to_string(),
         ..Default::default()
     };
     let r = m.bind_and_identify_on(&mut fake, "", "pw");
@@ -1554,7 +1564,6 @@ fn search_path_rejects_empty_resolved_dn() {
             attrs: BTreeMap::new(),
             ..Default::default()
         }],
-        group_attr: "memberOf".to_string(),
         ..Default::default()
     };
     let r = m.bind_and_identify_on(&mut fake, "alice", "pw");
@@ -1591,7 +1600,6 @@ fn search_then_bind_authenticates_with_the_submitted_password() {
             attrs: BTreeMap::new(),
             ..Default::default()
         }],
-        group_attr: "memberOf".to_string(),
         ..Default::default()
     };
     m.bind_and_identify_on(&mut fake, "Alice", "alices-own-password")
@@ -1662,7 +1670,6 @@ fn the_user_search_filter_is_escaped_as_applied_not_just_in_isolation() {
             attrs: BTreeMap::new(),
             ..Default::default()
         }],
-        group_attr: "memberOf".to_string(),
         ..Default::default()
     };
 
@@ -1737,7 +1744,6 @@ fn login_over_maps_what_the_directory_said() {
     };
     let mut wrong = FakeLdap {
         reject_password: Some("pw".to_string()),
-        group_attr: "memberOf".to_string(),
         ..Default::default()
     };
     assert_eq!(run(&mut wrong), Login::BadCredential);
@@ -1750,7 +1756,6 @@ fn login_over_maps_what_the_directory_said() {
     let mut busy = FakeLdap {
         reject_password: Some("pw".to_string()),
         reject_rc: Some(51),
-        group_attr: "memberOf".to_string(),
         ..Default::default()
     };
     assert!(matches!(run(&mut busy), Login::Outage(text) if text.contains("rc=51")));
@@ -1763,7 +1768,6 @@ fn login_over_maps_what_the_directory_said() {
     let mut odd = FakeLdap {
         reject_password: Some("pw".to_string()),
         reject_rc: Some(53),
-        group_attr: "memberOf".to_string(),
         ..Default::default()
     };
     assert_eq!(run(&mut odd), Login::BadCredential);
@@ -1775,7 +1779,6 @@ fn login_over_maps_what_the_directory_said() {
 
     let mut fine = FakeLdap {
         group_values: vec!["CN=engineers,OU=Groups,DC=corp,DC=example".to_string()],
-        group_attr: "memberOf".to_string(),
         ..Default::default()
     };
     assert_eq!(
@@ -1803,7 +1806,6 @@ fn search_refusals_are_noted() {
     ] {
         let mut fake = FakeLdap {
             search_entries: entries,
-            group_attr: "memberOf".to_string(),
             ..Default::default()
         };
         let r = m.bind_and_identify_on(&mut fake, "alice", "pw");
@@ -1840,7 +1842,6 @@ fn search_login(fake: &mut FakeLdap, username: &str, password: &str) -> (Login, 
 fn an_unknown_user_and_a_wrong_password_get_the_same_answer_and_the_same_binds() {
     let mut unknown = FakeLdap {
         search_entries: vec![],
-        group_attr: "memberOf".to_string(),
         ..Default::default()
     };
     let mut wrong = FakeLdap {
@@ -1850,7 +1851,6 @@ fn an_unknown_user_and_a_wrong_password_get_the_same_answer_and_the_same_binds()
             ..Default::default()
         }],
         reject_password: Some("not-alices-password".to_string()),
-        group_attr: "memberOf".to_string(),
         ..Default::default()
     };
     let unknown_run = search_login(&mut unknown, "ghost", "not-alices-password");
@@ -1884,7 +1884,6 @@ fn a_user_the_search_did_not_single_out_costs_one_ignored_bind() {
         // `reject_password` unset: this fake accepts every bind, the equivalent one included.
         let mut fake = FakeLdap {
             search_entries: entries,
-            group_attr: "memberOf".to_string(),
             ..Default::default()
         };
         let (login, binds, searches) = search_login(&mut fake, "ghost", "typed-password");
@@ -1910,7 +1909,6 @@ fn direct_bind_unknown_user_and_wrong_password_get_the_same_answer() {
         let mut fake = FakeLdap {
             reject_password: Some("pw".to_string()),
             reject_rc: Some(rc),
-            group_attr: "memberOf".to_string(),
             ..Default::default()
         };
         let login = block_on(m.login(
@@ -1934,7 +1932,6 @@ fn a_group_read_with_no_entry_is_noted() {
     let mut fake = FakeLdap {
         search_entries: vec![bare_entry("CN=Alice,OU=People,DC=corp,DC=example")],
         base_empty: true,
-        group_attr: "memberOf".to_string(),
         ..Default::default()
     };
     assert!(matches!(
@@ -1963,7 +1960,6 @@ fn search_mode_refuses_reassigned_dn_or_hidden_post_bind_id() {
     let mut reassigned = FakeLdap {
         search_entries: vec![entry_with(alice, "entryUUID", &[pre_uuid])],
         extra_attrs: vec![("entryUUID".to_string(), vec![post_uuid.to_string()])],
-        group_attr: "memberOf".to_string(),
         ..Default::default()
     };
     assert!(matches!(
@@ -1980,7 +1976,6 @@ fn search_mode_refuses_reassigned_dn_or_hidden_post_bind_id() {
     let mut hidden = FakeLdap {
         search_entries: vec![entry_with(alice, "entryUUID", &[pre_uuid])],
         base_no_subject: true,
-        group_attr: "memberOf".to_string(),
         ..Default::default()
     };
     assert!(matches!(
@@ -1997,7 +1992,6 @@ fn search_mode_refuses_reassigned_dn_or_hidden_post_bind_id() {
     let mut same = FakeLdap {
         search_entries: vec![entry_with(alice, "entryUUID", &[pre_uuid])],
         extra_attrs: vec![("entryUUID".to_string(), vec![pre_uuid.to_ascii_uppercase()])],
-        group_attr: "memberOf".to_string(),
         ..Default::default()
     };
     let p = m
@@ -2047,7 +2041,6 @@ fn a_pooled_connection_bound_as_the_service_skips_the_service_bind() {
             attrs: BTreeMap::new(),
             ..Default::default()
         }],
-        group_attr: "memberOf".to_string(),
         ..Default::default()
     });
     m.bind_and_identify_on(&mut pooled, "Alice", "alices-pw")
@@ -2067,7 +2060,6 @@ fn a_pooled_connection_bound_as_the_service_skips_the_service_bind() {
             attrs: BTreeMap::new(),
             ..Default::default()
         }],
-        group_attr: "memberOf".to_string(),
         ..Default::default()
     };
     m.bind_and_identify_on(&mut fresh, "Alice", "alices-pw")
@@ -2151,7 +2143,6 @@ fn a_user_search_entry_with_a_blank_dn_is_refused() {
             attrs: BTreeMap::new(),
             ..Default::default()
         }],
-        group_attr: "memberOf".to_string(),
         ..Default::default()
     };
     let r = m.bind_and_identify_on(&mut fake, "alice", "pw");
@@ -2413,7 +2404,6 @@ fn the_subject_is_ldap_v2_keyed_on_the_entry_uuid() {
             vec!["5B1D6E7A-0C2F-4E8B-9A3D-1F2E3D4C5B6A".to_string()],
         )],
         group_values: vec!["CN=sre,OU=Groups,DC=corp,DC=example".to_string()],
-        group_attr: "memberOf".to_string(),
         ..Default::default()
     };
     let p = m
@@ -2432,10 +2422,7 @@ fn the_subject_is_ldap_v2_keyed_on_the_entry_uuid() {
 #[test]
 fn direct_bind_reads_the_subject_attribute_from_the_bound_entry() {
     let m = LdapModule::new(base_cfg()).unwrap();
-    let mut fake = FakeLdap {
-        group_attr: "memberOf".to_string(),
-        ..Default::default()
-    };
+    let mut fake = FakeLdap::default();
     let p = m
         .bind_and_identify_on(&mut fake, "alice", "pw")
         .expect("alice binds");
@@ -2464,7 +2451,6 @@ fn search_then_bind_reads_the_subject_attribute_in_the_user_search() {
             "entryUUID",
             &["9f0e8d7c-6b5a-4938-a271-605f4e3d2c1b"],
         )],
-        group_attr: "memberOf".to_string(),
         ..Default::default()
     };
     let p = m
@@ -2497,7 +2483,6 @@ fn a_rename_keeps_the_subject_and_a_reused_dn_does_not_inherit_it() {
     let subject = |dn: &str, uuid: &str| {
         let mut fake = FakeLdap {
             search_entries: vec![entry_with(dn, "entryUUID", &[uuid])],
-            group_attr: "memberOf".to_string(),
             ..Default::default()
         };
         m.bind_and_identify_on(&mut fake, "alice", "pw")
@@ -2556,7 +2541,6 @@ fn a_missing_or_empty_subject_attribute_refuses_the_login() {
         &mut FakeLdap {
             no_subject: true,
             group_values: vec!["CN=sre,DC=x".to_string()],
-            group_attr: "memberOf".to_string(),
             ..Default::default()
         },
     );
@@ -2580,7 +2564,6 @@ fn a_missing_or_empty_subject_attribute_refuses_the_login() {
     for values in cases {
         let mut fake = FakeLdap {
             search_entries: vec![entry_with(alice, "entryUUID", values)],
-            group_attr: "memberOf".to_string(),
             ..Default::default()
         };
         run(&search, &mut fake);
@@ -2588,7 +2571,6 @@ fn a_missing_or_empty_subject_attribute_refuses_the_login() {
     let mut fake = FakeLdap {
         search_entries: vec![bare_entry(alice)],
         no_subject: true,
-        group_attr: "memberOf".to_string(),
         ..Default::default()
     };
     run(&search, &mut fake);
@@ -2603,7 +2585,6 @@ fn an_ad_object_guid_is_the_guid_string_form() {
     let m = LdapModule::new(with_subject_attribute(search_json(), "objectGUID")).unwrap();
     let mut fake = FakeLdap {
         search_entries: vec![bare_entry("CN=Alice,OU=People,DC=corp,DC=example")],
-        group_attr: "memberOf".to_string(),
         ..Default::default()
     };
     let p = m
@@ -2622,7 +2603,6 @@ fn an_ad_object_guid_is_the_guid_string_form() {
             "objectGUID",
             &["0011"],
         )],
-        group_attr: "memberOf".to_string(),
         ..Default::default()
     };
     assert!(matches!(
@@ -2637,7 +2617,6 @@ fn an_ad_object_guid_is_the_guid_string_form() {
             "nsUniqueId",
             &["66446001-1DD211B2-80000000-00000001"],
         )],
-        group_attr: "memberOf".to_string(),
         ..Default::default()
     };
     let p = m
@@ -2684,14 +2663,10 @@ fn the_subject_read_adds_no_directory_operation() {
             ));
             (login, fake.binds.len(), fake.searches.len())
         };
-        let mut unknown = FakeLdap {
-            group_attr: "memberOf".to_string(),
-            ..Default::default()
-        };
+        let mut unknown = FakeLdap::default();
         let mut wrong = FakeLdap {
             search_entries: vec![bare_entry("CN=Alice,OU=People,DC=corp,DC=example")],
             reject_password: Some("bad".to_string()),
-            group_attr: "memberOf".to_string(),
             ..Default::default()
         };
         let unknown_run = run(&mut unknown, "ghost", "bad");
@@ -2702,7 +2677,6 @@ fn the_subject_read_adds_no_directory_operation() {
 
         let mut good = FakeLdap {
             search_entries: vec![bare_entry("CN=Alice,OU=People,DC=corp,DC=example")],
-            group_attr: "memberOf".to_string(),
             ..Default::default()
         };
         let (login, binds, searches) = run(&mut good, "alice", "pw");
@@ -2769,7 +2743,6 @@ fn auto_reads_every_id_in_one_operation_and_takes_the_first_present() {
         let mut fake = FakeLdap {
             search_entries: vec![entry],
             no_subject: true,
-            group_attr: "memberOf".to_string(),
             ..Default::default()
         };
         let p = m
@@ -2825,7 +2798,6 @@ fn auto_reads_every_id_in_one_operation_and_takes_the_first_present() {
     let mut fake = FakeLdap {
         search_entries: vec![bare_entry("CN=Alice,OU=People,DC=corp,DC=example")],
         no_subject: true,
-        group_attr: "memberOf".to_string(),
         ..Default::default()
     };
     assert!(matches!(
@@ -2849,7 +2821,6 @@ fn auto_direct_bind_asks_for_every_id_beside_the_groups() {
             "objectGUID".to_string(),
             vec!["00112233445566778899aabbccddeeff".to_string()],
         )],
-        group_attr: "memberOf".to_string(),
         ..Default::default()
     };
     let p = m
