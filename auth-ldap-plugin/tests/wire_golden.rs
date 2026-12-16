@@ -13,7 +13,7 @@ use std::collections::VecDeque;
 
 use busbar_plugin_sdk::auth::{self as aw, tag as atag};
 use busbar_plugin_sdk::codec;
-use busbar_plugin_sdk::need::{need_status, op};
+use busbar_plugin_sdk::need::{need_status, op, open_flag};
 use busbar_plugin_sdk::records::{tag, Records, Reply, Writer};
 use golden::AuthCall;
 
@@ -99,6 +99,9 @@ struct Directory {
     secret: &'static str,
     reads: VecDeque<Vec<u8>>,
     open_status: u32,
+    /// Answer every OPEN after the first as the pooled connection handed back (REUSED), as core's pool does.
+    pooled: bool,
+    opened: bool,
 }
 
 /// One NEED_RES record: op, status, a, b, data0, data1 (raw), as core's need router writes it.
@@ -129,6 +132,8 @@ impl Directory {
             secret,
             reads: reads.into(),
             open_status: 0,
+            pooled: false,
+            opened: false,
         }
     }
 
@@ -142,7 +147,15 @@ impl Directory {
             Some(op::OPEN) if self.open_status != 0 => {
                 res(op::OPEN, self.open_status, 0, 0, &[], &[])
             }
-            Some(op::OPEN) => res(op::OPEN, 0, 7, 0, &[], &9u64.to_le_bytes()),
+            Some(op::OPEN) => {
+                let flags = if self.pooled && self.opened {
+                    open_flag::REUSED
+                } else {
+                    0
+                };
+                self.opened = true;
+                res(op::OPEN, 0, 7, flags, &[], &9u64.to_le_bytes())
+            }
             Some(op::READ) => match self.reads.pop_front() {
                 Some(bytes) => res(op::READ, 0, 0, 0, &bytes, &[]),
                 None => res(op::READ, 0, 0, 1, &[], &[]),
@@ -271,22 +284,47 @@ fn the_wire_is_the_recorded_golden() {
         &[alice()],
         Directory::new("", vec![bind_response(1, 0), user_entry(2)]),
     );
-    // Search-then-bind: service secret, search, user bind, group read, service re-bind, pooled close.
-    let found = [entry(2, "uid=alice,ou=people,dc=example", &[]), done(2, 0)].concat();
-    wire += &run(
-        SEARCH,
-        &[alice(), alice()],
-        Directory::new(
-            "svcpw",
-            vec![
-                bind_response(1, 0),
-                found.clone(),
-                bind_response(3, 0),
-                user_entry(4),
-                bind_response(5, 0),
-            ],
+    // Search-then-bind: service secret, search, user bind, group read, service re-bind, pooled close, admitted
+    // with `role_from: dn` roles; then the pooled connection reused as the service account (no service bind),
+    // admitted again. The search reads the same immutable id the post-bind read does, so continuity holds.
+    let found = [
+        entry(
+            2,
+            "uid=alice,ou=people,dc=example",
+            &[("entryUUID", &[UUID])],
         ),
+        done(2, 0),
+    ]
+    .concat();
+    let mut pooled = Directory::new(
+        "svcpw",
+        vec![
+            bind_response(1, 0),
+            found.clone(),
+            bind_response(3, 0),
+            user_entry(4),
+            bind_response(5, 0),
+            [
+                entry(
+                    1,
+                    "uid=alice,ou=people,dc=example",
+                    &[("entryUUID", &[UUID])],
+                ),
+                done(1, 0),
+            ]
+            .concat(),
+            bind_response(2, 0),
+            user_entry(3),
+            bind_response(4, 0),
+        ],
     );
+    pooled.pooled = true;
+    let admitted = run(SEARCH, &[alice(), alice()], pooled);
+    assert!(
+        admitted.contains("\nlogin.0.13 0 ") && admitted.contains("\nlogin.1.11 0 "),
+        "the search-then-bind happy path admits both logins:\n{admitted}"
+    );
+    wire += &admitted;
     wire += &run(
         SEARCH,
         &[alice()],
@@ -350,7 +388,7 @@ fn the_wire_is_the_recorded_golden() {
 
 #[test]
 fn pooled_starttls_connection_reuse_skips_starttls_and_service_bind() {
-    use busbar_plugin_sdk::need::{need_flag, open_flag};
+    use busbar_plugin_sdk::need::need_flag;
 
     const STARTTLS_SEARCH: &[u8] = br#"{"url":"ldap://dir.example","bind_dn_template":"x={username}","base_dn":"dc=example","user_search_filter":"(sAMAccountName={username})","bind_service_dn":"cn=svc,dc=example","bind_service_password":{"$secret":1},"start_tls":true}"#;
     let alice = || login(Some(b"alice"), Some(b"s3cret"));
