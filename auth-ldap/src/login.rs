@@ -355,8 +355,10 @@ impl LdapModule {
         let attribute = self.cfg.subject_attribute.as_str();
         let ids = self.subject_ids;
         // The identity the login answers is built in place: the subject in its own field, the roles in theirs.
+        // Search-then-bind appends the post-bind id beside the searched one to compare them.
+        let ids_held = 1 + usize::from(matches!(plan, LoginPlan::Search(_)));
         let mut identity = Identity {
-            subject: String::with_capacity(self.subject_prefix.len() + 48),
+            subject: String::with_capacity(self.subject_prefix.len() + 48 * ids_held),
             roles: Vec::new(),
         };
         identity.subject.push_str(&self.subject_prefix);
@@ -482,7 +484,7 @@ impl LdapModule {
                 "group-read-refused",
                 format_args!(
                     "rc={rc} ({}) group_attr={}: the group read was refused for the bound user (an \
-                     ACL may hide the entry); the login carries no roles",
+                     ACL may hide the entry); the subject cannot be confirmed, so the login is refused",
                     codec::rc_name(rc),
                     self.cfg.group_attr
                 ),
@@ -494,7 +496,7 @@ impl LdapModule {
                 "no-entry",
                 format_args!(
                     "group_attr={}: the group read returned no entry for the bound user (an ACL \
-                     may hide it); the login carries no roles",
+                     may hide it); the subject cannot be confirmed, so the login is refused",
                     self.cfg.group_attr
                 ),
             );
@@ -575,16 +577,19 @@ impl LdapModule {
                     ),
                 );
             }
-            // Each group value becomes its role string (its own allocation) once.
-            identity.roles.reserve(count.min(MAX_GROUP_VALUES));
-            identity.map_roles(
-                attributes()
-                    .flat_map(|(_, values)| values)
-                    .map(String::as_str)
-                    .take(MAX_GROUP_VALUES),
-                self.cfg.role_from,
-                ldap.note(),
-            );
+            // Each group value becomes its role string (its own allocation) once; a login already
+            // refused for its subject maps none.
+            if id.is_ok() {
+                identity.roles.reserve(count.min(MAX_GROUP_VALUES));
+                identity.map_roles(
+                    attributes()
+                        .flat_map(|(_, values)| values)
+                        .map(String::as_str)
+                        .take(MAX_GROUP_VALUES),
+                    self.cfg.role_from,
+                    ldap.note(),
+                );
+            }
         } else if !direct && id.is_ok() {
             id = Err(
                 "absent: the post-bind read of the user's entry answered no entry (an ACL may hide it)",

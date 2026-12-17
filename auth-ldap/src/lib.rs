@@ -774,6 +774,11 @@ pub(crate) fn parse_settings(settings: &[u8]) -> Result<LdapConfig, String> {
     if settings.trim_ascii().is_empty() {
         return Err("settings: none provided; requires url, bind_dn_template, base_dn".to_string());
     }
+    // Serde also reads a struct from a positional array (fields in declaration order); the schema
+    // admits only an object.
+    if settings.trim_ascii_start().starts_with(b"[") {
+        return Err("settings: invalid type, expected a JSON object".to_string());
+    }
     sonic_rs::from_slice::<LdapConfig>(settings)
         .map_err(|e| format!("settings: {}", json_words(&e)))
 }

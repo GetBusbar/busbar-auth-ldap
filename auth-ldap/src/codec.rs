@@ -711,6 +711,8 @@ impl Entry {
             if let Some(count) = self.dropped.get_mut(name) {
                 *count = count.saturating_add(dropped);
             } else {
+                // The name's second copy (beside the `attrs` key) is charged as well.
+                charge(budget, name.len())?;
                 #[cfg(test)]
                 crate::counts::copied(name);
                 self.dropped.insert(String::from(name), dropped);

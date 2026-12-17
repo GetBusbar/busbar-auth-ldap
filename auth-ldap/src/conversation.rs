@@ -521,7 +521,12 @@ impl<S: Stream> LdapBackend for Over<S> {
                     }
                     return match r.rc {
                         0 => Ok(op.entries),
-                        rc => Err(Io::Refused(rc)),
+                        rc => {
+                            // A refused search may mean the session lost its authorization: never
+                            // pooled as the service account unless `conclude` binds it again.
+                            self.bound = Bound::Unknown;
+                            Err(Io::Refused(rc))
+                        }
                     };
                 }
                 Reply::Reference => op.references += 1,
@@ -547,7 +552,11 @@ impl<S: Stream> LdapBackend for Over<S> {
 
     async fn conclude(&mut self, service: Option<(&str, &SecureVec)>) -> Result<(), Io> {
         // Search-then-bind: re-bind as the service account so the connection goes back to the pool in the
-        // state the plugin records (IF §6.1 rule (d)); a failed re-bind closes it instead.
+        // state the plugin records (IF §6.1 rule (d)); a failed re-bind closes it instead. A broken or
+        // closed stream is retired as it stands: nothing more can be written to or answered on it.
+        if self.broken || self.eof {
+            return Ok(());
+        }
         if let Some((dn, password)) = service {
             match self.simple_bind(dn, password).await {
                 Ok(0) => {
