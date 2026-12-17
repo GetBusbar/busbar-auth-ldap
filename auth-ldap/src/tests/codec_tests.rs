@@ -783,6 +783,35 @@ fn an_ad_lockout_diagnostic_with_its_trailing_nul_is_recognised() {
     assert!(!result(format!("{context}, data 52e, v4563\0")).ad_account_locked());
 }
 
+/// Only an entire `data 775` field, once, after AD's prefix and its `AcceptSecurityContext` context, on an
+/// invalidCredentials answer, is a lockout: a longer subcode, a field merely containing the marker, a
+/// duplicate or conflicting `data` field, a missing context or prefix, or another result code is not.
+#[test]
+fn an_ad_lockout_is_only_the_exact_data_775_field() {
+    let context = "80090308: LdapErr: DSID-0C09042A, comment: AcceptSecurityContext error";
+    let result = |rc: u32, text: String| LdapResult {
+        rc,
+        matched: String::new(),
+        text,
+    };
+    assert!(result(49, format!("{context}, data 775, v4563")).ad_account_locked());
+    for text in [
+        format!("{context}, data 7750, v4563"),
+        format!("{context}, x775, v4563"),
+        format!("{context}, xdata 775, v4563"),
+        format!("{context}, see data 775, v4563"),
+        format!("{context}, data 775, data 52e, v4563"),
+        format!("{context}, data 52e, data 775, v4563"),
+        format!("{context}, data 775, data 775, v4563"),
+        "80090308: LdapErr: DSID-0C09042A, data 775, v4563".to_string(),
+        "LdapErr: DSID-0C09042A, comment: AcceptSecurityContext error, data 775, v4563".to_string(),
+        "data 775".to_string(),
+    ] {
+        assert!(!result(49, text.clone()).ad_account_locked(), "{text:?}");
+    }
+    assert!(!result(50, format!("{context}, data 775, v4563")).ad_account_locked());
+}
+
 /// Every result code RFC 4511 Appendix A names is spelled as the RFC spells it (these names reach
 /// the operator's log lines next to the code), as are the two further codes the table carries; any
 /// other code reads `unknown`.

@@ -1002,7 +1002,7 @@ fn a_failed_unbind_is_ignored() {
 
 /// RED before the trust store: the plugin carried its own CA (`ca_cert_pem`, layered on the public
 /// roots, never checked to be a CA or unexpired). It is retired: any value is refused by name with
-/// its code, and the CA belongs in `advanced.tls.destinations` (BUSBAR-3415).
+/// its code, and the CA belongs in `outbound.tls.destinations` (BUSBAR-3415).
 #[test]
 fn a_plugin_ca_is_refused_and_named_to_the_trust_store() {
     for pem in [include_str!("ca.pem"), "not a certificate"] {
@@ -1010,7 +1010,7 @@ fn a_plugin_ca_is_refused_and_named_to_the_trust_store() {
         cfg.ca_cert_pem = Some(pem.to_string());
         let e = LdapModule::new(cfg).err().expect("refused at boot");
         assert!(e.contains("settings.ca_cert_pem: BUSBAR-3415"), "{e}");
-        assert!(e.contains("advanced.tls.destinations"), "{e}");
+        assert!(e.contains("outbound.tls.destinations"), "{e}");
     }
 }
 
@@ -1865,6 +1865,42 @@ fn an_unknown_user_and_a_wrong_password_get_the_same_answer_and_the_same_binds()
     assert_eq!(unknown.unbound, wrong.unbound);
 }
 
+/// ENUMERATION under outage: when the directory is busy (51) or unavailable (52), the equivalent bind an
+/// unknown user costs reports the outage exactly as a real user's bind does. Refusing the unknown user
+/// `BAD_CREDENTIAL` there while the real user gets `F_UNAVAILABLE` would tell an attacker probing during load
+/// which usernames exist.
+#[test]
+fn an_unknown_user_and_a_real_user_get_the_same_outage() {
+    for rc in [51, 52] {
+        let mut unknown = FakeLdap {
+            search_entries: vec![],
+            reject_password: Some("typed-password".to_string()),
+            reject_rc: Some(rc),
+            ..Default::default()
+        };
+        let mut real = FakeLdap {
+            search_entries: vec![bare_entry("CN=Alice,OU=People,DC=corp,DC=example")],
+            reject_password: Some("typed-password".to_string()),
+            reject_rc: Some(rc),
+            ..Default::default()
+        };
+        let unknown_run = search_login(&mut unknown, "ghost", "typed-password");
+        let real_run = search_login(&mut real, "alice", "typed-password");
+        assert!(
+            matches!(&unknown_run.0, Login::Outage(text) if text.contains(&format!("rc={rc}"))),
+            "rc={rc}: {:?}",
+            unknown_run.0
+        );
+        assert_eq!(
+            unknown_run, real_run,
+            "rc={rc}: (answer, binds, searches) must not tell an unknown user from a real one"
+        );
+        assert_eq!(real_run.1, 2, "rc={rc}: service bind, then the user bind");
+        assert_eq!(unknown.connects, real.connects, "rc={rc}");
+        assert_eq!(unknown.unbound, real.unbound, "rc={rc}");
+    }
+}
+
 /// The equivalent bind an unknown user costs presents the SUBMITTED password (the same message size as a real
 /// user bind) to a DN that is neither the service account (a failed bind there could lock it out) nor any
 /// entry the search found, and its answer is ignored: even a directory that accepts it yields no identity.
@@ -2697,7 +2733,8 @@ fn fold(dn: &str) -> String {
 }
 
 /// The subject namespace is the URL's host and the `base_dn`, folded: a casing of either, surrounding
-/// spaces, the port and the transport (`ldaps://`, `start_tls`) change no subject; another host or base does.
+/// spaces, the length of a run of spaces, the port and the transport (`ldaps://`, `start_tls`) change no
+/// subject; another host or base does, and so does a space added after a `,` (not folded, as the README says).
 #[test]
 fn the_subject_namespace_is_the_host_and_the_base() {
     let prefix = |url: &str, base: &str, start_tls: bool| {
@@ -2723,6 +2760,13 @@ fn the_subject_namespace_is_the_host_and_the_base() {
     assert_ne!(
         prefix("ldaps://ad.corp.example", "dc=other,dc=example", false),
         canonical
+    );
+    let spaced = prefix("ldaps://ad.corp.example", "dc=corp, dc=example", false);
+    assert_ne!(spaced, canonical, "a space after a `,` is not folded");
+    assert_eq!(
+        prefix("ldaps://ad.corp.example", "dc=corp,   dc=example", false),
+        spaced,
+        "a run of spaces folds to one"
     );
 }
 
