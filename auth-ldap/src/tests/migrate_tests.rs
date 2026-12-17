@@ -210,6 +210,10 @@ fn settings_in_no_known_shape_are_refused() {
     assert!(convert(b"").is_err());
     assert!(convert(b"[1]").is_err());
     assert!(convert(b"null").is_err());
+    // A correctly typed positional array is refused too: the settings are an object.
+    let positional = br#" ["ldaps://x","uid={username},dc=x","dc=x","memberOf","cn","auto",null,null,null,null,false,null,null]"#;
+    let e = convert(positional).expect_err("a positional array is refused");
+    assert_eq!(e, "settings: invalid type, expected a JSON object");
 }
 
 /// The refusals of retired settings name neither the removed flag nor the removed command.

@@ -1976,6 +1976,12 @@ fn a_group_read_with_no_entry_is_noted() {
     ));
     assert!(fake.notes.contains("no-entry"), "{:?}", fake.notes.lines());
     assert!(
+        fake.notes
+            .contains("the subject cannot be confirmed, so the login is refused"),
+        "{:?}",
+        fake.notes.lines()
+    );
+    assert!(
         fake.notes.contains("no-subject"),
         "{:?}",
         fake.notes.lines()
