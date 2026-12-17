@@ -331,6 +331,66 @@ fn rc_49_is_a_bad_credential_and_another_code_an_outage() {
     assert!(matches!(run.login, Login::Outage(_)), "{:?}", run.login);
 }
 
+/// An AD lockout (`rc=49`, `data 775`) is still a bad credential to the user, and the operator's
+/// `bind-account-locked` line names the code alone: neither the directory's diagnostic text nor the
+/// matched DN nor the bound DN reaches a note. Another subcode (`data 52e`) makes no lockout line.
+#[test]
+fn an_ad_lockout_is_a_bad_credential_noted_without_the_directorys_text() {
+    const MATCHED: &str = "CN=Alice Locked,OU=People,DC=corp,DC=example";
+    let bind_response_with = |data: &str| {
+        let text = format!(
+            "80090308: LdapErr: DSID-0C09042A, comment: AcceptSecurityContext error, {data}, v4563\0"
+        );
+        let mut r = Vec::new();
+        ber::int(&mut r, ber::ENUMERATED, 49);
+        ber::tlv(&mut r, ber::OCTET_STRING, MATCHED.as_bytes());
+        ber::tlv(&mut r, ber::OCTET_STRING, text.as_bytes());
+        message(1, ber::element(0x61, &r))
+    };
+    let m = module("ldap://127.0.0.1", serde_json::json!({}));
+
+    let run = login(
+        &m,
+        Directory::new(vec![bind_response_with("data 775")]),
+        "pw",
+    );
+    assert_eq!(run.login, Login::BadCredential);
+    assert_eq!(
+        run.notes.count("bind-account-locked"),
+        1,
+        "{:?}",
+        run.notes.lines()
+    );
+    for leaked in [
+        "80090308",
+        "LdapErr",
+        "DSID-0C09042A",
+        "AcceptSecurityContext",
+        "data 775",
+        "v4563",
+        MATCHED,
+        ALICE,
+    ] {
+        assert!(
+            !run.notes.contains(leaked),
+            "{leaked:?}: {:?}",
+            run.notes.lines()
+        );
+    }
+
+    let run = login(
+        &m,
+        Directory::new(vec![bind_response_with("data 52e")]),
+        "pw",
+    );
+    assert_eq!(run.login, Login::BadCredential);
+    assert!(
+        !run.notes.contains("bind-account-locked"),
+        "{:?}",
+        run.notes.lines()
+    );
+}
+
 /// A read of the bound entry refused for access (noSuchObject, insufficientAccessRights): both
 /// search-then-bind (which must confirm post-bind immutable id continuity) and direct bind refuse
 /// the login as a bad credential (never keyed on the DN or an unverified pre-bind subject).
@@ -2074,7 +2134,7 @@ mod rc1_promises {
     fn promise_ldap_reads_a_reply_of_exactly_16_mib() {
         let m = module("ldap://127.0.0.1", serde_json::json!({}));
         let at_cap = bind_response_of(ber::INBOUND_CAP);
-        // Handed over in 16 KiB reads, the size the plugin asks for.
+        // Handed over 16 KiB per read, whatever size the plugin asks for.
         let mut replies: Vec<Vec<u8>> = at_cap.chunks(16 * 1024).map(<[u8]>::to_vec).collect();
         replies.extend([bound_entry(2), done(2, 0)]);
         let run = login(&m, Directory::new(replies), "pw");
@@ -2084,6 +2144,29 @@ mod rc1_promises {
         assert_eq!(
             p.subject,
             format!("ldap-v2:{LOCAL_NAMESPACE}:entryuuid:{UUID}")
+        );
+        assert!(run.dir.replies.is_empty(), "every reply was read");
+    }
+
+    /// A large reply is read in two host steps, not one per 16 KiB: the first read (a chunk) carries its header,
+    /// and the second asks for exactly the rest of the message the header measured.
+    #[test]
+    fn a_large_reply_is_read_in_one_read_once_its_header_is_in() {
+        let m = module("ldap://127.0.0.1", serde_json::json!({}));
+        let total = 1024 * 1024;
+        let large = bind_response_of(total);
+        let run = login(
+            &m,
+            Directory::new(vec![large, bound_entry(2), done(2, 0)]),
+            "pw",
+        );
+        assert!(matches!(run.login, Login::Identity(_)), "{:?}", run.login);
+        let chunk = 16 * 1024;
+        assert_eq!(
+            run.dir.read_max[..2],
+            [chunk, u32::try_from(total).expect("fits") - chunk],
+            "{:?}",
+            run.dir.read_max
         );
         assert!(run.dir.replies.is_empty(), "every reply was read");
     }

@@ -78,7 +78,7 @@
     },
     "ca_cert_pem": {
       "type": ["string", "null"],
-      "description": "RETIRED (a value is refused, BUSBAR-3415): list the directory's CA in busbar's trust store, advanced.tls.destinations."
+      "description": "RETIRED (a value is refused, BUSBAR-3415): list the directory's CA in busbar's trust store, outbound.tls.destinations."
     },
     "start_tls": {
       "type": "boolean",
