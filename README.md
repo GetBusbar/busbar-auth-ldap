@@ -232,8 +232,10 @@ directory assigns.
 **What the directory part names, by design.** `<directory>` is the host and `base_dn` only, without the port.
 So two directories served from one host under the same `base_dn` (on two ports, for example) are one identity
 space: if they hold copied ids (a replica, a restored backup), the same id on both is the same subject. Give
-such directories distinct host names or bases if they must stay apart. Editing `base_dn` (other than its
-casing and spacing, which are folded) changes `<directory>` and re-keys every user. In direct bind `base_dn`
+such directories distinct host names or bases if they must stay apart. Editing `base_dn` changes
+`<directory>` and re-keys every user, except for its casing, its leading or trailing spaces and the length
+of a run of spaces, which are folded. Adding or removing a space (`dc=corp, dc=example` for
+`dc=corp,dc=example`, around a `,`, `+` or `=`) is not folded and re-keys every user. In direct bind `base_dn`
 is used for nothing else, so such an edit changes no login's outcome, yet every user then signs in as a new
 subject.
 

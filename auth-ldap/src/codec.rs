@@ -762,7 +762,7 @@ fn count_retained_values(mut content: &[u8], room: usize, mut budget: usize) -> 
     retained
 }
 
-/// Decode one whole message (exactly the bytes [`ber::frame`] measured), charging what it decodes
+/// Decode one whole message (exactly the bytes [`ber::measure`] measured), charging what it decodes
 /// to `budget`: what remains of one operation's [`DECODE_BUDGET`]. `warned` is how many value warn
 /// lines the operation has logged so far ([`MAX_VALUE_WARNS`]); an entry keeps only the attributes
 /// `wanted` names.

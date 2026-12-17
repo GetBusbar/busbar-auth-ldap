@@ -250,13 +250,14 @@ fn header(input: &[u8]) -> Result<Option<(u8, u64, usize)>, BerError> {
     Ok(Some((tag, len, 2 + n)))
 }
 
-/// How many bytes the first message at the head of `input` takes, once all of them are there:
-/// `Ok(None)` while more are owed. A message whose stated length passes [`INBOUND_CAP`] is refused
-/// from its header; one that is not a SEQUENCE is malformed.
+/// How many bytes the first message at the head of `input` takes, once its header is there (its
+/// body may still be owed): `Ok(None)` while the header itself is incomplete. A message whose
+/// stated length passes [`INBOUND_CAP`] is refused from its header; one that is not a SEQUENCE is
+/// malformed.
 ///
 /// # Errors
 /// [`BerError::Malformed`], [`BerError::TooLarge`].
-pub fn frame(input: &[u8]) -> Result<Option<usize>, BerError> {
+pub fn measure(input: &[u8]) -> Result<Option<usize>, BerError> {
     let Some((tag, len, head)) = header(input)? else {
         return Ok(None);
     };
@@ -267,8 +268,17 @@ pub fn frame(input: &[u8]) -> Result<Option<usize>, BerError> {
     if total > INBOUND_CAP as u64 {
         return Err(BerError::TooLarge(total));
     }
-    let total = total as usize;
-    Ok((input.len() >= total).then_some(total))
+    Ok(Some(total as usize))
+}
+
+/// How many bytes the first message at the head of `input` takes, once all of them are there:
+/// `Ok(None)` while more are owed ([`measure`], whole messages only: the tests' view).
+///
+/// # Errors
+/// As [`measure`].
+#[cfg(test)]
+pub fn frame(input: &[u8]) -> Result<Option<usize>, BerError> {
+    Ok(measure(input)?.filter(|total| input.len() >= *total))
 }
 
 /// Read the element at the head of `input` (a whole parent's content): the element and what

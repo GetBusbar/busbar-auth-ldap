@@ -506,7 +506,7 @@ pub(crate) struct LdapConfig {
     pub bind_service_password: Option<ServicePassword>,
 
     /// RETIRED: a private directory CA belongs in busbar's trust store
-    /// (`advanced.tls.destinations: [{match: <directory host>, trust_anchors: [...]}]`), which
+    /// (`outbound.tls.destinations: [{match: <directory host>, trust_anchors: [...]}]`), which
     /// verifies every LDAPS and STARTTLS connection. A value here is refused (BUSBAR-3415).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ca_cert_pem: Option<String>,
@@ -679,7 +679,7 @@ pub(crate) fn check_settings(cfg: &LdapConfig) -> Result<(), String> {
         refuse(
             "ca_cert_pem",
             "BUSBAR-3415: retired: list the directory's CA in busbar's trust store \
-             (advanced.tls.destinations: [{match: <the directory host>, trust_anchors: [...]}])",
+             (outbound.tls.destinations: [{match: <the directory host>, trust_anchors: [...]}])",
         );
     }
     if !cfg.bind_dn_template.contains("{username}") {

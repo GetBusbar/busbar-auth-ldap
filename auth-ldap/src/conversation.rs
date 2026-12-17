@@ -168,7 +168,7 @@ const MAX_MESSAGES: u32 = 1024;
 /// 16 MiB (one message alone may hold as much: [`ber::INBOUND_CAP`]).
 const OP_BYTES_CAP: usize = 16 * 1024 * 1024;
 
-/// How much one read asks for.
+/// How much one read asks for while a message's header is not yet in (once it is, the rest of the message).
 const READ_CHUNK: u32 = 16 * 1024;
 
 /// Whom the directory session on this connection is bound as, as far as this plugin knows.
@@ -322,9 +322,9 @@ impl<S: Stream> Over<S> {
         wanted: &(dyn Fn(&str) -> bool + Sync),
     ) -> Result<Message, Io> {
         loop {
-            match ber::frame(&self.inbound) {
+            let measured = match ber::measure(&self.inbound) {
                 Err(e) => return Err(Io::Failed(error_text(&e))),
-                Ok(Some(n)) => {
+                Ok(Some(n)) if self.inbound.len() >= n => {
                     let msg = codec::decode_filtered(
                         &self.inbound[..n],
                         &mut op.budget,
@@ -335,8 +335,8 @@ impl<S: Stream> Over<S> {
                     self.inbound.consume(n);
                     return msg.map_err(|e| Io::Failed(error_text(&e)));
                 }
-                Ok(None) => {}
-            }
+                Ok(measured) => measured,
+            };
             if self.eof {
                 return Err(Io::Failed("the directory closed the connection".into()));
             }
@@ -344,8 +344,12 @@ impl<S: Stream> Over<S> {
             if remaining == 0 {
                 break;
             }
+            // Once the header has said how long the message is, the rest of it is asked for in one read (a
+            // large entry is one host step, not one per chunk); never less than a chunk, never past the cap.
+            let owed = measured.map_or(0, |n| n.saturating_sub(self.inbound.len()));
+            let want = owed.max(READ_CHUNK as usize).min(remaining);
             let before = self.inbound.len();
-            self.pull(READ_CHUNK.min(remaining as u32)).await?;
+            self.pull(want as u32).await?;
             let got = self.inbound.len().saturating_sub(before);
             if got == 0 && !self.eof {
                 return Err(Io::Failed(
