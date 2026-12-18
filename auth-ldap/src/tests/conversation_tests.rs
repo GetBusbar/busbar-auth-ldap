@@ -395,7 +395,7 @@ fn an_ad_lockout_is_a_bad_credential_noted_without_the_directorys_text() {
 /// search-then-bind (which must confirm post-bind immutable id continuity) and direct bind refuse
 /// the login as a bad credential (never keyed on the DN or an unverified pre-bind subject).
 #[test]
-fn a_group_read_refused_for_access_is_a_login_with_no_roles() {
+fn a_group_read_refused_for_access_refuses_the_login() {
     let s = search_module("ldap://127.0.0.1");
     for rc in [32_i64, 50] {
         let dir = Directory::new(vec![
@@ -408,6 +408,12 @@ fn a_group_read_refused_for_access_is_a_login_with_no_roles() {
         ]);
         let run = login(&s, dir, "pw");
         assert_eq!(run.login, Login::BadCredential, "rc {rc}");
+        assert!(
+            run.notes
+                .contains("the subject cannot be confirmed, so the login is refused"),
+            "{:?}",
+            run.notes.lines()
+        );
         assert!(
             run.notes.contains("subject_attribute=auto"),
             "{:?}",
@@ -894,6 +900,30 @@ fn a_final_reply_with_eof_completes_the_search_and_retires_the_connection() {
     assert_eq!(over.stream.read_max.len(), 1);
     assert_eq!(over.bound, Bound::Service);
     assert!(!over.reusable(), "EOF retires a service-bound connection");
+
+    // The retired connection is concluded as it stands: no re-bind is written after EOF.
+    let written = over.stream.written.len();
+    let service = SecureVec::from(b"svc-pw".as_slice());
+    block_on(over.conclude(Some(("cn=svc,dc=corp,dc=example", &service)))).expect("concludes");
+    assert_eq!(over.stream.written.len(), written);
+    assert!(over.take_notes().lines().is_empty());
+}
+
+/// A pooled service-bound connection whose user search is refused (the session may have lost its
+/// authorization) is closed, not pooled again as the service account.
+#[test]
+fn a_refused_user_search_is_never_pooled_as_the_service_account() {
+    let m = search_module("ldap://127.0.0.1");
+    for rc in [1_i64, 50] {
+        let run = login_bound(&m, Directory::new(vec![done(1, rc)]), "pw", Bound::Service);
+        assert!(
+            matches!(run.login, Login::Outage(_)),
+            "rc {rc}: {:?}",
+            run.login
+        );
+        assert_eq!(run.bound, Bound::Unknown, "rc {rc}");
+        assert!(!run.reusable, "rc {rc}");
+    }
 }
 
 #[test]
@@ -1788,10 +1818,66 @@ fn auto_login_over(attrs: &[(&str, &[&[u8]])]) -> Run {
 fn auto_refuses_a_present_entry_uuid_whose_value_was_dropped() {
     let dropped: &[&[u8]] = &[b"\xff\xfe-not-utf8".as_slice()];
     let unique: &[&[u8]] = &[b"66446001-1dd211b2-80000000-00000001".as_slice()];
-    let run = auto_login_over(&[("entryUUID", dropped), ("nsUniqueId", unique)]);
+    let attrs: &[(&str, &[&[u8]])] = &[("entryUUID", dropped), ("nsUniqueId", unique)];
+    // The post-bind read answers the same ids, so only the search's choice can refuse the login.
+    let groups: &[&[u8]] = &[b"cn=admins,dc=corp".as_slice()];
+    let bound: Vec<(&str, &[&[u8]])> = [("memberOf", groups)]
+        .into_iter()
+        .chain(attrs.iter().copied())
+        .collect();
+    let dir = Directory::new(vec![
+        bind_response(1, 0),
+        raw_entry(2, ALICE, attrs),
+        done(2, 0),
+        bind_response(3, 0),
+        raw_entry(4, ALICE, &bound),
+        done(4, 0),
+        bind_response(5, 0),
+    ]);
+    let run = login(&search_module("ldap://127.0.0.1"), dir, "pw");
     assert_eq!(run.login, Login::BadCredential);
     assert!(
         run.notes.contains("subject_attribute=auto"),
+        "{:?}",
+        run.notes.lines()
+    );
+    assert!(
+        run.notes
+            .contains("has no readable value on the user's entry"),
+        "{:?}",
+        run.notes.lines()
+    );
+    assert!(run.dir.replies.is_empty(), "five operations, no more");
+}
+
+/// A login already refused for its subject (here a reassigned DN) maps no roles: the group values are
+/// never read, so the empty one beside them is never warned about.
+#[test]
+fn a_login_refused_for_its_subject_maps_no_roles() {
+    let other = "1f2e3d4c-5b6a-4789-8abc-def012345678";
+    let dir = Directory::new(vec![
+        bind_response(1, 0),
+        bound_entry(2),
+        done(2, 0),
+        bind_response(3, 0),
+        entry_attrs(
+            4,
+            ALICE,
+            &[("memberOf", &[" "][..]), ("entryUUID", &[other][..])],
+        ),
+        done(4, 0),
+        bind_response(5, 0),
+    ]);
+    let run = login(&search_module("ldap://127.0.0.1"), dir, "pw");
+    assert_eq!(run.login, Login::BadCredential);
+    assert!(
+        run.notes
+            .contains("changed between the user search and the user bind"),
+        "{:?}",
+        run.notes.lines()
+    );
+    assert!(
+        !run.notes.contains("empty-group-role"),
         "{:?}",
         run.notes.lines()
     );

@@ -766,6 +766,37 @@ fn dropped_counts_accumulate_for_wanted_attributes_and_ignore_unwanted_ones() {
     assert!(!entry.dropped.contains_key("ignored"));
 }
 
+/// A wanted attribute whose value is dropped keeps its name twice (the `attrs` and `dropped` keys):
+/// both copies are charged, so a near-budget description cannot hold twice the budget.
+#[test]
+fn a_dropped_attribute_name_is_charged_for_both_copies() {
+    let name = b"memberOf;x";
+    let attr = tlv(
+        0x30,
+        &[tlv(0x04, name), tlv(0x31, &tlv(0x04, b"\xff"))].concat(),
+    );
+    let m = msg(
+        2,
+        &tlv(0x64, &[tlv(0x04, b"uid=a"), tlv(0x30, &attr)].concat()),
+    );
+    let cost = 5 + 2 * name.len() + 3 * super::PER_STRING;
+    let mut budget = cost;
+    let Ok(Message {
+        reply: Reply::Entry(entry),
+        ..
+    }) = decode_within(&m, &mut budget, &mut 0, &mut Notes::default())
+    else {
+        panic!("expected SearchResultEntry");
+    };
+    assert_eq!(entry.dropped.get("memberOf;x"), Some(&1));
+    assert_eq!(budget, 0);
+    let mut short = cost - 1;
+    assert_eq!(
+        decode_within(&m, &mut short, &mut 0, &mut Notes::default()),
+        Err(BerError::OverBudget)
+    );
+}
+
 /// Active Directory ends a bind's diagnosticMessage with a NUL byte
 /// (`80090308: LdapErr: ..., data 775, v4563\0`): the lockout marker is still recognised through
 /// that terminator, while a NUL anywhere else still refuses the classification.
