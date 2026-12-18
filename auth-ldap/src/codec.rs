@@ -601,6 +601,7 @@ fn entry(
     budget: &mut usize,
     warned: &mut u32,
     notes: &mut Notes,
+    retain: bool,
     wanted: &dyn Fn(&str) -> bool,
 ) -> Result<Entry, BerError> {
     let (dn, rest) = ber::expect(content, ber::OCTET_STRING, "an entry without its DN")?;
@@ -609,7 +610,9 @@ fn entry(
         .map_err(|_| BerError::Malformed("an entry DN that is not UTF-8"))?;
     let (mut list, _) = ber::expect(rest, ber::SEQUENCE, "an entry without its attributes")?;
     let mut found = Entry::default();
-    found.keep_dn(dn);
+    if retain {
+        found.keep_dn(dn);
+    }
     while !list.is_empty() {
         let (Tlv { tag, content }, next) = ber::read(list)?;
         list = next;
@@ -622,7 +625,7 @@ fn entry(
         let name = std::str::from_utf8(name)
             .map_err(|_| BerError::Malformed("an attribute type that is not UTF-8"))?;
         let (vals, _) = ber::expect(rest, ber::SET, "an attribute without its values")?;
-        found.read_attribute(name, vals, budget, warned, notes, wanted)?;
+        found.read_attribute(name, vals, budget, warned, notes, retain && wanted(name))?;
     }
     Ok(found)
 }
@@ -636,7 +639,7 @@ impl Entry {
     }
 
     /// One attribute of the entry: its values (`vals`, a SET) read within `budget`, kept only when
-    /// `wanted` names the attribute, each copied once at its exact size into the entry's own list.
+    /// `keep_attr` is true, each copied once at its exact size into the entry's own list.
     fn read_attribute(
         &mut self,
         name: &str,
@@ -644,22 +647,25 @@ impl Entry {
         budget: &mut usize,
         warned: &mut u32,
         notes: &mut Notes,
-        wanted: &dyn Fn(&str) -> bool,
+        keep_attr: bool,
     ) -> Result<(), BerError> {
         // The name is copied once, for the map's own key (only when it is new and wanted); the
         // warn lines below read the borrowed one. The key is kept even when every value is then
         // dropped: the attribute was on the entry, and the subject reads presence from the key.
         // An attribute the operation does not want is never a key, so it has no values here.
-        if wanted(name) && !self.attrs.contains_key(name) {
+        if keep_attr && !self.attrs.contains_key(name) {
             #[cfg(test)]
             crate::counts::copied(name);
             self.attrs.insert(String::from(name), Vec::new());
         }
+        // A binary attribute (`objectGUID`) is never read as text, even when its bytes happen to be UTF-8:
+        // each value is kept as the lowercase hex of its bytes.
+        let binary = crate::is_binary_attribute(name);
         let mut values = self.attrs.get_mut(name);
         let mut held = values.as_ref().map_or(0, |v| v.len());
         if let Some(values) = values.as_mut() {
             let room = MAX_VALUES_KEPT.saturating_sub(held);
-            let retained = count_retained_values(vals, room, *budget);
+            let retained = count_retained_values(vals, room, *budget, binary);
             if values.capacity() == 0 {
                 values.reserve_exact(retained);
             } else {
@@ -669,9 +675,6 @@ impl Entry {
         }
         let mut dropped = 0_usize;
         let mut skipped = 0_usize;
-        // A binary attribute (`objectGUID`) is never read as text, even when its bytes happen to be UTF-8:
-        // each value is kept as the lowercase hex of its bytes.
-        let binary = crate::is_binary_attribute(name);
         while !vals.is_empty() {
             let (v, next) = ber::read(vals)?;
             vals = next;
@@ -707,7 +710,7 @@ impl Entry {
                 Err(_) => dropped += 1,
             }
         }
-        if dropped > 0 && wanted(name) {
+        if dropped > 0 && keep_attr {
             if let Some(count) = self.dropped.get_mut(name) {
                 *count = count.saturating_add(dropped);
             } else {
@@ -742,7 +745,12 @@ impl Entry {
 
 /// Count values that fit the remaining attribute slots and decoding budget.
 /// The decoding walk reports errors and warnings using the operation's actual budget.
-fn count_retained_values(mut content: &[u8], room: usize, mut budget: usize) -> usize {
+fn count_retained_values(
+    mut content: &[u8],
+    room: usize,
+    mut budget: usize,
+    binary: bool,
+) -> usize {
     let mut retained = 0;
     while retained < room && !content.is_empty() {
         let Ok((value, rest)) = ber::expect(
@@ -753,10 +761,15 @@ fn count_retained_values(mut content: &[u8], room: usize, mut budget: usize) -> 
             break;
         };
         content = rest;
-        let Ok(value) = std::str::from_utf8(value) else {
-            continue;
+        let charged = if binary {
+            value.len().saturating_mul(2)
+        } else {
+            let Ok(value) = std::str::from_utf8(value) else {
+                continue;
+            };
+            value.len()
         };
-        if charge(&mut budget, value.len()).is_err() {
+        if charge(&mut budget, charged).is_err() {
             break;
         }
         retained += 1;
@@ -767,16 +780,38 @@ fn count_retained_values(mut content: &[u8], room: usize, mut budget: usize) -> 
 /// Decode one whole message (exactly the bytes [`ber::measure`] measured), charging what it decodes
 /// to `budget`: what remains of one operation's [`DECODE_BUDGET`]. `warned` is how many value warn
 /// lines the operation has logged so far ([`MAX_VALUE_WARNS`]); an entry keeps only the attributes
-/// `wanted` names.
+/// `wanted` names when `retain` is true, or validates without allocating entry storage when `retain`
+/// is false.
 ///
 /// # Errors
 /// [`BerError::Malformed`] for anything that is not an LDAPMessage, [`BerError::Overrun`] for a
 /// nested length past its parent, [`BerError::OverBudget`] once the budget is spent.
+#[cfg(test)]
 pub fn decode_filtered(
     bytes: &[u8],
     budget: &mut usize,
     warned: &mut u32,
     notes: &mut Notes,
+    wanted: &dyn Fn(&str) -> bool,
+) -> Result<Message, BerError> {
+    decode_filtered_with_retain(bytes, budget, warned, notes, true, wanted)
+}
+
+/// Decode one whole message (exactly the bytes [`ber::measure`] measured), charging what it decodes
+/// to `budget`: what remains of one operation's [`DECODE_BUDGET`]. `warned` is how many value warn
+/// lines the operation has logged so far ([`MAX_VALUE_WARNS`]); an entry keeps only the attributes
+/// `wanted` names when `retain` is true, or validates excess search entries without allocating
+/// retained entry storage when `retain` is false.
+///
+/// # Errors
+/// [`BerError::Malformed`] for anything that is not an LDAPMessage, [`BerError::Overrun`] for a
+/// nested length past its parent, [`BerError::OverBudget`] once the budget is spent.
+pub fn decode_filtered_with_retain(
+    bytes: &[u8],
+    budget: &mut usize,
+    warned: &mut u32,
+    notes: &mut Notes,
+    retain: bool,
     wanted: &dyn Fn(&str) -> bool,
 ) -> Result<Message, BerError> {
     let (content, rest) = ber::expect(bytes, ber::SEQUENCE, "a message that is not a SEQUENCE")?;
@@ -796,7 +831,9 @@ pub fn decode_filtered(
     let (op, _) = ber::read(rest)?;
     let reply = match op.tag {
         BIND_RESPONSE => Reply::Bind(ldap_result(op.content, budget)?.0),
-        SEARCH_RESULT_ENTRY => Reply::Entry(entry(op.content, budget, warned, notes, wanted)?),
+        SEARCH_RESULT_ENTRY => {
+            Reply::Entry(entry(op.content, budget, warned, notes, retain, wanted)?)
+        }
         SEARCH_RESULT_REFERENCE => search_reference(op.content)?,
         SEARCH_RESULT_DONE => Reply::Done(ldap_result(op.content, budget)?.0),
         EXTENDED_RESPONSE => extended_response(op.content, budget)?,

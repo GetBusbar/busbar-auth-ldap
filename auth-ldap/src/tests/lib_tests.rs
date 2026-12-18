@@ -159,6 +159,12 @@ fn a_wrong_setting_value_is_refused_without_echoing_it() {
             "invalid type",
         ),
         (
+            "timeout_secs",
+            serde_json::json!("30"),
+            "30",
+            "invalid type",
+        ),
+        (
             "bind_service_password",
             serde_json::json!({"$secret": "sample-number"}),
             "sample-number",
@@ -179,11 +185,22 @@ fn a_wrong_setting_value_is_refused_without_echoing_it() {
         settings[key] = value;
         let error = crate::parse_settings(&serde_json::to_vec(&settings).unwrap()).unwrap_err();
         assert!(!error.contains(sample), "{error}");
+        assert!(
+            error.starts_with(&format!("settings.{key}: ")),
+            "expected key {key} in {error}"
+        );
         assert!(error.contains(expected), "{error}");
     }
 
     let missing = crate::parse_settings(b"{}").unwrap_err();
     assert_eq!(missing, "settings: missing field `url`");
+    let array = crate::parse_settings(b"[]").unwrap_err();
+    assert_eq!(array, "settings: invalid type, expected a JSON object");
+    let positional = br#"  ["ldaps://directory.example","uid={username},dc=example","dc=example"]"#;
+    assert_eq!(
+        crate::parse_settings(positional).unwrap_err(),
+        "settings: invalid type, expected a JSON object"
+    );
 }
 
 #[test]

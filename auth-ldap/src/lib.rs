@@ -451,6 +451,7 @@ impl de::Visitor<'_> for NumberToken {
 pub(crate) struct LdapConfig {
     /// The directory URL: `ldaps://ad.corp.example:636` (LDAPS) or `ldap://ad.corp.example:389`
     /// (plaintext, or STARTTLS when `start_tls` is set).
+    #[serde(deserialize_with = "de_url")]
     pub url: String,
 
     /// Template that turns a username into the BIND DN. `{username}` is substituted with the
@@ -460,22 +461,29 @@ pub(crate) struct LdapConfig {
     ///
     /// Mutually exclusive in effect with `user_search_filter`: if a search filter is set, the plugin does
     /// search-then-bind (bind as `bind_service_dn`, find the user, bind as the found DN) instead.
+    #[serde(deserialize_with = "de_bind_dn_template")]
     pub bind_dn_template: String,
 
     /// The search base of the search-then-bind user lookup (used with `user_search_filter`; the
     /// group read itself is a base-scope read of the user's own DN). e.g. `dc=corp,dc=example`.
+    #[serde(deserialize_with = "de_base_dn")]
     pub base_dn: String,
 
     /// The attribute on the user entry that lists group memberships. Default `memberOf` (AD and most
     /// directories). Each value is a group DN.
     #[serde(
         default = "default_group_attr",
-        skip_serializing_if = "is_default_group_attr"
+        skip_serializing_if = "is_default_group_attr",
+        deserialize_with = "de_group_attr"
     )]
     pub group_attr: String,
 
     /// How a group DN becomes a role string. Default [`RoleFrom::Cn`].
-    #[serde(default, skip_serializing_if = "is_role_from_cn")]
+    #[serde(
+        default,
+        skip_serializing_if = "is_role_from_cn",
+        deserialize_with = "de_role_from"
+    )]
     pub role_from: RoleFrom,
 
     /// Which operational attribute holds the user's IMMUTABLE id, the key of the subject
@@ -486,44 +494,73 @@ pub(crate) struct LdapConfig {
     /// user's DN can be reused by someone else. A user whose entry answers none is refused.
     #[serde(
         default = "default_subject_attribute",
-        skip_serializing_if = "is_default_subject_attribute"
+        skip_serializing_if = "is_default_subject_attribute",
+        deserialize_with = "de_subject_attribute"
     )]
     pub subject_attribute: String,
 
     /// Optional search-then-bind: an LDAP filter to locate the user entry BEFORE binding, e.g.
     /// `(sAMAccountName={username})`. When set, `bind_service_dn`/`bind_service_password` are used to
     /// bind for the search. When absent, the plugin binds directly with `bind_dn_template`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "de_user_search_filter"
+    )]
     pub user_search_filter: Option<String>,
 
     /// Service-account DN for search-then-bind (only used when `user_search_filter` is set).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "de_bind_service_dn"
+    )]
     pub bind_service_dn: Option<String>,
 
     /// Service-account password: a secret position (D_SECRET_PATH `/bind_service_password`). Resolved by
     /// `need::secret` per search-then-bind login; it reaches the wire only inside the BIND message.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "de_bind_service_password"
+    )]
     pub bind_service_password: Option<ServicePassword>,
 
     /// RETIRED: a private directory CA belongs in busbar's trust store
     /// (`outbound.tls.destinations: [{match: <directory host>, trust_anchors: [...]}]`), which
     /// verifies every LDAPS and STARTTLS connection. A value here is refused (BUSBAR-3415).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "de_ca_cert_pem"
+    )]
     pub ca_cert_pem: Option<String>,
 
     /// Use STARTTLS over an `ldap://` connection instead of implicit LDAPS.
-    #[serde(default, skip_serializing_if = "is_false")]
+    #[serde(
+        default,
+        skip_serializing_if = "is_false",
+        deserialize_with = "de_start_tls"
+    )]
     pub start_tls: bool,
 
     /// 1.5.5 only. Retired: busbar decides transport security for every plugin (core refuses a plaintext
     /// endpoint it was not told to accept, TRANSPORT-SECURITY-POLICY). `open` drops the key with
     /// BUSBAR-3417 and maps it to nothing (no limit, no `plaintext`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "de_allow_insecure_transport"
+    )]
     pub allow_insecure_transport: Option<bool>,
 
     /// 1.5.5 only: how long each directory operation may wait, in seconds. A deadline is core's
     /// (`limits.timeout_ms`): `open` moves it there as CORE_CFG(LIMITS) and drops the key.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "de_timeout_secs"
+    )]
     pub timeout_secs: Option<u64>,
 }
 
@@ -769,18 +806,93 @@ pub(crate) fn check_settings(cfg: &LdapConfig) -> Result<(), String> {
 /// login whose username is not a bare attribute name.
 const SAMPLE_USERNAME: &str = "user*()\\";
 
+thread_local! {
+    static SETTING_KEY: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+}
+
+struct ClearSettingKey;
+
+impl Drop for ClearSettingKey {
+    fn drop(&mut self) {
+        SETTING_KEY.with(|k| k.set(None));
+    }
+}
+
+fn de_field<'de, T: Deserialize<'de>, D: de::Deserializer<'de>>(
+    key: &'static str,
+    deserializer: D,
+) -> Result<T, D::Error> {
+    SETTING_KEY.with(|k| k.set(Some(key)));
+    let value = T::deserialize(deserializer)?;
+    SETTING_KEY.with(|k| k.set(None));
+    Ok(value)
+}
+
+macro_rules! de_setting {
+    ($fn_name:ident, $key:literal, $ty:ty) => {
+        fn $fn_name<'de, D: de::Deserializer<'de>>(deserializer: D) -> Result<$ty, D::Error> {
+            de_field($key, deserializer)
+        }
+    };
+}
+
+de_setting!(de_url, "url", String);
+de_setting!(de_bind_dn_template, "bind_dn_template", String);
+de_setting!(de_base_dn, "base_dn", String);
+de_setting!(de_group_attr, "group_attr", String);
+de_setting!(de_role_from, "role_from", RoleFrom);
+de_setting!(de_subject_attribute, "subject_attribute", String);
+de_setting!(de_user_search_filter, "user_search_filter", Option<String>);
+de_setting!(de_bind_service_dn, "bind_service_dn", Option<String>);
+de_setting!(
+    de_bind_service_password,
+    "bind_service_password",
+    Option<ServicePassword>
+);
+de_setting!(de_ca_cert_pem, "ca_cert_pem", Option<String>);
+de_setting!(de_start_tls, "start_tls", bool);
+de_setting!(
+    de_allow_insecure_transport,
+    "allow_insecure_transport",
+    Option<bool>
+);
+de_setting!(de_timeout_secs, "timeout_secs", Option<u64>);
+
+fn setting_error(e: &sonic_rs::Error, key: Option<&str>) -> String {
+    let words = json_words(e);
+    match key {
+        Some(key)
+            if matches!(
+                words.as_str(),
+                "invalid type" | "invalid value" | "unknown variant, expected `cn` or `dn`"
+            ) =>
+        {
+            format!("settings.{key}: {words}")
+        }
+        _ => format!("settings: {words}"),
+    }
+}
+
 /// The settings blob as an [`LdapConfig`]. A refusal is one line naming the problem, never a value.
 pub(crate) fn parse_settings(settings: &[u8]) -> Result<LdapConfig, String> {
-    if settings.trim_ascii().is_empty() {
+    let trimmed = settings.trim_ascii_start();
+    if trimmed.is_empty() {
         return Err("settings: none provided; requires url, bind_dn_template, base_dn".to_string());
     }
     // Serde also reads a struct from a positional array (fields in declaration order); the schema
     // admits only an object.
-    if settings.trim_ascii_start().starts_with(b"[") {
+    if trimmed.starts_with(b"[") {
         return Err("settings: invalid type, expected a JSON object".to_string());
     }
-    sonic_rs::from_slice::<LdapConfig>(settings)
-        .map_err(|e| format!("settings: {}", json_words(&e)))
+    SETTING_KEY.with(|k| k.set(None));
+    let _clear = ClearSettingKey;
+    match sonic_rs::from_slice::<LdapConfig>(settings) {
+        Ok(cfg) => Ok(cfg),
+        Err(e) => {
+            let key = SETTING_KEY.with(std::cell::Cell::take);
+            Err(setting_error(&e, key))
+        }
+    }
 }
 
 /// The settings parser's or migration serializer's diagnostic, safe to return to the host. Serde can

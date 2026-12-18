@@ -909,6 +909,30 @@ fn a_final_reply_with_eof_completes_the_search_and_retires_the_connection() {
     assert!(over.take_notes().lines().is_empty());
 }
 
+#[test]
+fn a_failed_service_rebind_with_eof_retires_without_unbinding() {
+    let mut dir = Directory::new(vec![bind_response(1, 49)]);
+    dir.eof_with_last_reply = true;
+    let mut over = Over::new(dir, Security::Plain, false, Bound::Unknown);
+    let service = SecureVec::from(b"svc-pw".as_slice());
+    block_on(over.conclude(Some(("cn=svc,dc=corp,dc=example", &service)))).expect("concludes");
+
+    let mut expected_bind = SecureVec::new();
+    codec::simple_bind_into(
+        &mut expected_bind,
+        1,
+        "cn=svc,dc=corp,dc=example",
+        &service,
+        SecureVec::with_capacity,
+    )
+    .expect("encodes bind");
+    assert_eq!(over.stream.written, expected_bind.as_slice());
+    assert!(!over.broken);
+    assert!(over.eof);
+    assert!(!over.reusable());
+    assert!(over.take_notes().contains("service-rebind-failed"));
+}
+
 /// A pooled service-bound connection whose user search is refused (the session may have lost its
 /// authorization) is closed, not pooled again as the service account.
 #[test]
@@ -971,6 +995,35 @@ fn a_search_keeps_at_most_two_entries() {
             .expect("searches");
         assert_eq!(got.len(), 2, "kept only two of five");
     });
+
+    let many_with_attrs = |n: i64| -> Vec<Vec<u8>> {
+        let mut msgs: Vec<Vec<u8>> = (0..n)
+            .map(|i| entry_attrs(1, &format!("uid=u{i},dc=x"), &[("cn", &["alice", "bob"])]))
+            .collect();
+        msgs.push(done(1, 0));
+        msgs
+    };
+    let count_copies = |n: i64| -> u64 {
+        let before = crate::counts::copies();
+        block_on(async {
+            let mut over = Over::new(
+                Directory::new(many_with_attrs(n)),
+                Security::Plain,
+                false,
+                Bound::Service,
+            );
+            let got = over
+                .search("dc=x", SearchScope::Subtree, "(uid=alice)", &["cn"])
+                .await
+                .expect("searches");
+            assert_eq!(got.len(), 2);
+        });
+        crate::counts::copies() - before
+    };
+    let two_copies = count_copies(2);
+    let five_copies = count_copies(5);
+    assert!(two_copies > 0);
+    assert_eq!(five_copies, two_copies);
 
     let m = search_module("ldap://127.0.0.1");
     // An ambiguous search is refused after the equivalent user bind (ENUMERATION).
@@ -1872,7 +1925,7 @@ fn a_login_refused_for_its_subject_maps_no_roles() {
     assert_eq!(run.login, Login::BadCredential);
     assert!(
         run.notes
-            .contains("changed between the user search and the user bind"),
+            .contains("immutable id differed between the user search and the user bind"),
         "{:?}",
         run.notes.lines()
     );

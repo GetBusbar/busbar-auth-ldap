@@ -339,7 +339,7 @@ fn the_wire_is_the_recorded_golden() {
         Directory::new("svcpw", vec![bind_response(1, 49)]),
     );
     wire += &run(SEARCH, &[alice()], Directory::new("", vec![]));
-    wire += &run(
+    let ambiguous = run(
         SEARCH,
         &[alice()],
         Directory::new(
@@ -347,28 +347,66 @@ fn the_wire_is_the_recorded_golden() {
             vec![
                 bind_response(1, 0),
                 [
-                    found.clone(),
+                    entry(
+                        2,
+                        "uid=alice,ou=people,dc=example",
+                        &[("entryUUID", &[UUID])],
+                    ),
                     entry(2, "uid=bob,dc=example", &[]),
                     done(2, 0),
                 ]
                 .concat(),
+                bind_response(3, 49),
             ],
         ),
     );
-    wire += &run(
+    assert!(
+        ambiguous.contains("\nlogin.0.9 1 "),
+        "ambiguous search ends in bad credential:\n{ambiguous}"
+    );
+    wire += &ambiguous;
+    let unknown = run(
         SEARCH,
         &[alice()],
-        Directory::new("svcpw", vec![bind_response(1, 0), done(2, 0)]),
+        Directory::new(
+            "svcpw",
+            vec![bind_response(1, 0), done(2, 0), bind_response(3, 49)],
+        ),
     );
+    assert!(
+        unknown.contains("\nlogin.0.9 1 "),
+        "unknown user ends in bad credential:\n{unknown}"
+    );
+    wire += &unknown;
     // A 1.5.5 settings bag (literal password, timeout, StartTLS) and its StartTLS upgrade.
-    wire += &run(
+    let legacy = run(
         LEGACY,
         &[alice()],
         Directory::new(
             "",
-            vec![start_tls_response(1), bind_response(2, 0), found.clone()],
+            vec![
+                start_tls_response(1),
+                bind_response(2, 0),
+                [
+                    entry(
+                        3,
+                        "uid=alice,ou=people,dc=example",
+                        &[("entryUUID", &[UUID])],
+                    ),
+                    done(3, 0),
+                ]
+                .concat(),
+                bind_response(4, 0),
+                user_entry(5),
+                bind_response(6, 0),
+            ],
         ),
     );
+    assert!(
+        legacy.contains("\nlogin.0.15 0 "),
+        "the legacy literal-password StartTLS instance admits:\n{legacy}"
+    );
+    wire += &legacy;
     for refused in [
         br#"{}"#.as_slice(),
         br#"{"url":"http://x","bind_dn_template":"uid={username}","base_dn":"x"}"#,
