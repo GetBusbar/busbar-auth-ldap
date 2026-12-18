@@ -35,6 +35,11 @@ fn tlv(tag: u8, content: &[u8]) -> Vec<u8> {
     [&[tag, content.len() as u8][..], content].concat()
 }
 
+fn attr(name: &[u8], vals: &[&[u8]]) -> Vec<u8> {
+    let vals: Vec<u8> = vals.iter().flat_map(|v| tlv(0x04, v)).collect();
+    tlv(0x30, &[tlv(0x04, name), tlv(0x31, &vals)].concat())
+}
+
 #[test]
 fn an_anonymous_bind_is_the_textbook_bytes() {
     assert_eq!(
@@ -727,10 +732,6 @@ fn warnings_about_dropped_values_are_bounded_per_operation() {
 
 #[test]
 fn dropped_counts_accumulate_for_wanted_attributes_and_ignore_unwanted_ones() {
-    fn attr(name: &[u8], vals: &[&[u8]]) -> Vec<u8> {
-        let vals: Vec<u8> = vals.iter().flat_map(|v| tlv(0x04, v)).collect();
-        tlv(0x30, &[tlv(0x04, name), tlv(0x31, &vals)].concat())
-    }
     let attrs = [
         attr(
             b"entryUUID",
@@ -1103,4 +1104,37 @@ fn shown_directory_text_is_cut_to_128_characters_and_escaped() {
     let hostile = "\n".repeat(1 << 20);
     let line = super::shown(&hostile).to_string();
     assert_eq!(line, format!("{}...", "\\n".repeat(super::SHOWN_TEXT)));
+}
+
+#[test]
+fn non_utf8_binary_object_guid_values_are_sized_and_reserved_by_hex_length() {
+    let raw = [0xff_u8; 16];
+    let vals_list = [tlv(0x04, &raw), tlv(0x04, &raw), tlv(0x04, &raw)].concat();
+    let expected_cost = 2 * (super::PER_STRING + 32);
+    assert_eq!(
+        super::count_retained_values(&vals_list, 10, expected_cost, true),
+        2
+    );
+
+    let entry_attrs = attr(b"objectGUID", &[&raw[..], &raw[..], &raw[..]]);
+    let m = msg(
+        2,
+        &tlv(
+            0x64,
+            &[tlv(0x04, b"uid=alice,dc=x"), tlv(0x30, &entry_attrs)].concat(),
+        ),
+    );
+    let mut notes = Notes::default();
+    let (mut budget, mut warned) = (DECODE_BUDGET, 0);
+    let Ok(Message {
+        reply: Reply::Entry(entry),
+        ..
+    }) = super::decode_filtered(&m, &mut budget, &mut warned, &mut notes, &|name| {
+        name.eq_ignore_ascii_case("objectGUID")
+    })
+    else {
+        panic!("expected SearchResultEntry");
+    };
+    assert_eq!(entry.attrs["objectGUID"].len(), 3);
+    assert_eq!(entry.attrs["objectGUID"].capacity(), 3);
 }
