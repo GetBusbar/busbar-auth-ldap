@@ -514,7 +514,7 @@ impl LdapModule {
                         identity.subject.truncate(pre_len);
                         if !matched {
                             id = Err(
-                                "changed between the user search and the user bind (the DN was reassigned)",
+                                "immutable id differed between the user search and the user bind (the DN may have been reassigned or the visible attributes changed)",
                             );
                         }
                     }

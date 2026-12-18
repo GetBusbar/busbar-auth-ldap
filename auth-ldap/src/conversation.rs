@@ -319,17 +319,19 @@ impl<S: Stream> Over<S> {
     async fn receive_wanted(
         &mut self,
         op: &mut Op,
+        retain: bool,
         wanted: &(dyn Fn(&str) -> bool + Sync),
     ) -> Result<Message, Io> {
         loop {
             let measured = match ber::measure(&self.inbound) {
                 Err(e) => return Err(Io::Failed(error_text(&e))),
                 Ok(Some(n)) if self.inbound.len() >= n => {
-                    let msg = codec::decode_filtered(
+                    let msg = codec::decode_filtered_with_retain(
                         &self.inbound[..n],
                         &mut op.budget,
                         &mut op.warned,
                         &mut self.notes,
+                        retain,
                         wanted,
                     );
                     self.inbound.consume(n);
@@ -375,7 +377,16 @@ impl<S: Stream> Over<S> {
         op: &mut Op,
         wanted: &(dyn Fn(&str) -> bool + Sync),
     ) -> Result<Reply, Io> {
-        let reply = self.next_reply(op, wanted).await;
+        self.reply_with_retain(op, true, wanted).await
+    }
+
+    async fn reply_with_retain(
+        &mut self,
+        op: &mut Op,
+        retain: bool,
+        wanted: &(dyn Fn(&str) -> bool + Sync),
+    ) -> Result<Reply, Io> {
+        let reply = self.next_reply(op, retain, wanted).await;
         self.broken |= reply.is_err();
         reply
     }
@@ -383,6 +394,7 @@ impl<S: Stream> Over<S> {
     async fn next_reply(
         &mut self,
         op: &mut Op,
+        retain: bool,
         wanted: &(dyn Fn(&str) -> bool + Sync),
     ) -> Result<Reply, Io> {
         loop {
@@ -391,7 +403,7 @@ impl<S: Stream> Over<S> {
                     "the directory sent more than {MAX_MESSAGES} messages for one operation"
                 ))));
             }
-            let m = self.receive_wanted(op, wanted).await?;
+            let m = self.receive_wanted(op, retain, wanted).await?;
             op.received += 1;
             if m.id == op.id {
                 return Ok(m.reply);
@@ -499,12 +511,15 @@ impl<S: Stream> LdapBackend for Over<S> {
         loop {
             // Only what the search asked for is kept: a directory may answer `1.1` or one attribute with
             // more. The others are never copied.
+            let retain = op.entries.len() < MAX_ENTRIES_KEPT;
             match self
-                .reply(&mut op, &|description: &str| asked(attrs, description))
+                .reply_with_retain(&mut op, retain, &|description: &str| {
+                    asked(attrs, description)
+                })
                 .await?
             {
                 Reply::Entry(e) => {
-                    if op.entries.len() < MAX_ENTRIES_KEPT {
+                    if retain {
                         op.entries.push(e);
                     }
                 }
@@ -578,7 +593,7 @@ impl<S: Stream> LdapBackend for Over<S> {
             }
         }
         // Direct bind (or a failed re-bind): the session stays bound as a user, so it is never handed back.
-        if self.broken {
+        if self.broken || self.eof {
             return Ok(());
         }
         self.unbind().await

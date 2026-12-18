@@ -13,7 +13,7 @@ Thanks for your interest in improving `busbar-auth-ldap`.
 ## Layout
 
 Every busbar plugin repo has the same skeleton. This one is a two-crate Cargo workspace: `auth-ldap/` holds the plugin's logic and `auth-ldap-plugin/` is the thin `cdylib` that packages it as a droppable `kind: auth` plugin. busbar itself is a git dependency
-pinned to the commit in `.busbar-ref`. The CI, release, dependency and lint configuration
+pinned to the tag in `.busbar-ref` (resolved to a commit in `Cargo.lock`). The CI, release, dependency and lint configuration
 are rendered by `busbar-release plugin heal` from the fleet template (example-private/busbar-release
 `template/`), [busbar's plugin registry](https://github.com/GetBusbar/busbar/blob/main/plugins.yaml)
 and busbar's dependency policy (`fleet/deps.toml` and the root `[workspace.dependencies]`
@@ -21,10 +21,10 @@ at the pin); change them there, not here.
 
 ## This repo tests itself against busbar
 
-Internal CI tests against the commit in `.busbar-ref`. It runs formatting,
-strict Clippy, dependency checks and this repository's ordinary Rust tests. The tests load the
-actual linked door and the freshly built library through the public plugin loader. CI exports the
-absolute library path as `BUSBAR_PLUGIN_CDYLIB`; a missing library fails the tests.
+Internal CI tests against the commit recorded in `Cargo.lock` for the tag in `.busbar-ref`. It runs formatting,
+strict Clippy, dependency checks and this repository's ordinary Rust tests. The Rust wire golden tests
+drive the linked door (`Admitted::linked`); to verify the shipped `cdylib` itself through the public
+plugin loader, build it with `--features dropped-in` and run `busbar-plugin-conformance` as shown below.
 
 Keep product assertions in this repository. Exercise both actual loading paths and retain negative
 cases that distinguish a refused input or failed operation from success. There is no shared kind
@@ -40,7 +40,9 @@ this does not make the two complete dependency graphs or every resolved version 
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo build --release --locked -p busbar-auth-ldap-plugin --lib --features dropped-in
-BUSBAR_PLUGIN_CDYLIB="$PWD/target/release/libbusbar_auth_ldap_plugin.so" cargo test --release --workspace --locked
+cargo test --release --workspace --locked
+busbar-plugin-conformance --image target/release/libbusbar_auth_ldap_plugin.so --kind auth \
+  --cases testing/conformance/cases.toml --out target/conformance/kind
 ```
 
 The README's Tests section names any live backend the full suite needs. Add or update

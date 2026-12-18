@@ -119,8 +119,8 @@ There is no `client_secret`: a credential method is not a confidential OAuth cli
 such field and `deny_unknown_fields` rejects one. The JSON Schema the plugin hands core is
 [`auth-ldap/settings.schema.json`](auth-ldap/settings.schema.json).
 
-At `validate` and at boot, settings that fail to deserialize report the first error with a `settings:`
-prefix. For parsed settings, semantic checks report one instance-relative `settings.<key>:` line per problem.
+At `validate` and at boot, settings that fail to deserialize report the first error with a `settings:` or
+`settings.<key>:` prefix. For parsed settings, semantic checks report one instance-relative `settings.<key>:` line per problem.
 Busbar prints those lines under the instance, for example
 `identity-providers.corp-ldap.settings.timeout_secs: must be at least 1`. Diagnostics omit supplied values.
 
